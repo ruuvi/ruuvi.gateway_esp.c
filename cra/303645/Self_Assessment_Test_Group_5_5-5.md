@@ -3,16 +3,13 @@
 Provision 5.5-5 — Status: **M F (n)**. Related IXIT: `IXIT 1-AuthMech`, `IXIT 13-SoftServ`,
 `IXIT 28-LogIntf`.
 
-**Evidence status**: Live-DUT tests have been executed, as confirmed by the maintainer. The
-corresponding authorization and interface-discovery scripts are being merged separately in
+**Evidence status**: The logical-interface discovery verdict is **PENDING** until live-DUT scans
+and packet captures can be reviewed. The mDNS and dynamic SNTP expectations below come from firmware
+source. Prior authorization results are carried forward from the existing assessment.
+The related test scripts are tracked in
 [#1683](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1683) and
-[#1684](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1684). Integration and review of the run
-evidence in these assessments is deferred to a separate documentation task after those PRs and
-[#1685](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1685) have merged into `master`.
-The mDNS and dynamic SNTP descriptions below are source-derived expectations; this documentation
-update asserts no new live-DUT PASS. Existing authorization results are retained from the prior
-assessment and are not revalidated here. **PENDING** below means pending evidence integration
-and verdict review, not that live-DUT tests have not been executed.
+[#1684](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1684), with the companion interface audit in
+[#1685](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1685).
 
 ---
 
@@ -78,8 +75,8 @@ through network discovery tools that all active logical network interfaces are f
 #### Test Unit B: Completeness of Logical Interface Documentation (Network Interface Scanning)
 
 * **Assessment Basis**: Firmware source review and the declarations in
-  [IXIT 28-LogIntf](ixit_28-LogIntf.md). Scan and traffic-capture results are pending integration;
-  the following expectations are not recorded observations from those runs.
+  [IXIT 28-LogIntf](ixit_28-LogIntf.md). Functional verification requires live-DUT scans and packet
+  captures.
 * **Source-Derived Expected Behavior**: In the initialized, network-connected state, the DUT is
   expected to expose the HTTP server on TCP Port 80 (Web-UI and REST API) and the mDNS responder
   on UDP Port 5353 (hostname and HTTP service discovery). Transient setup services are limited to
@@ -93,10 +90,11 @@ through network discovery tools that all active logical network interfaces are f
 
 ### Follow-Up After Test-Script Merge
 
-After #1683, #1684, and #1685 merge into `master`, the separate documentation task must:
+Once #1683, #1684, and #1685 have merged into `master` and live-DUT evidence is available for
+review, update the assessments as follows.
 
-* Update Unit A from the reviewed authorization run evidence associated with #1683.
-* Update Unit B from the reviewed scan and packet-capture evidence associated with #1684,
+* Update Unit A from reviewed live-DUT authorization evidence for the checks in #1683.
+* Update Unit B from reviewed live-DUT scans and packet captures for the checks in #1684,
   referencing the merged script revision, tested firmware, run date, and evidence artifacts.
   Record actual Ethernet/Wi-Fi and operating-state coverage, HTTP/mDNS observations, SNTP
   request/source-port correlation, scan limitations, and configuration restoration results.
@@ -125,6 +123,6 @@ network-accessible functionalities that allow security-relevant changes (
 default and initialized states. Unauthenticated configuration requests trigger HTTP 302 redirects to
 `/#auth` (HTTP 401), while token-role escalation returns HTTP 403. Completeness of the revised
 logical-interface inventory, including mDNS and the dynamic SNTP client socket, remains pending
-integration and review of the live-DUT scan and capture evidence in the follow-up documentation task.
+integration and review of live-DUT scan and packet-capture evidence in the follow-up assessment.
 
 **Group Verdict**: **PENDING** — Unit 5.5-5-2 b evidence integration and verdict review outstanding.

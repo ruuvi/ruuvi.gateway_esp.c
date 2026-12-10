@@ -2,16 +2,13 @@
 
 Provision 5.6-1 — Status: **M F (p)**. Related IXIT: `IXIT 15-PhyIntf`, `IXIT 28-LogIntf`.
 
-**Evidence status**: Live-DUT tests have been executed, as confirmed by the maintainer. The
-logical-interface discovery script is being merged separately in
-[#1685](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1685). Integration and review of the run
-evidence in these assessments is deferred to a separate documentation task after that PR and
+**Evidence status**: The logical-interface discovery verdict is **PENDING** until live-DUT scans
+and packet captures can be reviewed. The mDNS and dynamic SNTP expectations below come from firmware
+source. Prior physical-interface results are carried forward from the existing assessment.
+The logical-interface discovery script is tracked in
+[#1685](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1685), with related test scripts in
 [#1683](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1683) and
-[#1684](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1684) have merged into `master`.
-The mDNS and dynamic SNTP descriptions below are source-derived expectations; this documentation
-update asserts no new live-DUT PASS. Existing physical-interface results are retained from the
-prior assessment and are not revalidated here. **PENDING** below means pending evidence integration
-and verdict review, not that live-DUT tests have not been executed.
+[#1684](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1684).
 
 ---
 
@@ -83,14 +80,13 @@ expectation is HTTP on TCP/80 and mDNS on UDP/5353. The outbound SNTP client's l
 is dynamically allocated from 49152-65535 using a boot-randomized allocator and may change after
 reboot or SNTP restart. A scan may report it as `open|filtered`; identifying it as an SNTP client
 socket requires correlation with captured outbound requests to server UDP/123. It is not an inbound
-NTP service. These expectations are not recorded observations from the live-DUT runs. Source review
-alone does not establish that no undocumented listeners are accessible on the DUT.
+NTP service. Confirming the live listener inventory requires DUT scans and packet captures.
 
 | Test Unit / Verification Focus               | Assessment Methodology & Evidence Basis                                                            | Retained Observations / Source-Derived Expectations                                                                                                                                                                  | Unit Verdict |
 |:---------------------------------------------|:---------------------------------------------------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:------------:|
 | **Unit a: Interface Status Matching**        | Protocol testing and network interface state checks during startup, setup, and operational phases. | Interface statuses match IXIT declarations. ESP32 BLE emits no advertisements; nRF52 SWD pins do not respond to debug probes post-boot.                                                                              |   **PASS**   |
 | **Unit b: Undocumented Physical Interfaces** | Hardware disassembly, PCB trace inspection, and RF spectrum analyzer sweeps (2.4 GHz).             | Physical inspection confirms mainboard trace mapping matches `IXIT 15-PhyIntf`. RF sweeps detect only expected Wi-Fi and passive BLE signals.                                                                        |   **PASS**   |
-| **Unit c: Undocumented Logical Interfaces**  | Source review; integration and review of full-range TCP/UDP scans and traffic captures pending.    | Expected: documented HTTP/mDNS responders and a dynamic outbound SNTP client socket. Actual listener inventory, SNTP traffic correlation, and absence of undocumented interfaces require review of the run evidence. | **PENDING**  |
+| **Unit c: Undocumented Logical Interfaces**  | Source review; integration and review of full-range TCP/UDP scans and traffic captures pending.    | Expected: documented HTTP/mDNS responders and a dynamic outbound SNTP client socket. The listener inventory, SNTP traffic correlation, and absence of undocumented interfaces require review of live-DUT evidence.   | **PENDING**  |
 
 **Assessment Justification**: The prior results for Units a and b are retained. They do not establish
 functional coverage of the newly documented mDNS responder or dynamic SNTP client socket. Source
@@ -101,9 +97,10 @@ Unit c awaits integration and review of scan and traffic-capture evidence.
 
 ### Follow-Up After Test-Script Merge
 
-After #1683, #1684, and #1685 merge into `master`, the separate documentation task must:
+Once #1683, #1684, and #1685 have merged into `master` and live-DUT evidence is available for
+review, update the assessments as follows.
 
-* Update Unit c from the reviewed scan and packet-capture evidence associated with #1685,
+* Update Unit c from reviewed live-DUT scans and packet captures for the checks in #1685,
   referencing the merged script revision, tested firmware, run date, and evidence artifacts.
   Record actual Ethernet/Wi-Fi and operating-state coverage, HTTP/mDNS observations, SNTP
   request/source-port correlation, scan limitations, and configuration restoration results.
@@ -135,6 +132,6 @@ logical interfaces (`IXIT 28-LogIntf`) have valid functional justifications. Unn
 interfaces—such as the ESP32 BLE radio macro and post-boot SWD debug pads—are completely disabled.
 Prior physical-interface results are retained. Completeness of the revised logical-interface
 inventory, including mDNS and the dynamic SNTP client socket, remains pending integration and
-review of the live-DUT scan and capture evidence in the follow-up documentation task.
+review of live-DUT scan and packet-capture evidence in the follow-up assessment.
 
 **Group Verdict**: **PENDING** — Unit 5.6-1-2 c evidence integration and verdict review outstanding.
