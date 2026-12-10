@@ -7,6 +7,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,17 +68,27 @@ class ConfigGateway(DefaultAuthGateway):
         self.commit_side_effect: bool = False
         self.partial_keys: bool = False
         self.bad_redirect: bool = False
+        self.redirect_location: str = "http://gateway.local/#auth"
+        self.mqtt_data_format: str = "ruuvi_raw"
+        self.mqtt_prefix: str = "ruuvi/AA:BB:CC:DD:EE:FF/"
+        self.mqtt_client_id: str = "AA:BB:CC:DD:EE:FF"
         self.bypass_get: bool = False
         self.reject_login: bool = False
         self.restore_started: bool = False
         self.restore_login_fails: bool = False
         self.sessions: list[CheckedSession] = []
+        self.fail_cleanup_save: bool = False
+        self.persisted_ro_key: str = ""
+        self.persisted_rw_key: str = ""
+        self.persisted_coordinates: str = ""
 
     def config(self) -> dict[str, Any]:
         return json.loads(json.dumps({
             "lan_auth_type": self.mode, "lan_auth_user": "Admin",
             "lan_auth_api_key_use": bool(self.ro_key), "lan_auth_api_key_rw_use": bool(self.rw_key),
             "coordinates": self.coordinates, "gw_mac": CONFIG.gw_mac,
+            "mqtt_data_format": self.mqtt_data_format, "mqtt_prefix": self.mqtt_prefix,
+            "mqtt_client_id": self.mqtt_client_id,
             "fw_ver": "test-fw", "nrf52_fw_ver": "test-nrf", "stable": self.stable,
         }))
 
@@ -96,12 +107,27 @@ class ConfigGateway(DefaultAuthGateway):
     def _apply_config(self, body: dict[str, str]) -> None:
         super()._apply_config(body)
         self.coordinates = body.get("coordinates", self.coordinates)
+        # Independent model of gw_cfg_json_parse_mqtt(): missing fields reset on every POST.
+        self.mqtt_data_format = body.get("mqtt_data_format", "ruuvi_raw")
+        self.mqtt_prefix = body.get("mqtt_prefix") or "ruuvi/AA:BB:CC:DD:EE:FF/"
+        self.mqtt_client_id = body.get("mqtt_client_id") or "AA:BB:CC:DD:EE:FF"
         if body == KEYS_BODY and self.provision_side_effect:
             self.stable = "collateral provisioning"
         if body == RW_BODY and self.commit_side_effect:
             self.stable = "collateral commit"
         if body == KEYS_BODY and self.partial_keys:
             self.rw_key = ""
+        # RAM updates precede persistence; failed saving is invisible in the HTTP reply.
+        if not (body == CLEAR_BODY and self.fail_cleanup_save):
+            self.persisted_ro_key = self.ro_key
+            self.persisted_rw_key = self.rw_key
+            self.persisted_coordinates = self.coordinates
+
+    def power_cycle(self) -> None:
+        self.ro_key = self.persisted_ro_key
+        self.rw_key = self.persisted_rw_key
+        self.coordinates = self.persisted_coordinates
+        self.authorized_sessions.clear()
 
     def _response_override(self, session: FakeSession, call: RecordedRequest) -> FakeResponse | None:
         if call.method == "POST" and call.path == "/ruuvi.json":
@@ -121,10 +147,10 @@ class ConfigGateway(DefaultAuthGateway):
             return FakeResponse(401, {"authenticated": False})
         return None
 
-    def _unauthorized_response(self, method: str, path: str, headers: dict[str, str]) -> FakeResponse:
+    def _unauthorized_response(self, method: str, path: str, headers: Mapping[str, str]) -> FakeResponse:
         if method == "GET" and path == "/ruuvi.json" and not headers.get("Authorization"):
             return FakeResponse(200 if self.bypass_get else 302, {}, headers={
-                "Location": "/other" if self.bad_redirect else "http://gateway.local/#auth",
+                "Location": "/other" if self.bad_redirect else self.redirect_location,
             })
         return super()._unauthorized_response(method, path, headers)
 
@@ -198,9 +224,9 @@ class FunctionalImplementationTests(unittest.TestCase):
             calls.append(self.request("GET", "/ruuvi.json", session, cookie=True))
         return calls
 
-    def test_complete_pass_exact_prepared_requests_bodies_sessions_and_evidence(self) -> None:
+    def test_complete_runtime_checks_report_unverified_persistence_with_exact_requests(self) -> None:
         result: RunResult = self.execute()
-        self.assertEqual((0, "PASS"), (result.exit_code, result.verdict), self.evidence)
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict), self.evidence)
         expected: list[RecordedRequest] = (
             self.login(1) + [self.request("GET", "/ruuvi.json", 1, cookie=True),
                              self.request("GET", "/ruuvi.json", 2), self.request("GET", "/auth", 3),
@@ -219,11 +245,13 @@ class FunctionalImplementationTests(unittest.TestCase):
                                 self.request("GET", "/ruuvi.json", 20, token=RW)]
         )
         self.assertEqual(expected, self.gateway.calls)
-        self.assertEqual({"PASS"}, set(result.outcomes.values()))
+        self.assertEqual("ERROR", result.outcomes[target.RESTORE])
+        self.assertEqual({"PASS"}, {verdict for name, verdict in result.outcomes.items() if name != target.RESTORE})
         self.assert_restored()
-        self.assertIsNone(result.recovery_message)
+        self.assertIn("Flash restoration is unverified", result.recovery_message or "")
+        self.assertIn(result.recovery_message, self.output)
         self.assertIn("Self-assessment claims 403; firmware expects 401; observed status 401", self.evidence)
-        self.assertIn("Final baseline SHA256 non-mutation proof", self.evidence)
+        self.assertIn("Final running baseline SHA256 comparison", self.evidence)
         self.assertIn(RO, self.evidence)
         self.assertIn(RW, self.evidence)
         self.assertNotIn(RO, "\n".join(self.output))
@@ -236,7 +264,7 @@ class FunctionalImplementationTests(unittest.TestCase):
         for index, step in enumerate(steps, 1):
             self.assertTrue(step.startswith(f"[Step {index} out of 11]"))
             self.assertIn(step, self.evidence)
-        self.assertEqual("Overall verdict: PASS", self.output[-1])
+        self.assertEqual("Overall verdict: ERROR", self.output[-1])
 
     def test_invalid_env_creates_evidence_without_network(self) -> None:
         (self.root / ".env").unlink()
@@ -274,6 +302,8 @@ class FunctionalImplementationTests(unittest.TestCase):
             ("lan_auth_type", "lan_auth_ruuvi"), ("lan_auth_user", "Other"),
             ("lan_auth_api_key_use", 0), ("lan_auth_api_key_rw_use", True),
             ("coordinates", 0), ("coordinates", "nondefault"), ("coordinates", None),
+            ("mqtt_data_format", None), ("mqtt_prefix", None), ("mqtt_client_id", None),
+            ("mqtt_data_format", 0), ("mqtt_prefix", 0), ("mqtt_client_id", 0),
         ):
             with self.subTest(field=field, value=value):
                 self.gateway.calls.clear()
@@ -329,6 +359,56 @@ class FunctionalImplementationTests(unittest.TestCase):
                 self.assertEqual([], self.config_writes())
                 setattr(self.gateway, mode, False)
 
+    def test_custom_mqtt_baselines_stop_before_any_configuration_post(self) -> None:
+        field: str
+        value: str
+        for field, value in (("mqtt_data_format", "ruuvi_decoded"), ("mqtt_prefix", "custom/"),
+                             ("mqtt_client_id", "custom-client")):
+            with self.subTest(field=field):
+                self.gateway.calls.clear()
+                before: dict[str, Any] = self.gateway.config()
+                setattr(self.gateway, field, value)
+                custom: dict[str, Any] = self.gateway.config()
+                result: RunResult = self.execute()
+                self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+                self.assertEqual("ERROR", result.outcomes[target.SETUP])
+                self.assertEqual([], self.config_writes())
+                self.assertEqual(3, len(self.gateway.calls))
+                self.assertEqual(custom, self.gateway.config())
+                setattr(self.gateway, field, before[field])
+
+    def test_partial_post_model_resets_omitted_custom_mqtt_settings(self) -> None:
+        self.gateway.mqtt_data_format = "ruuvi_decoded"
+        self.gateway.mqtt_prefix = "custom/"
+        self.gateway.mqtt_client_id = "custom-client"
+        self.gateway._apply_config(KEYS_BODY)
+        self.assertEqual("ruuvi_raw", self.gateway.mqtt_data_format)
+        self.assertEqual("ruuvi/AA:BB:CC:DD:EE:FF/", self.gateway.mqtt_prefix)
+        self.assertEqual("AA:BB:CC:DD:EE:FF", self.gateway.mqtt_client_id)
+
+    def test_redirect_rejects_external_origin_scheme_and_port_before_writes(self) -> None:
+        location: str
+        for location in ("http://another-host.example/#auth", "https://gateway.local/#auth",
+                         "http://gateway.local:8080/#auth", "http://gateway.local:0/#auth",
+                         "//another-host.example/#auth"):
+            with self.subTest(location=location):
+                self.gateway.calls.clear()
+                self.gateway.redirect_location = location
+                result: RunResult = self.execute()
+                self.assertEqual((1, "FAIL"), (result.exit_code, result.verdict))
+                self.assertEqual("FAIL", result.outcomes[AuthMech.LAN_WEBUI_DEFAULT])
+                self.assertEqual("PASS", result.outcomes[target.RESTORE])
+                self.assertEqual([], self.config_writes())
+
+    def test_relative_and_explicit_default_port_redirects_retain_dut_origin(self) -> None:
+        location: str
+        for location in ("/#auth", "http://gateway.local:80/#auth"):
+            with self.subTest(location=location):
+                self.gateway.redirect_location = location
+                result: RunResult = self.execute()
+                self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict), self.evidence)
+                self.assert_restored()
+
     def test_negative_write_success_aborts_even_without_applied_mutation(self) -> None:
         body: dict[str, str]
         mechanism: str
@@ -339,7 +419,7 @@ class FunctionalImplementationTests(unittest.TestCase):
                     self.gateway.calls.clear()
                     self.gateway.write_faults = [WriteFault(body, status=204, apply=apply)]
                     result: RunResult = self.execute()
-                    self.assertEqual(1, result.exit_code)
+                    self.assertEqual(2, result.exit_code)
                     self.assertEqual("FAIL", result.outcomes[mechanism])
                     self.assertEqual("NOT RUN", result.outcomes[AuthMech.M2M_API_BEARER_RW])
                     bodies: list[Any] = [call.body for call in self.config_writes()]
@@ -352,7 +432,7 @@ class FunctionalImplementationTests(unittest.TestCase):
     def test_401_with_mutation_is_fail_and_restored(self) -> None:
         self.gateway.write_faults = [WriteFault(RO_BODY, status=401, apply=True)]
         result: RunResult = self.execute()
-        self.assertEqual(1, result.exit_code)
+        self.assertEqual(2, result.exit_code)
         self.assertEqual("FAIL", result.outcomes[AuthMech.M2M_API_BEARER_RO])
         self.assertNotIn(RW_BODY, [call.body for call in self.config_writes()])
         self.assert_restored()
@@ -360,14 +440,14 @@ class FunctionalImplementationTests(unittest.TestCase):
     def test_ro_403_fails_documented_firmware_status_expectation(self) -> None:
         self.gateway.write_faults = [WriteFault(RO_BODY, status=403)]
         result: RunResult = self.execute()
-        self.assertEqual(1, result.exit_code)
+        self.assertEqual(2, result.exit_code)
         self.assertEqual("FAIL", result.outcomes[AuthMech.M2M_API_BEARER_RO])
         self.assert_restored()
 
     def test_rw_lost_commit_is_fail_and_preserves_completed_ro_pass(self) -> None:
         self.gateway.write_faults = [WriteFault(RW_BODY)]
         result: RunResult = self.execute()
-        self.assertEqual(1, result.exit_code)
+        self.assertEqual(2, result.exit_code)
         self.assertEqual("PASS", result.outcomes[AuthMech.M2M_API_BEARER_RO])
         self.assertEqual("FAIL", result.outcomes[AuthMech.M2M_API_BEARER_RW])
         self.assert_restored()
@@ -396,7 +476,7 @@ class FunctionalImplementationTests(unittest.TestCase):
         result: RunResult = self.execute()
         self.assertEqual(2, result.exit_code)
         self.assertEqual("ERROR", result.outcomes[target.SETUP])
-        self.assertEqual("PASS", result.outcomes[target.RESTORE])
+        self.assertEqual("ERROR", result.outcomes[target.RESTORE])
         restores: list[RecordedRequest] = [call for call in self.config_writes() if call.body == RESTORE_BODY]
         self.assertEqual([RW, None], [call.bearer_token for call in restores])
         self.assert_restored()
@@ -418,6 +498,219 @@ class FunctionalImplementationTests(unittest.TestCase):
         self.assertEqual("ERROR", result.outcomes[AuthMech.M2M_API_BEARER_RW])
         self.assert_restored()
 
+    def test_applied_negative_writes_with_lost_replies_record_fail_and_error(self) -> None:
+        body: dict[str, str]
+        mechanism: str
+        for body, mechanism in ((U_BODY, AuthMech.LAN_WEBUI_DEFAULT), (RO_BODY, AuthMech.M2M_API_BEARER_RO)):
+            with self.subTest(mechanism=mechanism):
+                self.gateway.calls.clear()
+                self.gateway.write_faults = [WriteFault(body, apply=True, error=requests.Timeout("lost denial"))]
+                result: RunResult = self.execute()
+                self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+                self.assertEqual("FAIL", result.outcomes[mechanism])
+                self.assertEqual("NOT RUN", result.outcomes[AuthMech.M2M_API_BEARER_RW])
+                self.assertIn("Negative write post-read", self.evidence)
+                self.assertIn("Rejected write must preserve every configuration field", self.evidence)
+                self.assertIn("lost denial", self.evidence)
+                self.assertIn(f'"mechanism": "{mechanism}", "result": "FAIL"', self.evidence)
+                writes: list[RecordedRequest] = self.config_writes()
+                failed_index: int = self.gateway.calls.index(next(call for call in writes if call.body == body))
+                next_calls: list[RecordedRequest] = self.gateway.calls[failed_index + 1:failed_index + 4]
+                self.assertEqual([("GET", "/auth"), ("POST", "/auth"), ("GET", "/ruuvi.json")],
+                                 [(call.method, call.path) for call in next_calls])
+                self.assertNotIn(RW_BODY, [call.body for call in writes])
+                self.assert_restored()
+
+    def test_pre_restoration_read_error_and_final_mismatch_preserve_both_outcomes(self) -> None:
+        self.gateway.commit_side_effect = True
+        self.gateway.read_overrides[9] = requests.Timeout("pre-restoration read lost")
+        result: RunResult = self.execute()
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+        self.assertEqual("FAIL", result.outcomes[AuthMech.M2M_API_BEARER_RW])
+        self.assertEqual("FAIL", result.outcomes[target.RESTORE])
+        self.assertIn("pre-restoration read lost", self.evidence)
+        self.assertIn('"mechanism": "final restoration and non-mutation", "result": "FAIL"', self.evidence)
+        self.assertIn(CLEAR_BODY, [call.body for call in self.config_writes()])
+        self.assert_restored()
+
+    def test_persistent_output_failure_after_provisioning_still_finishes_cleanup_and_evidence(self) -> None:
+        def output(message: str) -> None:
+            if self.gateway.ro_key or self.gateway.rw_key:
+                raise BrokenPipeError("closed output after provisioning")
+            self.output.append(message)
+
+        result: RunResult = target.execute_test_5_5_5_2_a(
+            self.root, self.gateway.session, now=lambda: NOW, random_bytes=UniqueRandom(),
+            ecc_generate=fixed_ecc, output=output,
+        )
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+        self.assertEqual("ERROR", result.outcomes[target.SETUP])
+        self.assertEqual("NOT RUN", result.outcomes[AuthMech.M2M_API_BEARER_RO])
+        self.assert_restored()
+        self.assertIn(CLEAR_BODY, [call.body for call in self.config_writes()])
+        logs: list[Path] = list((self.root / "logs").glob("*.log"))
+        evidence: str = logs[0].read_text(encoding="utf-8")
+        self.assertIn("closed output after provisioning", evidence)
+        self.assertIn("ALL CHECK OUTCOMES", evidence)
+        self.assertIn("OVERALL VERDICT: ERROR", evidence)
+
+    def test_output_failure_only_at_recovery_notice_keeps_fail_outcomes_and_finalizes(self) -> None:
+        self.gateway.commit_side_effect = True
+
+        def output(message: str) -> None:
+            if message.startswith("USER ACTION REQUIRED:"):
+                raise BrokenPipeError("recovery notice output lost")
+            self.output.append(message)
+
+        result: RunResult = target.execute_test_5_5_5_2_a(
+            self.root, self.gateway.session, now=lambda: NOW, random_bytes=UniqueRandom(),
+            ecc_generate=fixed_ecc, output=output,
+        )
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+        self.assertEqual("FAIL", result.outcomes[AuthMech.M2M_API_BEARER_RW])
+        self.assertEqual("FAIL", result.outcomes[target.RESTORE])
+        evidence: str = next((self.root / "logs").glob("*.log")).read_text(encoding="utf-8")
+        self.assertIn("recovery notice output lost", evidence)
+        self.assertIn("ALL CHECK OUTCOMES", evidence)
+        self.assertIn("OVERALL VERDICT: ERROR", evidence)
+        self.assert_restored()
+
+    def test_final_evidence_write_failure_promotes_fail_without_erasing_check_outcomes(self) -> None:
+        phase: str
+        for phase in ("outcomes", "finish"):
+            with self.subTest(phase=phase):
+                self.gateway.bad_redirect = True
+                original_write: Callable[..., None] = EvidenceLog.write
+                original_finish: Callable[..., None] = EvidenceLog.finish
+                failed: bool = False
+
+                def write(log: EvidenceLog, label: str, value: Any = "", *,
+                          selected: str = phase, delegate: Callable[..., None] = original_write) -> None:
+                    nonlocal failed
+                    if selected == "outcomes" and label == "ALL CHECK OUTCOMES" and not failed:
+                        failed = True
+                        raise OSError("final outcomes write lost")
+                    delegate(log, label, value)
+
+                def finish(log: EvidenceLog, verdict: str, now: Callable[[], datetime], *,
+                           selected: str = phase, delegate: Callable[..., None] = original_finish) -> None:
+                    nonlocal failed
+                    if selected == "finish" and not failed:
+                        failed = True
+                        raise OSError("final footer lost")
+                    delegate(log, verdict, now)
+
+                with mock.patch.object(EvidenceLog, "write", write), mock.patch.object(EvidenceLog, "finish", finish):
+                    result: RunResult = self.execute()
+                self.assertTrue(failed)
+                self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+                self.assertEqual("FAIL", result.outcomes[AuthMech.LAN_WEBUI_DEFAULT])
+                self.assertIn("OVERALL VERDICT: ERROR", self.evidence)
+                self.assertTrue(self.output[-1].startswith("Overall verdict: ERROR"))
+                self.assertEqual([], self.config_writes())
+
+    def test_initial_reporting_failure_finishes_evidence_without_dut_activity(self) -> None:
+        def output(_message: str) -> None:
+            raise BrokenPipeError("initial output lost")
+
+        result: RunResult = target.execute_test_5_5_5_2_a(
+            self.root, self.gateway.session, now=lambda: NOW, output=output,
+        )
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+        self.assertEqual("ERROR", result.outcomes[target.SETUP])
+        self.assertEqual([], self.gateway.calls)
+        evidence: str = next((self.root / "logs").glob("*.log")).read_text(encoding="utf-8")
+        self.assertIn("ALL CHECK OUTCOMES", evidence)
+        self.assertIn("OVERALL VERDICT: ERROR", evidence)
+
+    def test_initial_evidence_header_failure_finishes_without_dut_activity(self) -> None:
+        original_write: Callable[..., None] = EvidenceLog.write
+
+        def write(log: EvidenceLog, label: str, value: Any = "") -> None:
+            if label == "TEST CASE AND UNIT":
+                raise OSError("initial header lost")
+            original_write(log, label, value)
+
+        with mock.patch.object(EvidenceLog, "write", write):
+            result: RunResult = self.execute()
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+        self.assertEqual("ERROR", result.outcomes[target.SETUP])
+        self.assertEqual([], self.gateway.calls)
+        self.assertIn("initial header lost", self.evidence)
+        self.assertIn("OVERALL VERDICT: ERROR", self.evidence)
+
+    def test_terminal_verdict_output_failure_is_error_in_final_evidence(self) -> None:
+        self.gateway.bad_redirect = True
+
+        def output(message: str) -> None:
+            if message.startswith("Overall verdict:"):
+                raise BrokenPipeError("verdict output lost")
+            self.output.append(message)
+
+        result: RunResult = target.execute_test_5_5_5_2_a(
+            self.root, self.gateway.session, now=lambda: NOW, output=output,
+        )
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+        self.assertEqual("FAIL", result.outcomes[AuthMech.LAN_WEBUI_DEFAULT])
+        evidence: str = next((self.root / "logs").glob("*.log")).read_text(encoding="utf-8")
+        self.assertIn("verdict output lost", evidence)
+        self.assertIn("OVERALL VERDICT: ERROR", evidence)
+        self.assertEqual([], self.config_writes())
+
+    def test_evidence_creation_failure_returns_error_without_dut_activity(self) -> None:
+        with mock.patch.object(EvidenceLog, "create", side_effect=OSError("cannot create log")):
+            result: RunResult = self.execute_without_log()
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+        self.assertEqual("ERROR", result.outcomes[target.SETUP])
+        self.assertEqual([], self.gateway.calls)
+        self.assertEqual("Overall verdict: ERROR", self.output[-1])
+
+    def execute_without_log(self) -> RunResult:
+        return target.execute_test_5_5_5_2_a(
+            self.root, self.gateway.session, now=lambda: NOW, output=self.output.append,
+        )
+
+    def test_direct_progress_callback_failure_cannot_skip_restoration(self) -> None:
+        log: EvidenceLog = EvidenceLog.create(self.root / "direct", "progress", lambda: NOW)
+        self.addCleanup(log.finish, "ERROR", lambda: NOW)
+        broken: bool = False
+
+        def progress(_message: str) -> None:
+            nonlocal broken
+            if self.gateway.ro_key or self.gateway.rw_key:
+                broken = True
+            if broken:
+                raise BrokenPipeError("persistent progress failure")
+
+        runner: target.FunctionalTest_5_5_5_2_a = target.FunctionalTest_5_5_5_2_a(
+            CONFIG, log, self.gateway.session, UniqueRandom(), fixed_ecc, progress, self.output.append,
+        )
+        result: RunResult = runner.run()
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+        self.assert_restored()
+        self.assertIn(CLEAR_BODY, [call.body for call in self.config_writes()])
+
+    def test_persistent_evidence_failure_after_provisioning_cannot_block_recovery_http(self) -> None:
+        log: EvidenceLog = EvidenceLog.create(self.root / "direct", "broken-stream", lambda: NOW)
+        self.addCleanup(log._stream.close)
+
+        def progress(_message: str) -> None:
+            if self.gateway.ro_key or self.gateway.rw_key:
+                log._stream.close()
+
+        runner: target.FunctionalTest_5_5_5_2_a = target.FunctionalTest_5_5_5_2_a(
+            CONFIG, log, self.gateway.session, UniqueRandom(), fixed_ecc, progress, self.output.append,
+        )
+        result: RunResult = runner.run()
+        self.assertTrue(log._stream.closed)
+        self.assertTrue(runner.evidence.failed)
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+        self.assertEqual("ERROR", result.outcomes[target.SETUP])
+        self.assert_restored()
+        self.assertIn(CLEAR_BODY, [call.body for call in self.config_writes()])
+        self.assertEqual([RO, RW], [call.bearer_token for call in self.gateway.calls[-2:]])
+        self.assertIsNotNone(result.recovery_message)
+
     def test_recovery_denial_or_lost_response_falls_back_in_order(self) -> None:
         body: dict[str, str]
         lost: bool
@@ -429,7 +722,7 @@ class FunctionalImplementationTests(unittest.TestCase):
                                                           error=requests.Timeout("lost cleanup") if lost else None,
                                                           bearer_only=True)]
                     result: RunResult = self.execute()
-                    self.assertEqual(0, result.exit_code, self.evidence)
+                    self.assertEqual(2, result.exit_code, self.evidence)
                     restores: list[RecordedRequest] = [call for call in self.config_writes() if call.body == body]
                     self.assertEqual([RW, None], [call.bearer_token for call in restores])
                     self.assert_restored()
@@ -559,6 +852,33 @@ class FunctionalImplementationTests(unittest.TestCase):
         self.assertEqual("FAIL", result.outcomes[AuthMech.LAN_WEBUI_DEFAULT])
         self.assertEqual([], self.config_writes())
         self.assertEqual("PASS", result.outcomes[target.RESTORE])
+
+    def test_failed_cleanup_save_is_error_despite_runtime_restoration_and_token_rejection(self) -> None:
+        self.gateway.fail_cleanup_save = True
+        result: RunResult = self.execute()
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+        self.assertEqual("ERROR", result.outcomes[target.RESTORE])
+        self.assert_restored()
+        self.assertEqual(RO, self.gateway.persisted_ro_key)
+        self.assertEqual(RW, self.gateway.persisted_rw_key)
+        self.assertIn("Flash restoration is unverified", result.recovery_message or "")
+        self.assertIn(result.recovery_message, self.output)
+        self.assertIn("flash persistence unverified", self.evidence)
+        # The HTTP checks saw revoked keys, but a reboot restores the last saved credentials.
+        log: EvidenceLog = EvidenceLog.create(self.root / "after-reboot", "verify", lambda: NOW)
+        self.addCleanup(log.finish, "ERROR", lambda: NOW)
+        runner: target.FunctionalTest_5_5_5_2_a = target.FunctionalTest_5_5_5_2_a(
+            CONFIG, log, self.gateway.session, output=self.output.append,
+        )
+        token: str
+        response: requests.Response
+        for token in (RO, RW):
+            response = runner._request("GET", "/ruuvi.json", token=token)
+            self.assertEqual(401, response.status_code)
+        self.gateway.power_cycle()
+        for token in (RO, RW):
+            response = runner._request("GET", "/ruuvi.json", token=token)
+            self.assertEqual(200, response.status_code)
 
     def test_main_returns_runner_exit_code(self) -> None:
         code: int
