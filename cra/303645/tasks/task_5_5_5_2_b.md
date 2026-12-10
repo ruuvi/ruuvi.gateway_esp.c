@@ -10,9 +10,9 @@ and an on-link ARP/neighbor entry or equivalent trusted context; do not filter f
 
 Read the [automation assessment](../Functional_Test_Automation_Assessment.md),
 [test README](../tests/README.md), [CRA test rules](../tests/AGENTS.md), and
-[shared-library API](../tests/lib/README.md) before implementing this task. The assessment
-classifies this unit as AUTO; that is feasibility, not an implemented test or a recorded live
-verdict. The runner and paired implementation suite named below are future deliverables.
+[shared-library API](../tests/lib/README.md). The assessment classifies this unit as AUTO.
+The runner and paired offline suite implement the procedure. A functional verdict requires
+evidence from the DUT.
 
 - Use Python 3.8 and explicit, accurate annotations for every variable, parameter, return value,
   constant, attribute, fixture, and local binding. Follow the rules for loop, unpacking, context,
@@ -43,12 +43,11 @@ verdict. The runner and paired implementation suite named below are future deliv
 
 ## Authoritative mDNS documentation prerequisite
 
-The source IXIT documents in this branch do not yet declare `LogIntf-mDNS-Responder` or
-`SoftServ-Local-mDNS-Discovery`. Updating those authoritative documents is a separate task.
-Before mutation or scanning, require actual ID declaration headings in `ixit_28-LogIntf.md` and
-`ixit_13-SoftServ.md`, respectively. Missing declarations are a documentation-gap setup ERROR;
-the expected model alone must never allowlist UDP/5353. A live PASS requires those updates first.
-Offline success fixtures supply independently authored declarations to exercise the later checks.
+[IXIT 28](../ixit_28-LogIntf.md) declares `LogIntf-mDNS-Responder` and distinguishes the
+dynamic SNTP client source port from server UDP/123. [IXIT 13](../ixit_13-SoftServ.md) declares
+`SoftServ-Local-mDNS-Discovery`. Before mutation or scanning, the runner checks for both mDNS
+declaration headings. A missing heading is a documentation-gap setup ERROR. The offline suite
+uses copies of the checked-in documents so it can exercise the missing-declaration case.
 
 ## Mandatory factory-default precondition and recovery
 

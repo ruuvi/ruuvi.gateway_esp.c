@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import socket
 import struct
 import subprocess
@@ -25,7 +26,7 @@ from lib.config import FACTORY_RESET_MESSAGE, default_config_values
 from lib.gateway import GatewayApi, GatewayCfgDesc, GatewayCfgLanAuthType
 from lib.http_api import HttpMethod
 from lib.models import DutConfig, RunResult
-from lib.netscan import DatagramSocket
+from lib.netscan import DatagramSocket, ResolveRecords
 from test_support.fake_gateway import DefaultAuthGateway, FakeResponse, FakeSession, RecordedRequest
 
 CONFIG: DutConfig = DutConfig("00:11:22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF", "gateway.local")
@@ -409,12 +410,9 @@ class NetworkSurfaceRunnerTests(unittest.TestCase):
         )
         self.ixit_directory: Path = self.directory / "ixit"
         self.ixit_directory.mkdir()
-        self.ixit_directory.joinpath("ixit_28-LogIntf.md").write_text(
-            "### **ID**: LogIntf-mDNS-Responder\n\nUDP 5353 inbound responder.\n", encoding="utf-8",
-        )
-        self.ixit_directory.joinpath("ixit_13-SoftServ.md").write_text(
-            "### **ID**: SoftServ-Local-mDNS-Discovery\n\nLAN DNS-SD discovery service.\n", encoding="utf-8",
-        )
+        filename: str
+        for filename in ("ixit_28-LogIntf.md", "ixit_13-SoftServ.md"):
+            shutil.copyfile(target.IXIT_DIRECTORY / filename, self.ixit_directory / filename)
         self.gateway: ScanGateway = ScanGateway()
         self.nmap: FakeNmap = FakeNmap()
         self.nmap.udp_ambiguous[64053] = "closed|filtered"
@@ -426,7 +424,7 @@ class NetworkSurfaceRunnerTests(unittest.TestCase):
     def execute(self, *, privilege: bool | None = True,
                 find_executable: bool = True, resolvable: bool = True) -> RunResult:
         selected_privilege: bool = bool(privilege)
-        def resolve(_host: str, _port: int | None, **_kwargs: Any) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        def resolve(_host: str, _port: int | None, **_kwargs: Any) -> ResolveRecords:
             if not resolvable:
                 raise OSError("name not found")
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.10", 0))]
