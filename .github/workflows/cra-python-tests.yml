@@ -5,16 +5,14 @@ on:
     branches: [ master ]
     paths:
       - "cra/303645/tests/**"
-      - "cra/303645/ixit_13-SoftServ.md"
-      - "cra/303645/ixit_28-LogIntf.md"
+      - "cra/303645/*.md"
       - ".github/workflows/cra-python-tests.yml"
       - "gw_cfg_default/**"
   pull_request:
     branches: [ '*' ]
     paths:
       - "cra/303645/tests/**"
-      - "cra/303645/ixit_13-SoftServ.md"
-      - "cra/303645/ixit_28-LogIntf.md"
+      - "cra/303645/*.md"
       - ".github/workflows/cra-python-tests.yml"
       - "gw_cfg_default/**"
   workflow_dispatch:
