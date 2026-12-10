@@ -22,7 +22,7 @@ from lib.config import FACTORY_RESET_MESSAGE, default_config_values
 from lib.gateway import GatewayCfgDesc, GatewayCfgLanAuthType, GatewayClient
 from lib.http_api import HttpMethod
 from lib.models import DutConfig, RunResult
-from lib.netscan import DatagramSocket, ExtraportsGroup, PortObservation, ScanResult
+from lib.netscan import DatagramSocket, ExtraportsGroup, PortObservation, ResolveRecords, ScanResult
 from test_support.fake_gateway import DefaultAuthGateway, FakeResponse, FakeSession, RecordedRequest
 
 CONFIG: DutConfig = DutConfig("00:11:22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF", "gateway.local")
@@ -274,16 +274,7 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
         )
         self.ixit_directory: Path = self.directory / "ixit"
         self.ixit_directory.mkdir()
-        # Preserve all actual declarations; only this offline fixture adds the pending mDNS entry.
         self.ixit_text: str = Path(__file__).resolve().parents[1].joinpath("ixit_28-LogIntf.md").read_text(encoding="utf-8")
-        self.ixit_text = self.ixit_text.replace(
-            "## Summary Matrix for the Technical File",
-            "### **ID**: LogIntf-mDNS-Responder\n\n"
-            "#### Description\n\nInbound mDNS responder, UDP 5353, on LAN/WLAN.\n\n"
-            "#### Access\n\n* `PhyIntf-Ethernet` (LAN)\n* `PhyIntf-WiFi` (WLAN)\n\n"
-            "#### Status\n\nEnabled.\n\n## Summary Matrix for the Technical File",
-        )
-        self.ixit_text += "\n| `LogIntf-mDNS-Responder` | Server / 5353 | mDNS / UDP | Yes (LAN / WLAN) | Enabled | None |\n"
         (self.ixit_directory / "ixit_28-LogIntf.md").write_text(self.ixit_text, encoding="utf-8")
         self.gateway: ScanGateway = ScanGateway()
         self.nmap: FakeNmap = FakeNmap()
@@ -296,10 +287,14 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
 
     def execute(self, *, privilege: bool = True, executable: bool = True,
                 resolvable: bool = True, addresses: tuple[str, ...] = ("192.0.2.10",)) -> RunResult:
-        def resolve(_host: str, _port: int | None, **_kwargs: Any) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        def resolve(_host: str, _port: int | None, **_kwargs: Any) -> ResolveRecords:
             if not resolvable:
                 raise OSError("name not found")
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0)) for address in addresses]
+            records: ResolveRecords = []
+            address: str
+            for address in addresses:
+                records.append((socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0)))
+            return records
 
         return target.execute_test_5_6_1_2_c(
             self.directory, session_factory=lambda: ScanSession(self.gateway, self.wire_calls, self.wire_hosts),
@@ -456,7 +451,7 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
                             scan_function: Callable[..., ScanResult] = real_scan, **kwargs: Any) -> ScanResult:
                     return scan_result if ports == "1-65535" else scan_function(ip, ports, **kwargs)
 
-                with patch("test_5_6_1_2_c.run_udp_scan", side_effect=acquire):
+                with patch.object(target, "run_udp_scan", side_effect=acquire):
                     result: RunResult = self.execute()
                 expected: str = "PASS" if hidden_count == 0 else "ERROR"
                 self.assertEqual(expected, result.verdict)
@@ -488,7 +483,7 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
         # The HTTP transport must receive the selected literal and never resolve that name.
         client_factory: MagicMock
         with patch.object(target.socket, "getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")), \
-                patch("test_5_6_1_2_c.GatewayClient", wraps=GatewayClient) as client_factory:
+                patch.object(target, "GatewayClient", wraps=GatewayClient) as client_factory:
             result: RunResult = self.execute(addresses=("192.0.2.10", "192.0.2.99"))
         client_factory.assert_called_once()
         self.assertEqual("http://192.0.2.10", client_factory.call_args[0][0].base_url)
@@ -546,8 +541,10 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
         original: str
         changed: str
         for original, changed in (
-            ("UDP 5353", "UDP 5354"), ("Enabled.", "Disabled."),
-            ("Inbound mDNS responder", "Outbound mDNS client"),
+            ("UDP Port 5353", "UDP Port 5354"),
+            ("Enabled in the initialized, network-connected state.", "Disabled."),
+            ("runs an mDNS responder", "runs an mDNS client"),
+            ("server destination port", "fixed client source port"),
         ):
             with self.subTest(original=original):
                 self.setUp()

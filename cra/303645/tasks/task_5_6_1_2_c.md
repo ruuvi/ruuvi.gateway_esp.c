@@ -118,8 +118,8 @@ c: Undocumented Logical Interfaces (Network Scanning)**.
 
 The test must run against a physical Ruuvi Gateway and prove, by active network discovery, that in
 the **initialized operational state** the DUT exposes **only the logical network interfaces declared
-as enabled in [`IXIT 28-LogIntf`](../ixit_28-LogIntf.md)** — the Port 80 HTTP server and,
-after the required separate IXIT declaration update, the Port 5353 mDNS responder — and that **every interface declared _Disabled_ or _Transient_ is genuinely not
+as enabled in [`IXIT 28-LogIntf`](../ixit_28-LogIntf.md)** — the Port 80 HTTP server and
+the Port 5353 mDNS responder — and that **every interface declared _Disabled_ or _Transient_ is genuinely not
 listening**. Every open socket found by the scan must map to an _enabled_ IXIT 28 entry; every open
 socket without such an entry, and any transient/disabled interface that is unexpectedly active, must
 be reported as a finding.
@@ -221,22 +221,16 @@ that responder. The test must:
 
 ## IXIT declaration prerequisite and safe partial writes
 
-The checked-in IXIT 28 currently lists 15 interfaces and does **not** declare
-`LogIntf-mDNS-Responder`. The model and mDNS PASS contributions described above are conditional
-on a separately reviewed IXIT update declaring that interface. The runner checks the authoritative
-complete ID inventory and every authoritative summary row (ID, role/port, protocol, access and
-status) against the reviewed model before scanning or mutation. Whitespace-normalized
-Description/Access/Status text is pinned by per-interface SHA-256 digests, so prose contradicting
-the summary also stops setup; wording changes require explicit review and digest/model updates. Missing, duplicate, renamed,
-unexpected or changed declarations are setup **ERROR**, never an
-implicit allowlist or inventory-completeness PASS. Offline success fixtures explicitly supply the
-future heading and matching summary declaration; they are not evidence that the current IXIT contains it.
-An IXIT change requires a reviewed update of the model and declaration expectations, rather than
-automatically allowing new listeners. A heading alone is insufficient. The pending mDNS model
-expects Description `Inbound mDNS responder, UDP 5353, on LAN/WLAN.`, Access bullets
-`PhyIntf-Ethernet` (LAN) and `PhyIntf-WiFi` (WLAN), Status `Enabled.`, and summary
-`Server / 5353`, `mDNS / UDP`, `Yes (LAN / WLAN)`, `Enabled`. These are future prerequisites;
-a separately reviewed declaration with different wording requires updating the pinned model.
+[IXIT 28](../ixit_28-LogIntf.md) lists 16 logical interfaces. It declares the mDNS responder
+on UDP/5353 and the SNTP client with a dynamic local source port and server destination UDP/123.
+Before scanning or mutation, the runner checks the complete ID inventory and each summary row's
+role/port, protocol, access and status against the reviewed model. Per-interface SHA-256 digests
+also pin the whitespace-normalized Description, Access and Status fields. A missing, duplicate,
+renamed, unexpected or changed declaration produces a setup **ERROR**.
+
+The offline suite starts each case with a copy of the checked-in IXIT. Negative cases change that
+copy to verify rejection. Changes to the authoritative fields require review before updating the
+expected rows or digests.
 
 Record a separate `COVERAGE LIMITATION` for `LogIntf-WiFi-WPS-Client`: transient 802.11 management
 traffic is outside this TCP/UDP LAN scan, and WPS inactivity remains unverified even when all LAN

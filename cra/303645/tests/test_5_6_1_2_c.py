@@ -122,7 +122,7 @@ IXIT_SUMMARY_DECLARATIONS: tuple[tuple[str, ...], ...] = (
     ('LogIntf-Custom-Stream-Telemetry', 'Client / Config', 'MQTT/MQTTS/WS/WSS', 'Yes (Local Network)', 'Disabled'),
     ('LogIntf-Cloud-HTTPS-Status', 'Client / 443', 'HTTPS', 'Yes (WAN Network)', 'Enabled'),
     ('LogIntf-FW-Update-Client', 'Client / 443', 'HTTPS', 'Yes (WAN Network)', 'Enabled'),
-    ('LogIntf-Time-NTP-Client', 'Client / 123', 'NTP / UDP', 'Yes (WAN Network)', 'Enabled'),
+    ('LogIntf-Time-NTP-Client', 'Client / dynamic source → server 123', 'NTP / UDP', 'Yes (WAN Network)', 'Enabled'),
     ('LogIntf-Network-DHCP-Client', 'Client / 67, 68', 'DHCP / UDP', 'Yes (Local Network)', 'Enabled'),
     ('LogIntf-Hotspot-DHCP-Server', 'Server / 67, 68', 'DHCP / UDP', 'No (Local Media Only)', 'Transient'),
     ('LogIntf-Network-DNS-Client', 'Client / 53', 'DNS / UDP', 'Yes (Local Network)', 'Enabled'),
@@ -134,17 +134,15 @@ IXIT_SUMMARY_DECLARATIONS: tuple[tuple[str, ...], ...] = (
 )
 
 
-# Reviewed Description/Access/Status text, whitespace-normalized; disagreement with the
-# summary must fail closed too. Pending mDNS text is an explicit future prerequisite,
-# not an assertion that the checked-in IXIT already declares it.
+# Pin the reviewed Description, Access and Status fields independently of the summary rows.
 IXIT_DECLARATION_DIGESTS: dict[str, str] = {
-    "LogIntf-HTTP-Server": "644c2a3fe9558d65f062384f08f64dbcfc1972dfe04e291f6238512bc172fbf4",
+    "LogIntf-HTTP-Server": "40edb4cd4dff8c03426d9be38bb123502207d9ee974bb0c9806bc6f0d057a738",
     "LogIntf-Cloud-HTTPS-Telemetry": "9b82f31ce0cee35021362906558f13f62606549fbd207484891bcab93852342e",
     "LogIntf-Custom-HTTP-Telemetry": "b146e3f5a7a87ab150df40d6a1d083503d589f6d8f312929830cb70b57ae6fe8",
     "LogIntf-Custom-Stream-Telemetry": "b7d3ada6d0ff132c2fd0dfd6b55e6ecba105b4df0654d9f28165ddd7a4644034",
     "LogIntf-Cloud-HTTPS-Status": "b4fc595d02b409f718f7d57865c3c60bbdcc37463fc6a07037aada950f4d5c20",
     "LogIntf-FW-Update-Client": "f7810b6d770abcc9281ac2068819f1afbe460ba2d5b88d6ae99ea80230f7736e",
-    "LogIntf-Time-NTP-Client": "cb0ea4e2cb1c71b8181fe1c5aaa5b3da7165c75957b1bbfec71c8e4f1cfe36f0",
+    "LogIntf-Time-NTP-Client": "3567ab9a2d0bc17fc5d9e11ea4d6216ed12f5e48d691c0aa0ab842588dddd00d",
     "LogIntf-Network-DHCP-Client": "a80db05a263e8e000fceb65843646d8de9d601ead15aabd6421b6460b175c093",
     "LogIntf-Hotspot-DHCP-Server": "1a1db6435a3dc53a996a74a82233bfdf69c50f0c0db491ba1eb1edc53c5e73aa",
     "LogIntf-Network-DNS-Client": "b553aac6e8b522e5e3d3157d4ae286461f0c82b2807cbea2ff611b6c92d534a8",
@@ -153,7 +151,7 @@ IXIT_DECLARATION_DIGESTS: dict[str, str] = {
     "LogIntf-USB-UART-Log-Stream": "cabbba57cfb83d6620b7eab7ebfa34eccc747a6f816e1443172671201734d800",
     "LogIntf-USB-Boot-Flasher": "93ca1dcf8c3b7a74a581cfbb954010827eee8c16d58e3db30d10090d5324b4b0",
     "LogIntf-Internal-SWD-Bus": "fe70c1aac65f0b5733d65a760e58842b596b1da6dfa101062d2e741f2da8460e",
-    "LogIntf-mDNS-Responder": "baca75b49931c2169353e62c1b159399ff79b82016e03c8c65e5e0b52a59bf2e",
+    "LogIntf-mDNS-Responder": "748a0026e2b59e4056a040d0a35f1ce7bc51d7b40584c164e5782dcdae092dd4",
 }
 
 
