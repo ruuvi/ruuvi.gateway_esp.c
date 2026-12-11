@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 import requests
 
 import test_5_6_1_2_c as target
+import wps_observation as wps
 from lib.config import FACTORY_RESET_MESSAGE, default_config_values
 from lib.gateway import GatewayCfgDesc, GatewayCfgLanAuthType, GatewayClient
 from lib.http_api import HttpMethod
@@ -286,7 +287,8 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
         self.wire_hosts: list[str] = []
 
     def execute(self, *, privilege: bool = True, executable: bool = True,
-                resolvable: bool = True, addresses: tuple[str, ...] = ("192.0.2.10",)) -> RunResult:
+                resolvable: bool = True, addresses: tuple[str, ...] = ("192.0.2.10",),
+                wps_settings: Path | None = None) -> RunResult:
         def resolve(_host: str, _port: int | None, **_kwargs: Any) -> ResolveRecords:
             if not resolvable:
                 raise OSError("name not found")
@@ -297,7 +299,7 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
             return records
 
         return target.execute_test_5_6_1_2_c(
-            self.directory, session_factory=lambda: ScanSession(self.gateway, self.wire_calls, self.wire_hosts),
+            self.directory, wps_settings=wps_settings, session_factory=lambda: ScanSession(self.gateway, self.wire_calls, self.wire_hosts),
             runner=self.nmap, resolver=resolve, socket_factory=lambda family, kind: self.mdns,
             find_executable=lambda name: "/usr/bin/nmap" if executable else None,
             local_ip=lambda dut_ip: "192.0.2.20", capture_factory=lambda: self.ntp_capture,
@@ -389,6 +391,31 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
         self.assertEqual(progress, [line.split("] ", 1)[1] for line in evidence.splitlines()
                                     if "] [Step " in line])
         self.assertIn("Overall verdict: PASS", self.lines)
+
+    def test_wps_outcomes_are_separate_from_lan_and_restoration(self) -> None:
+        outcome: str
+        for outcome in ("PASS", "FAIL", "ERROR"):
+            with self.subTest(wps=outcome):
+                self.setUp()
+                with patch.object(wps, "observe_wps", return_value=(outcome, "radio result")):
+                    result: RunResult = self.execute(wps_settings=self.directory / "wps.json")
+                self.assertEqual("PASS", result.outcomes["LAN"])
+                self.assertEqual("PASS", result.outcomes["NTP configuration restoration"])
+                self.assertEqual(outcome, result.outcomes["WPS"])
+                self.assertEqual(outcome, result.verdict)
+                self.assertIn("LAN verdict: PASS", self.lines)
+                self.assertIn(f"WPS verdict: {outcome} (radio result)", self.lines)
+
+    def test_missing_control_settings_leave_lan_pass_intact(self) -> None:
+        result: RunResult = self.execute(wps_settings=self.directory / "absent.json")
+        self.assertEqual(("PASS", "ERROR", 2), (result.outcomes["LAN"], result.outcomes["WPS"], result.exit_code))
+
+    def test_wps_cannot_run_before_dut_identity_validation(self) -> None:
+        self.gateway.include_mac = False
+        with patch.object(wps, "observe_wps") as observe:
+            result: RunResult = self.execute(wps_settings=self.directory / "wps.json")
+        observe.assert_not_called()
+        self.assertEqual(("ERROR", "NOT RUN"), (result.outcomes["LAN"], result.outcomes["WPS"]))
 
     def test_enumerated_full_range_udp_xml_supports_exact_sntp_coverage(self) -> None:
         self.nmap.udp_xml_layout = "enumerated"
@@ -545,6 +572,7 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
             ("Enabled in the initialized, network-connected state.", "Disabled."),
             ("runs an mDNS responder", "runs an mDNS client"),
             ("server destination port", "fixed client source port"),
+            ("enables WPS automatically", "never enables WPS automatically"),
         ):
             with self.subTest(original=original):
                 self.setUp()
@@ -1118,6 +1146,95 @@ class TcpdumpCaptureTests(unittest.TestCase):
     def test_collect_requires_started_capture(self) -> None:
         with self.assertRaisesRegex(target.ScanError, "not started"):
             self.capture.collect(25)
+
+
+class WpsObservationTests(unittest.TestCase):
+    station: str = "02:99:99:00:00:11"
+    ap: str = "02:99:99:00:00:aa"
+
+    def setUp(self) -> None:
+        temp: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory: Path = Path(temp.name)
+        self.settings: Path = self.directory / "config.json"
+        self.settings.write_text(json.dumps({"monitor": "mon0", "frequency_mhz": 2412, "reference_bssid": self.ap,
+                                             "dut_info": "info.json", "positive_control": "active.pcapng"}))
+        self.info: Path = self.directory / "info.json"
+        self.info.write_text(json.dumps({"ESP_FW": "v1.17.7", "DEVICE_ID": CONFIG.gw_id, "DEVICE_ADDR": CONFIG.gw_mac,
+                                        "WIFI_MAC": self.station, "ETHERNET_MAC": "02:99:99:00:00:12"}))
+        (self.directory / "active.pcapng").write_bytes(b"control fixture")
+        self.evidence: MagicMock = MagicMock(spec=target.EvidenceLog)
+        self.evidence.path = self.directory / "run.log"
+        self.control: str = self.frame(5, self.station, probe=True) + self.frame(6, self.ap)
+        self.initialized: str = "".join(self.frame(t, self.ap) for t in range(100, 221, 2))
+        self.stats: str = "Packets received/dropped on interface 'mon0': 61/0 (pcap:0/dumpcap:0/flushed:0/ps_ifdrop:0)"
+        self.monitor: str = "type monitor\nchannel 1 (2412 MHz), width: 20 MHz"
+        self.capture_count: int = 0
+
+    @staticmethod
+    def frame(epoch: int, sender: str, *, probe: bool = False) -> str:
+        return "\t".join([str(epoch), "2412", sender, "0x04" if probe else "", "0x01" if probe else "",
+                          "0x0004" if probe else "", "0", "60", "60", ""]) + "\n"
+
+    def tool(self, command: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        self.assertGreater(timeout, 0)
+        if command[0] == "iw":
+            return subprocess.CompletedProcess(command, 0, self.monitor, "")
+        if command[0] == "dumpcap":
+            self.capture_count += 1
+            capture_filter: str = command[command.index("-f") + 1]
+            self.assertIn(f"subtype probe-req and wlan addr2 {self.station}", capture_filter)
+            self.assertIn(f"subtype beacon and wlan addr2 {self.ap}", capture_filter)
+            self.assertNotIn(CONFIG.gw_mac.lower(), capture_filter)
+            Path(command[-1]).write_bytes(b"initialized fixture")
+            return subprocess.CompletedProcess(command, 0, "", self.stats)
+        self.assertEqual("tshark", command[0])
+        body: str = self.control if command[command.index("-r") + 1].endswith("active.pcapng") else self.initialized
+        return subprocess.CompletedProcess(command, 0, body, "")
+
+    def observe(self) -> str:
+        with patch.object(wps, "run_tool", self.tool), patch.object(wps.time, "time", side_effect=[100.0, 220.0]):
+            return wps.observe_wps(self.settings, CONFIG, "v1.17.7", self.evidence, wps.time.monotonic() - 70)[0]
+
+    def test_scoped_negative_and_positive_observations(self) -> None:
+        self.assertEqual("PASS", self.observe())
+        self.initialized += self.frame(220, self.station, probe=True)
+        self.assertEqual("FAIL", self.observe())
+
+    def test_no_pass_on_gaps_drops_or_unclassified_wps(self) -> None:
+        self.stats = ""
+        self.assertEqual("ERROR", self.observe())
+        self.stats = "Packets received/dropped on interface 'mon0': 61/3"
+        self.assertEqual("ERROR", self.observe())
+        self.stats = self.stats.replace("/3", "/0")
+        self.initialized += self.frame(220, self.station, probe=True).replace("0x0004", "0x0000")
+        self.assertEqual("ERROR", self.observe())
+        self.initialized = self.frame(100, self.ap) + self.frame(220, self.ap)
+        self.assertEqual("ERROR", self.observe())
+
+    def test_no_capture_for_wrong_control_identity_or_channel(self) -> None:
+        before: str = self.control
+        self.control = self.control.replace(self.station, self.ap)
+        with self.assertRaisesRegex(ValueError, "positive control"):
+            self.observe()
+        self.control = before
+        self.monitor = self.monitor.replace("2412", "2437")
+        with self.assertRaisesRegex(ValueError, "monitor interface"):
+            self.observe()
+        self.info.write_text(self.info.read_text().replace(CONFIG.gw_mac, "00:11:22:33:44:55"))
+        with self.assertRaisesRegex(ValueError, "verified DUT"):
+            self.observe()
+        self.assertEqual(0, self.capture_count)
+
+    def test_wrong_firmware_and_ethernet_station_mixup_reject_capture(self) -> None:
+        original: str = self.info.read_text()
+        self.info.write_text(original.replace("v1.17.7", "v1.17.6"))
+        with self.assertRaisesRegex(ValueError, "firmware"):
+            self.observe()
+        self.info.write_text(original.replace(self.station, "02:99:99:00:00:12"))
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            self.observe()
+        self.assertEqual(0, self.capture_count)
 
 
 if __name__ == "__main__":

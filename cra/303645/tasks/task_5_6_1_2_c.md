@@ -232,9 +232,9 @@ The offline suite starts each case with a copy of the checked-in IXIT. Negative 
 copy to verify rejection. Changes to the authoritative fields require review before updating the
 expected rows or digests.
 
-Record a separate `COVERAGE LIMITATION` for `LogIntf-WiFi-WPS-Client`: transient 802.11 management
-traffic is outside this TCP/UDP LAN scan, and WPS inactivity remains unverified even when all LAN
-checks PASS. Do not treat an inactive hotspot statement as an observation of WPS frames.
+By default, record a separate `COVERAGE LIMITATION` for `LogIntf-WiFi-WPS-Client`. The optional
+[WPS observation](#optional-wps-observation) adds radio evidence for one monitored channel. The
+LAN verdict always uses the original 12 checks.
 
 When targeted hotspot probes conclusively resolve ambiguous UDP 53/67/68 to closed or open,
 remove those ports from each unresolved ambiguity set and its count, including `closed|filtered`,
@@ -440,6 +440,62 @@ the UDP portion (documented; unprivileged → UDP ERROR). `tcpdump` and permissi
 UDP/123 traffic are also required. All timeouts are finite production constants. Expect a few
 minutes for the TCP scan up to the UDP `--host-timeout` budget; progress must show the active phase
 (resolve, preflight, TCP scan, UDP scan, mDNS probe, disablement checks, compare).
+
+### Optional WPS observation
+
+The runner can passively observe the DUT after the TCP scan and before any NTP configuration
+change. On v1.17.7 the preflight configuration read arms a 60-second configuration-mode
+timer. The runner allows at least 65 seconds after that read before recording. Keep the
+configurator closed and confirm the initialized, non-provisioning state for the RF interval
+in the bench record (for example, with timestamped serial logs). It never starts WPS or changes the host radio configuration. Use a separate Linux
+monitor-mode adapter fixed on the lab's 2.4 GHz channel, with `iw`, `dumpcap`, and `tshark`.
+The existing command works without these tools when `RUUVI_WPS_CONFIG` is unset.
+
+Prepare two local artifacts for the same DUT. Save its original hotspot `/info.json` during setup.
+It maps `DEVICE_ID` and `DEVICE_ADDR` to the ESP32 station's `WIFI_MAC`. Its `ESP_FW` must match
+the authenticated LAN baseline. During a separate,
+operator-controlled session when WPS is known to be active, save a radiotap positive-control
+capture with the same monitor, channel, station, and reference AP. Include DUT probe requests
+and reference AP beacons. A Ruuvi push-button enrollee probe has WPS request type 1 and device
+password ID 4. An AP advertising WPS is insufficient. The operator records the setup state,
+firmware and capture provenance with the artifacts.
+
+Store the following JSON in a local file. Replace the example interface, channel frequency,
+reference AP BSSID and artifact paths with the bench values. Relative paths resolve beside the JSON.
+
+```json
+{
+  "monitor": "mon0",
+  "frequency_mhz": 2412,
+  "reference_bssid": "02:00:00:00:00:01",
+  "dut_info": "dut-info.json",
+  "positive_control": "wps-active.pcapng"
+}
+```
+
+From `cra/303645/tests`, run:
+
+```bash
+sudo env RUUVI_WPS_CONFIG=/absolute/path/to/wps.json .venv/bin/python test_5_6_1_2_c.py
+```
+
+Keep `wps_observation.py` beside the runner when using a portable copy.
+The initialized observation lasts 120 seconds. Its capture filter retains only probe requests from
+the DUT station and beacons from the reference AP. The timestamped PCAPNG stays beside the evidence
+log, which records the identities, frequency, time interval, capture hashes, probe counts, reference
+beacon coverage and reported drops. Preserve both captures and the operator's record locally.
+
+* **WPS PASS** means zero DUT enrollee probes in the observed interval on the specified channel,
+  with a validated positive control, zero reported capture drops and reference beacons throughout
+  (maximum gap three seconds, including the interval boundaries). This result covers that channel
+  and interval only. Assess other relevant channels or states separately before claiming full coverage.
+* **WPS FAIL** means a DUT push-button enrollee probe was observed in the initialized state.
+* **WPS ERROR** means the requested observation was inconclusive, including a missing control,
+  monitor/tool failure, missing channel metadata, unexpected WPS probe attributes or capture gaps.
+  With the option unset, WPS is **NOT RUN**.
+* The console and evidence log report LAN and WPS separately. When WPS is requested, the overall
+  exit code is 2 for an error, otherwise 1 for any failure, otherwise 0. WPS errors do not prevent
+  the LAN checks or NTP restoration. The default LAN-only exit codes are unchanged.
 
 ## Evidence log
 

@@ -20,6 +20,7 @@ from typing import Any, Callable, Protocol, TextIO, cast
 import requests
 from Crypto.PublicKey import ECC
 
+import wps_observation
 from lib.config import (
     AUTHENTICATION_DEFAULT_FIELDS,
     FACTORY_RESET_MESSAGE,
@@ -147,7 +148,7 @@ IXIT_DECLARATION_DIGESTS: dict[str, str] = {
     "LogIntf-Hotspot-DHCP-Server": "1a1db6435a3dc53a996a74a82233bfdf69c50f0c0db491ba1eb1edc53c5e73aa",
     "LogIntf-Network-DNS-Client": "b553aac6e8b522e5e3d3157d4ae286461f0c82b2807cbea2ff611b6c92d534a8",
     "LogIntf-Hotspot-DNS-Server": "4237540a8424692c617ebec81521a48f592e3004aacacb326d62b9fd2acb3302",
-    "LogIntf-WiFi-WPS-Client": "d6cfcb434b483914b3f384318e00c8982d4369266079c4499af1f28ed0969710",
+    "LogIntf-WiFi-WPS-Client": "cf2240da648f546bc3a616c7e4a31c00ef612ec8081bb1d5609a34b6f1d3a051",
     "LogIntf-USB-UART-Log-Stream": "cabbba57cfb83d6620b7eab7ebfa34eccc747a6f816e1443172671201734d800",
     "LogIntf-USB-Boot-Flasher": "93ca1dcf8c3b7a74a581cfbb954010827eee8c16d58e3db30d10090d5324b4b0",
     "LogIntf-Internal-SWD-Bus": "fe70c1aac65f0b5733d65a760e58842b596b1da6dfa101062d2e741f2da8460e",
@@ -377,7 +378,9 @@ class FunctionalTest_5_6_1_2_c:
         ixit_directory: Path | None = None,
         progress: Callable[[str], None] | None = None,
         output: Callable[[str], None] | None = None,
+        wps_settings: Path | None = None,
     ) -> None:
+        self.wps_settings: Path | None = wps_settings
         self.ixit_directory: Path = Path(__file__).resolve().parent.parent if ixit_directory is None else ixit_directory
         self.config: DutConfig = config
         self.evidence: RecoveryEvidence = evidence if isinstance(evidence, RecoveryEvidence) else RecoveryEvidence(evidence)
@@ -711,6 +714,8 @@ class FunctionalTest_5_6_1_2_c:
         verdict: str = "PASS"
         recovery: str | None = None
         capture: NtpCapture | None = None
+        wps_verdict: str = "NOT RUN"
+        wps_detail: str = "optional capture not configured" if self.wps_settings is None else "preflight incomplete"
         mutation_possible: bool = False
         try:
             self.progress("Resolving DUT LAN IPv4 address")
@@ -733,17 +738,17 @@ class FunctionalTest_5_6_1_2_c:
                 raise ScanError(f"{RAW_PRIVILEGE_HELP} {info.privilege_error}")
             self.progress("Authenticating and checking factory-default identity and configuration")
             self._preflight_gateway()
+            last_config_read: float = time.monotonic()
             self.outcomes["IXIT declaration prerequisite"] = "ERROR"
             validate_interface_declarations(self.ixit_directory)
             self.outcomes["IXIT declaration prerequisite"] = "PASS"
             self.evidence.write("EXPECTED IXIT 28 / IXIT 15 INTERFACE MODEL", EXPECTED_INTERFACES)
             self.evidence.write("PHYSICAL CONTEXT", "IXIT 15: Ethernet or Wi-Fi STA LAN; hotspot inactive")
-            self.evidence.write("COVERAGE LIMITATION", {
-                "interface": "LogIntf-WiFi-WPS-Client",
-                "status": "NOT OBSERVED / OUT OF SCOPE",
-                "reason": "Transient 802.11 management frames cannot be observed by this TCP/UDP LAN scan; "
-                          "WPS inactivity is unverified. LAN scan PASS does not establish complete logical-interface coverage.",
-            })
+            if self.wps_settings is None:
+                self.evidence.write("COVERAGE LIMITATION", {
+                    "interface": "LogIntf-WiFi-WPS-Client", "status": "NOT OBSERVED / OUT OF SCOPE",
+                    "reason": "WPS inactivity is unverified by TCP/UDP LAN scans.",
+                })
             self.progress("Scanning full TCP range and confirming unexpected listeners")
             self.outcomes["TCP coverage"] = "ERROR"
             tcp: ScanResult = run_tcp_connect_scan(
@@ -753,6 +758,15 @@ class FunctionalTest_5_6_1_2_c:
             )
             self._record_scan("TCP", tcp)
             self._compare_tcp(resolved.ip, info, tcp)
+            if self.wps_settings is not None:
+                self._say("Observing the initialized DUT on the configured Wi-Fi monitor channel")
+                try:
+                    baseline: dict[str, Any] = self.baseline_config or {}
+                    wps_verdict, wps_detail = wps_observation.observe_wps(
+                        self.wps_settings, self.config, baseline.get("fw_ver", ""), self.evidence, last_config_read,
+                    )
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+                    wps_verdict, wps_detail = "ERROR", f"{type(error).__name__}: {error}"
             self.outcomes["NTP source identification"] = "ERROR"
             self.progress("Starting tcpdump for the gateway NTP client request")
             host_ip: str = self.local_ip(resolved.ip)
@@ -846,6 +860,16 @@ class FunctionalTest_5_6_1_2_c:
             if outcome in {"FAIL", "ERROR"}:
                 self._say(f"{check} {outcome}")
         self.evidence.write("FINDING TABLE", self.findings)
+        self.evidence.write("LAN RESULT", verdict)
+        self._say(f"LAN verdict: {verdict}")
+        self._say(f"WPS verdict: {wps_verdict} ({wps_detail})")
+        self.evidence.write("WPS RESULT", {"verdict": wps_verdict, "detail": wps_detail})
+        if self.wps_settings is not None:
+            self.outcomes.update({"LAN": verdict, "WPS": wps_verdict})
+            if verdict == "ERROR" or wps_verdict in {"ERROR", "NOT RUN"}:
+                verdict = "ERROR"
+            elif wps_verdict == "FAIL":
+                verdict = "FAIL"
         self.evidence.write("OVERALL RESULT", verdict)
         if self.evidence.failed:
             verdict = "ERROR"
@@ -869,6 +893,7 @@ def execute_test_5_6_1_2_c(
     ixit_directory: Path | None = None,
     now: Callable[[], datetime] = utc_now,
     output: Callable[[str], None] = print,
+    wps_settings: Path | None = None,
 ) -> RunResult:
     directory: Path = Path.cwd() if work_dir is None else work_dir
     result: RunResult = RunResult(2, "ERROR", {check: "NOT RUN" for check in CHECKS}, set())
@@ -899,7 +924,7 @@ def execute_test_5_6_1_2_c(
         config: DutConfig = load_dut_config(directory / ".env")
         log.write("DUT CONFIGURATION", config)
         result = FunctionalTest_5_6_1_2_c(
-            config, log, session_factory=session_factory, random_bytes=random_bytes,
+            config, log, wps_settings=wps_settings, session_factory=session_factory, random_bytes=random_bytes,
             ecc_generate=ecc_generate, runner=runner, resolver=resolver,
             socket_factory=socket_factory, find_executable=find_executable,
             local_ip=local_ip, capture_factory=capture_factory,
@@ -912,6 +937,10 @@ def execute_test_5_6_1_2_c(
         report(f"setup ERROR: {type(error).__name__}")
     finally:
         log.recovering = True
+        if wps_settings is not None and "WPS" not in result.outcomes:
+            result.outcomes.update({"LAN": "ERROR", "WPS": "NOT RUN"})
+            report("LAN verdict: ERROR")
+            report("WPS verdict: NOT RUN (preflight incomplete)")
         if result.recovery_message is not None:
             log.write("USER ACTION REQUIRED", result.recovery_message)
             log.attempt(lambda: output(result.recovery_message or ""))
@@ -928,7 +957,8 @@ def execute_test_5_6_1_2_c(
 
 
 def main() -> int:
-    return execute_test_5_6_1_2_c().exit_code
+    settings: str | None = os.environ.get("RUUVI_WPS_CONFIG")
+    return execute_test_5_6_1_2_c(wps_settings=Path(settings) if settings is not None else None).exit_code
 
 
 if __name__ == "__main__":
