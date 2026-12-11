@@ -3,6 +3,11 @@
 Provision 5.5-5 — Status: **M F (n)**. Related IXIT: `IXIT 1-AuthMech`, `IXIT 13-SoftServ`,
 `IXIT 28-LogIntf`.
 
+**Evidence status**: Unit 5.5-5-2 B passed on 2026-12-11 on the tested Ethernet LAN. The
+[Unit B run](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1684) provides the discovery
+evidence below. The conceptual assessment and the Unit A authorization results are carried
+forward from the earlier assessment.
+
 ---
 
 ## Test case 5.5-5-1 (conceptual)
@@ -66,36 +71,57 @@ through network discovery tools that all active logical network interfaces are f
 
 #### Test Unit B: Completeness of Logical Interface Documentation (Network Interface Scanning)
 
-* **Testing Methodology**: The test laboratory conducted comprehensive port scanning (
-  `nmap -p 1-65535 -sV -sU`) and traffic capture sweeps across active Ethernet and Wi-Fi network
-  interfaces during boot, setup, and operational phases.
-* **Evaluation**: Port scanning confirmed that the DUT exposes only standard Port 80 (HTTP server
-  handling Web-UI and REST API) and transient setup access points. No undocumented hidden
-  administrative ports, diagnostic backdoors, or unauthenticated control listeners were discovered.
-  All exposed listening sockets correspond precisely to declarations in `IXIT 28-LogIntf`.
-* **Verdict**: **PASS**
+On 2026-12-11 from 17:22 to 17:37 UTC, the
+[Unit B runner at `6481b869`](https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/6481b8698a21f7eaf10e829760170fd5fef00879/cra/303645/tests/test_5_5_5_2_b.py)
+scanned a Ruuvi Gateway running firmware `v1.17.7` (nRF52 `v2.0.0`). The gateway was online
+over Ethernet with factory-default LAN authentication. The scans covered IPv4 ports 1–65535 for
+both TCP and UDP. Wi-Fi station mode, the provisioning hotspot, and IPv6 were outside this run.
+
+| Check | Observed result |
+|:------|:----------------|
+| HTTP | TCP/80 responded and was identified as Ruuvi Gateway HTTP. |
+| mDNS | UDP/5353 responded to a direct DNS-SD query with a PTR record for `_http._tcp.local`. |
+| SNTP | A captured outbound request from UDP/55296 to server UDP/123 identified the one source port classified as `closed\|filtered` by the UDP scan. |
+| Restoration | The runner verified the original NTP configuration after the capture. |
+
+The HTTP and mDNS responses matched [IXIT 28-LogIntf](ixit_28-LogIntf.md) and
+[IXIT 13-SoftServ](ixit_13-SoftServ.md). UDP/55296 was the SNTP client port for this run and
+can change when the client restarts. No additional listeners responded. The bounded UDP scan
+allowed one retry. After correlation with the captured request, zero ports remained
+indeterminate under the runner's criteria. A silent UDP port alone cannot establish the absence
+of a listener.
+
+**Verdict**: **PASS** for the tested Ethernet LAN configuration. All ten runner checks passed.
+The local evidence log is `test_5_5_5_2_b_20261211T172215.657434Z.log`
+(SHA-256 `527fd99a04f107be22523766da92300976772474bded9082fcb601781969d215`).
+
+The [Unit A runner](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1683) tests authorization
+separately. The [5.6-1-2 C audit](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1685) is
+assessed separately in test group 5.6-1.
 
 ---
 
 ## Summary Matrix for Test Case 5.5-5-1 & 5.5-5-2
 
-| Test Case          | Purpose / Focus                            | Assessment Summary                                                                                                                    | Verdict  |
-|:-------------------|:-------------------------------------------|:--------------------------------------------------------------------------------------------------------------------------------------|:--------:|
-| **5.5-5-1 Unit a** | Conceptual Auth Check for Security Changes | Security-relevant configuration endpoints require mandatory authentication in both factory default and initialized states.            | **PASS** |
-| **5.5-5-2 Unit a** | Functional Authorization Verification      | Functional testing confirms unauthenticated REST requests redirect to `/#auth` (HTTP 401) and read-only token writes return HTTP 403. | **PASS** |
-| **5.5-5-2 Unit b** | Logical Interface Discovery Scanning       | Network port scans confirmed zero undocumented listening interfaces or hidden configuration endpoints.                                | **PASS** |
+| Test Case          | Purpose / Focus                            | Assessment Summary                                                                                                                    |   Verdict   |
+|:-------------------|:-------------------------------------------|:--------------------------------------------------------------------------------------------------------------------------------------|:-----------:|
+| **5.5-5-1 Unit a** | Conceptual Auth Check for Security Changes | Security-relevant configuration endpoints require mandatory authentication in both factory default and initialized states.            |  **PASS**   |
+| **5.5-5-2 Unit a** | Functional Authorization Verification      | Functional testing confirms unauthenticated REST requests redirect to `/#auth` (HTTP 401) and read-only token writes return HTTP 403. |  **PASS**   |
+| **5.5-5-2 Unit b** | Logical Interface Discovery Scanning       | Ethernet IPv4 scans confirmed HTTP and mDNS. An outbound request identified the dynamic SNTP client port.                             |  **PASS**   |
 
 ---
 
 ## Group Summary
 
-The Ruuvi Gateway complies fully with Mandatory Provision 5.5-5 of `ETSI EN 303 645`. All
+The conceptual assessment and retained authorization results support the authentication and
+authorization requirements of Mandatory Provision 5.5-5 of `ETSI EN 303 645`. The assessed
 network-accessible functionalities that allow security-relevant changes (
 `SoftServ-Local-Management-WebUI`, `SoftServ-Local-Programmatic-API`,
 `SoftServ-Hotspot-Orchestration`) enforce active authentication and authorization in both factory
 default and initialized states. Unauthenticated configuration requests trigger HTTP 302 redirects to
-`/#auth` (HTTP 401), while token-role escalation returns HTTP 403. Functional testing and network
-port scanning confirm that unauthorized configuration changes are prevented and that all logical
-network interfaces are fully documented in `IXIT 28-LogIntf`.
+`/#auth` (HTTP 401), while token-role escalation returns HTTP 403. On the tested Ethernet LAN, the
+documented HTTP and mDNS services responded, and the captured outbound SNTP request accounted
+for the remaining UDP scan finding.
 
-**Group Verdict**: **PASS**
+**Group Verdict**: **PASS** based on the retained conceptual and Unit A results and the
+2026-12-11 Unit B discovery run.
