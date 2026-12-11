@@ -865,15 +865,18 @@ class FunctionalTestCase(unittest.TestCase):
                 self.assertEqual(target.FINAL_VERIFICATION_RECOVERY_MESSAGE, result.recovery_message)
 
     def test_final_transport_and_protocol_errors_remain_errors(self) -> None:
-        error: BaseException
-        for error in (
-            requests.Timeout("final timeout"),
-            requests.ConnectionError("final connection"),
-            FakeResponse(HttpStatus.C_200_OK, malformed_json=True),
+        path: str
+        fault: FakeResponse | BaseException
+        for path, fault in (
+            (GatewayApi.CONFIG, requests.Timeout("final timeout")),
+            (GatewayApi.CONFIG, requests.ConnectionError("final connection")),
+            (GatewayApi.CONFIG, FakeResponse(HttpStatus.C_200_OK, malformed_json=True)),
+            (GatewayApi.STATUS, FakeResponse(HttpStatus.C_200_OK, malformed_json=True)),
+            (GatewayApi.STATUS, FakeResponse(HttpStatus.C_200_OK, [])),
         ):
-            with self.subTest(error=error):
+            with self.subTest(path=path, fault=fault):
                 self.gateway = UnconfiguredGateway(CONFIG)
-                self.gateway.final_override[GatewayApi.CONFIG] = error
+                self.gateway.final_override[path] = fault
                 result: RunResult = self.make_runner().run()
                 self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
                 self.assertEqual("ERROR", result.outcomes["final non-mutation verification"])

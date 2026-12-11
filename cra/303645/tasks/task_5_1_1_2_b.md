@@ -291,7 +291,8 @@ Authenticate again with `Admin`/`gw_id`, fetch `/ruuvi.json`, and compare it wit
 
 - the four authentication fields must be unchanged;
 - the canonical full-configuration hash must match, excluding only fields proven to be volatile;
-- the gateway must still answer `/status.json`.
+- the final authenticated `GET /status.json` must return HTTP 200 with a JSON object.
+  A malformed body or a different JSON type makes final verification ERROR (exit code 2).
 
 Any persistent difference caused by the test is FAIL and must be listed in the evidence log.
 

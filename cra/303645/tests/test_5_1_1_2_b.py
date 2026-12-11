@@ -529,6 +529,7 @@ class FunctionalTest_5_1_1_2_b:
             status_response.status_code,
             mechanism="final non-mutation verification",
         )
+        self.gateway.response_json(status_response, "final GET /status.json", dict)
 
     def _verify_non_mutation(self, baseline_fields: dict[str, Any], baseline_hash: str) -> str:
         try:
