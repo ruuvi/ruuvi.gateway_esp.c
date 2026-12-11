@@ -2,13 +2,9 @@
 
 Provision 5.6-1 — Status: **M F (p)**. Related IXIT: `IXIT 15-PhyIntf`, `IXIT 28-LogIntf`.
 
-**Evidence status**: The logical-interface discovery verdict is **PENDING** until live-DUT scans
-and packet captures can be reviewed. The mDNS and dynamic SNTP expectations below come from firmware
-source. Prior physical-interface results are carried forward from the existing assessment.
-The logical-interface discovery script is tracked in
-[#1685](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1685), with related test scripts in
-[#1683](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1683) and
-[#1684](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1684).
+**Evidence status**: All 12 checks in the 2026-12-11 Unit C run passed on the tested IPv4
+Ethernet LAN. WPS inactivity remains unverified because the scan could not observe 802.11
+management frames. The prior physical-interface results are carried forward.
 
 ---
 
@@ -74,41 +70,39 @@ DUT.
 
 ### Test Units Functional Assessment Matrix
 
-Unit c is based on firmware source review and the declarations in
-[IXIT 28-LogIntf](ixit_28-LogIntf.md). In the initialized, network-connected state, the source-derived
-expectation is HTTP on TCP/80 and mDNS on UDP/5353. The outbound SNTP client's local UDP source port
-is dynamically allocated from 49152-65535 using a boot-randomized allocator and may change after
-reboot or SNTP restart. A scan may report it as `open|filtered`; identifying it as an SNTP client
-socket requires correlation with captured outbound requests to server UDP/123. It is not an inbound
-NTP service. Confirming the live listener inventory requires DUT scans and packet captures.
+On 2026-12-11 from 17:48 to 18:03 UTC, the
+[Unit C runner at `87c3c092`](https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/87c3c0925248dc59cb6a6001237914dd9208bb62/cra/303645/tests/test_5_6_1_2_c.py)
+checked the [IXIT 28 inventory](ixit_28-LogIntf.md) on a Ruuvi Gateway running firmware
+`v1.17.7` (nRF52 `v2.0.0`). The DUT used Ethernet with factory-default LAN authentication
+and the provisioning hotspot inactive. The scans covered IPv4 ports 1–65535 for TCP and UDP.
 
-| Test Unit / Verification Focus               | Assessment Methodology & Evidence Basis                                                            | Retained Observations / Source-Derived Expectations                                                                                                                                                                  | Unit Verdict |
+* **TCP and mDNS.** Only TCP/80 (HTTP) and UDP/5353 (mDNS) responded. A direct DNS-SD query
+  returned a PTR record for `_http._tcp.local`. No undocumented listener responded.
+* **SNTP.** UDP/55298 was the sole port classified as `closed|filtered`. A captured outbound
+  request from that port to server UDP/123 identified the gateway's SNTP client. This agrees
+  with the separate [5.5-5 Unit B run](Self_Assessment_Test_Group_5_5-5.md), which observed
+  the same listeners and a different SNTP source port (UDP/55296).
+* **Configuration.** The hotspot DHCP/DNS server and disabled custom-telemetry checks passed.
+  After restoring the original NTP settings, the runner verified the full configuration
+  against its pre-test baseline.
+* **WPS coverage.** The runner recorded `LogIntf-WiFi-WPS-Client` as **NOT OBSERVED / OUT OF
+  SCOPE**. The Ethernet TCP/UDP scan could not observe transient 802.11 management frames.
+  WPS inactivity remains unverified, including while the hotspot was inactive.
+
+All 12 final checks returned **PASS**. The local evidence log is
+`test_5_6_1_2_c_20261211T174855.568410Z.log`
+(SHA-256 `313e08c8ea6f39947a956e0174fee1d90b81b886e1fc0aea045ef9ed5f92e276`).
+The [runner PR](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1685) also records the result.
+
+| Test Unit / Verification Focus               | Assessment Methodology & Evidence Basis                                                            | Retained Observations / Live-DUT Results                                                                                                                                                                  | Unit Verdict |
 |:---------------------------------------------|:---------------------------------------------------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:------------:|
 | **Unit a: Interface Status Matching**        | Protocol testing and network interface state checks during startup, setup, and operational phases. | Interface statuses match IXIT declarations. ESP32 BLE emits no advertisements; nRF52 SWD pins do not respond to debug probes post-boot.                                                                              |   **PASS**   |
 | **Unit b: Undocumented Physical Interfaces** | Hardware disassembly, PCB trace inspection, and RF spectrum analyzer sweeps (2.4 GHz).             | Physical inspection confirms mainboard trace mapping matches `IXIT 15-PhyIntf`. RF sweeps detect only expected Wi-Fi and passive BLE signals.                                                                        |   **PASS**   |
-| **Unit c: Undocumented Logical Interfaces**  | Source review; integration and review of full-range TCP/UDP scans and traffic captures pending.    | Expected: documented HTTP/mDNS responders and a dynamic outbound SNTP client socket. The listener inventory, SNTP traffic correlation, and absence of undocumented interfaces require review of live-DUT evidence.   | **PENDING**  |
+| **Unit c: Undocumented Logical Interfaces** | Full-range IPv4 TCP/UDP scans, direct DNS-SD query, and outbound SNTP capture on Ethernet. | HTTP and mDNS matched IXIT 28. The capture identified the SNTP client port. WPS management traffic was outside the scan. | **PASS** (tested LAN) |
 
-**Assessment Justification**: The prior results for Units a and b are retained. They do not establish
-functional coverage of the newly documented mDNS responder or dynamic SNTP client socket. Source
-review supports the revised logical-interface expectations, while the completeness conclusion for
-Unit c awaits integration and review of scan and traffic-capture evidence.
-
-**Verdict**: **PENDING** — integration and review of functional evidence for the revised inventory.
-
-### Follow-Up After Test-Script Merge
-
-Once #1683, #1684, and #1685 have merged into `master` and live-DUT evidence is available for
-review, update the assessments as follows.
-
-* Update Unit c from reviewed live-DUT scans and packet captures for the checks in #1685,
-  referencing the merged script revision, tested firmware, run date, and evidence artifacts.
-  Record actual Ethernet/Wi-Fi and operating-state coverage, HTTP/mDNS observations, SNTP
-  request/source-port correlation, scan limitations, and configuration restoration results.
-* Update affected interface-status observations in Unit a only where the evidence supports them;
-  do not treat logical-interface scans as new physical-interface evidence.
-* Reconcile the inventory conclusions with Test Unit 5.5-5-2 b (#1684), replace expectations with
-  supported observations, and update the unit, case, summary, group, and ICS entries. Merging
-  scripts alone does not establish a functional PASS.
+**Functional verdict**: Units a and b retain their prior PASS results. Unit c passed for
+the tested IPv4 Ethernet LAN. A verdict covering all logical interfaces remains **PENDING**
+until independent 802.11 evidence establishes the WPS client's state.
 
 ---
 
@@ -119,7 +113,7 @@ review, update the assessments as follows.
 | **5.6-1-1 Unit a**    | Justification of Physical Interfaces   | All enabled physical/air interfaces have valid functional justifications; unused macros are disabled.                            |   **PASS**   |
 | **5.6-1-1 Unit b**    | Justification of Logical Interfaces    | HTTP management, mDNS discovery, transient setup services, and outbound clients have source-derived operational justifications.  |   **PASS**   |
 | **5.6-1-2 Units a-b** | Interface Status / Physical Inspection | Prior interface-status and physical-inspection results retained; no new mDNS/SNTP functional coverage asserted.                  |   **PASS**   |
-| **5.6-1-2 Unit c**    | Logical Interface Scanning             | Source-derived HTTP/mDNS and dynamic SNTP expectations documented; scan/capture evidence integration and verdict review pending. | **PENDING**  |
+| **5.6-1-2 Unit c** | Logical Interface Scanning | The observed HTTP and mDNS listeners and outbound SNTP client matched IXIT 28. WPS inactivity remains unverified. | **PASS** (tested LAN) |
 
 ---
 
@@ -130,8 +124,8 @@ The conceptual assessment supports the operational justifications required by Ma
 physical interfaces (`PhyIntf-Ethernet`, `PhyIntf-WiFi`, `PhyIntf-BLE-nRF52`, `PhyIntf-USB`) and
 logical interfaces (`IXIT 28-LogIntf`) have valid functional justifications. Unnecessary
 interfaces—such as the ESP32 BLE radio macro and post-boot SWD debug pads—are completely disabled.
-Prior physical-interface results are retained. Completeness of the revised logical-interface
-inventory, including mDNS and the dynamic SNTP client socket, remains pending integration and
-review of live-DUT scan and packet-capture evidence in the follow-up assessment.
+The earlier physical-interface findings still apply. The new scan confirms the documented
+listeners for the tested IPv4 Ethernet configuration.
 
-**Group Verdict**: **PENDING** — Unit 5.6-1-2 c evidence integration and verdict review outstanding.
+**Group Verdict**: **PENDING** for complete logical-interface coverage. The Ethernet checks
+passed. Verification of WPS inactivity requires separate evidence from 802.11 management traffic.
