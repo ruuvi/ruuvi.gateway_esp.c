@@ -298,26 +298,26 @@ class FunctionalTest_5_1_1_2_b:
         )
 
     def _validate_baseline(self, config_payload: dict[str, Any]) -> None:
-        if GatewayCfgDesc.GW_MAC in config_payload:
-            actual_mac: Any = config_payload[GatewayCfgDesc.GW_MAC]
-            self._require_setup(isinstance(actual_mac, str), "gw_mac response field is a string")
-            self._require_setup(
-                OCTETS_6_RE.fullmatch(actual_mac) is not None,
-                "gw_mac response field is a six-octet MAC",
-                actual_mac,
-            )
-            self._require_setup(
-                normalize_mac(actual_mac) == normalize_mac(self.config.gw_mac),
-                "DUT gw_mac matches .env",
-                actual_mac,
-            )
+        self._require_setup(GatewayCfgDesc.GW_MAC in config_payload, "baseline /ruuvi.json contains gw_mac")
+        actual_mac: Any = config_payload[GatewayCfgDesc.GW_MAC]
+        self._require_setup(isinstance(actual_mac, str), "gw_mac response field is a string")
+        self._require_setup(
+            OCTETS_6_RE.fullmatch(actual_mac) is not None,
+            "gw_mac response field is a six-octet MAC",
+            actual_mac,
+        )
+        self._require_setup(
+            normalize_mac(actual_mac) == normalize_mac(self.config.gw_mac),
+            "DUT gw_mac matches .env",
+            actual_mac,
+        )
         required: dict[str, Any] = default_config_values(AUTHENTICATION_DEFAULT_FIELDS)
         expected: Any
         field: str
         for field, expected in required.items():
             actual: Any = config_payload.get(field)
             is_default: bool = type(actual) is type(expected) and actual == expected
-            if not is_default and GatewayCfgDesc.GW_MAC in config_payload:
+            if not is_default:
                 # Recommend a reset for a bad baseline only after confirming DUT identity.
                 self.factory_reset_required = True
             self._require_setup(is_default, f"{field} has its factory-default value", actual)

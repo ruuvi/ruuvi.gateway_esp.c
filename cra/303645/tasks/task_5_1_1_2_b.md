@@ -227,14 +227,15 @@ identity and configuration. A parsing failure is overall ERROR with exit code 2.
 ### 2. Authenticate and validate the baseline
 
 1. Perform interactive authentication as `Admin` using `gw_id`.
-2. Fetch `/ruuvi.json`.
+2. Fetch `/ruuvi.json` with the authenticated session. Require a six-octet `gw_mac` matching
+   the nRF52 identity in `.env`. A missing, malformed, or mismatched MAC ends setup with ERROR
+   (exit code 2) before any probes and without factory-reset advice.
 3. Require:
    - `lan_auth_type == "lan_auth_default"`;
    - `lan_auth_user == "Admin"`;
    - `lan_auth_api_key_use is False`;
    - `lan_auth_api_key_rw_use is False`.
-4. Record any firmware/version and identity fields exposed by authenticated responses. If a response
-   exposes a gateway MAC, compare its normalized value with `gw_mac`; a mismatch is invalid setup.
+4. Record the verified MAC and any available firmware version fields.
 5. Snapshot the four baseline fields and a canonical hash of the full configuration response for the
    final non-mutation check.
 

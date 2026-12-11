@@ -473,6 +473,20 @@ class FunctionalTestCase(unittest.TestCase):
         result: RunResult = runner.run()
         self.assert_failed_mechanism(result, "complete HTTP API inventory coverage")
 
+    def test_missing_gw_mac_stops_before_probes_with_default_auth_fields(self) -> None:
+        payload: dict[str, Any] = target.default_config_values(target.AUTHENTICATION_DEFAULT_FIELDS)
+        response: FakeResponse = FakeResponse(HttpStatus.C_200_OK, payload)
+        with mock.patch.object(self.gateway, "_config_response", return_value=response):
+            result: RunResult = self.make_runner().run()
+
+        self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+        self.assertIsNone(result.recovery_message)
+        self.assertEqual(
+            [(HttpMethod.GET, GatewayApi.AUTH), (HttpMethod.POST, GatewayApi.AUTH),
+             (HttpMethod.GET, GatewayApi.CONFIG)],
+            [(call.method, call.path) for call in self.gateway.calls],
+        )
+
     def test_baseline_identity_is_checked_before_reset_recommendation(self) -> None:
         mac: str | int | None
         for mac in ("11:22:33:44:55:66", "invalid", 123, None):
