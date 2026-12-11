@@ -21,10 +21,13 @@ changing the DUT to manufacture a baseline.
 Follow the [CRA test rules](../tests/AGENTS.md), especially functional-test rules and host-side
 implementation tests. These requirements qualify the factory-default precondition above:
 
-- Catch Basic/Digest `GatewayAuthenticationModeError` and mark failed default login as setup ERROR
-  with the shared recovery message in evidence and terminal output. Once configuration is available,
-  validate its MAC before default fields; wrong, malformed, or absent identity must not trigger
-  reset advice for a non-default baseline. Do not manufacture defaults by changing the DUT.
+- A missing, wrongly typed, or unrecognized `lan_auth_type` in the initial `GET /auth` response
+  is a setup ERROR (exit code 2) without factory-reset advice. This also applies to
+  `lan_auth_bearer`, which describes request authentication.
+  A recognized non-default LAN mode (Allow, Basic, Digest, Ruuvi, or Deny) or rejection of
+  the default login in default mode still requires the shared recovery message. Once configuration
+  is available, verify its MAC before checking default fields. A missing, malformed, or mismatched
+  identity ends setup without reset advice. Do not manufacture defaults by changing the DUT.
 - Complete safer probes across all schemes before potentially mutating probes within the same
   prepared state; include positive reads where applicable. Abort on unexpected negative success,
   while preserving mandatory restoration. Assert exact ordered method/path/scheme/body/session

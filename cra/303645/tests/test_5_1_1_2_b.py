@@ -61,6 +61,13 @@ USER_AGENT: str = "ruuvi-etsi-test-5.1-1-2-b"
 TOTAL_STEPS: int = 15
 SAFE_WRITE: str = "SAFE_WRITE"
 DANGEROUS_WRITE: str = "DANGEROUS_WRITE"
+NON_DEFAULT_LAN_AUTH_MODES: tuple[str, ...] = (
+    GatewayCfgLanAuthType.ALLOW,
+    GatewayCfgLanAuthType.BASIC,
+    GatewayCfgLanAuthType.DIGEST,
+    GatewayCfgLanAuthType.RUUVI,
+    GatewayCfgLanAuthType.DENY,
+)
 FINAL_VERIFICATION_RECOVERY_MESSAGE: str = (
     "Final non-mutation verification failed or could not be completed. "
     "Inspect the evidence log and the physical DUT; recover the saved lab configuration "
@@ -223,8 +230,10 @@ class FunctionalTest_5_1_1_2_b:
                     login_response=login_response,
                     calculation=self.gateway.calculate_interactive_response(username, password, challenge.challenge),
                 )
-        except GatewayAuthenticationModeError:
-            self.factory_reset_required = True
+        except GatewayAuthenticationModeError as error:
+            error: GatewayAuthenticationModeError
+            if error.auth_type in NON_DEFAULT_LAN_AUTH_MODES:
+                self.factory_reset_required = True
             raise
         response = result.challenge_response
         self._require_setup(
@@ -232,12 +241,13 @@ class FunctionalTest_5_1_1_2_b:
             "GET /auth returns 401 challenge",
             response.status_code,
         )
-        if result.auth_payload.get(GatewayCfgDesc.LAN_AUTH_TYPE) != GatewayCfgLanAuthType.DEFAULT:
+        auth_type: Any = result.auth_payload.get(GatewayCfgDesc.LAN_AUTH_TYPE)
+        if auth_type in NON_DEFAULT_LAN_AUTH_MODES:
             self.factory_reset_required = True
         self._require_setup(
-            result.auth_payload.get(GatewayCfgDesc.LAN_AUTH_TYPE) == GatewayCfgLanAuthType.DEFAULT,
+            auth_type == GatewayCfgLanAuthType.DEFAULT,
             f"GET /auth reports {GatewayCfgLanAuthType.DEFAULT}",
-            result.auth_payload.get(GatewayCfgDesc.LAN_AUTH_TYPE),
+            auth_type,
         )
         self._require_setup(
             re.search(

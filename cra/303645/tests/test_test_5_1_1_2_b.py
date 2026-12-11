@@ -761,11 +761,40 @@ class FunctionalTestCase(unittest.TestCase):
         )
         self.assert_final_verification_requests(self.gateway.calls[-4:])
 
+    def test_invalid_challenge_mode_is_setup_error_without_reset_advice(self) -> None:
+        payload: dict[str, Any]
+
+        def challenge_response(session: FakeSession, call: RecordedRequest) -> FakeResponse | None:
+            if call.method != HttpMethod.GET or call.path != GatewayApi.AUTH:
+                return None
+            challenge: FakeResponse = self.gateway._interactive_challenge_response(session, True)
+            return FakeResponse(challenge.status_code, payload, headers=challenge.headers,
+                                cookies=challenge.cookies.get_dict())
+
+        interactive_header: bool
+        for payload in (
+            {}, {GatewayCfgDesc.LAN_AUTH_TYPE: None}, {GatewayCfgDesc.LAN_AUTH_TYPE: 1},
+            {GatewayCfgDesc.LAN_AUTH_TYPE: []}, {GatewayCfgDesc.LAN_AUTH_TYPE: ""},
+            {GatewayCfgDesc.LAN_AUTH_TYPE: "unknown"}, {GatewayCfgDesc.LAN_AUTH_TYPE: GatewayCfgLanAuthType.BEARER},
+        ):
+            for interactive_header in (True, False):
+                with self.subTest(payload=payload, interactive_header=interactive_header):
+                    self.gateway = UnconfiguredGateway(CONFIG)
+                    self.gateway.challenge_headers = interactive_header
+                    with mock.patch.object(self.gateway, "_response_override", side_effect=challenge_response):
+                        result: RunResult = self.make_runner().run()
+                    self.assertEqual((2, "ERROR"), (result.exit_code, result.verdict))
+                    self.assertIsNone(result.recovery_message)
+                    self.assertEqual({GatewayApi.AUTH}, {call.path for call in self.gateway.calls})
+
     def test_non_default_modes_are_setup_errors_requiring_factory_reset(self) -> None:
         auth_mode: str
         for auth_mode in (
             GatewayCfgLanAuthType.BASIC,
             GatewayCfgLanAuthType.DIGEST,
+            GatewayCfgLanAuthType.RUUVI,
+            GatewayCfgLanAuthType.ALLOW,
+            GatewayCfgLanAuthType.DENY,
         ):
             with self.subTest(auth_mode=auth_mode):
                 gateway: UnconfiguredGateway = UnconfiguredGateway(CONFIG)
