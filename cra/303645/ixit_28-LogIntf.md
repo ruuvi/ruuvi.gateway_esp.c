@@ -399,29 +399,27 @@ phase terminates or logs an internal timeout boundary.
 
 #### Description
 
-The DUT includes an integrated Wi-Fi Protected Setup (WPS) client subsystem utilizing the underlying
-ESP-IDF wireless controller features to automatically capture local network configuration attributes
-and Wi-Fi security keys from a coordinating physical Access Point.
+The ESP32 acts as a Wi-Fi Protected Setup (WPS) push-button enrollee during Wi-Fi provisioning.
 
 #### Access
 
-* `PhyIntf-WiFi` (Locally addressable over the air via 802.11 management frames)
+* `PhyIntf-WiFi` (local 802.11 discovery and WPS enrolment with an access point)
 
 #### Status
 
-Active on-demand (only triggered during explicit user interaction periods in the initialization
-configuration lifecycle).
+Transient during provisioning. Firmware v1.17.7 enables WPS automatically at network startup
+when the gateway configuration is empty. The configurator can also request WPS during setup.
 
 #### Disclosed Information
 
-Exposes transient device-identifying attributes inside probe request management vectors during the
-standard EAP-WPS credential exchange sequence.
+During discovery the station may include WPS device attributes in its 802.11 probe requests.
 
 #### Resilience Measures
 
-Enforces a hardcoded operational listener execution timeout (2 minutes). The underlying radio
-controller systematically disables the handshake routine to protect the interface from persistent
-sniffing traps if the target registrar fails to respond.
+The Wi-Fi manager disables WPS after successful enrolment and restarts it on failure or timeout.
+A timeout alone therefore does not establish inactivity. The firmware also requests that
+automatic WPS stop when a station joins the setup hotspot or configuration mode is deactivated
+while the gateway is waiting for automatic WPS setup.
 
 ---
 
