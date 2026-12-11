@@ -3,13 +3,10 @@
 Provision 5.5-5 — Status: **M F (n)**. Related IXIT: `IXIT 1-AuthMech`, `IXIT 13-SoftServ`,
 `IXIT 28-LogIntf`.
 
-**Evidence status**: The logical-interface discovery verdict is **PENDING** until live-DUT scans
-and packet captures can be reviewed. The mDNS and dynamic SNTP expectations below come from firmware
-source. Prior authorization results are carried forward from the existing assessment.
-The related test scripts are tracked in
-[#1683](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1683) and
-[#1684](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1684), with the companion interface audit in
-[#1685](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1685).
+**Evidence status**: Unit 5.5-5-2 B passed on 2026-12-11 on the tested Ethernet LAN. The
+[Unit B run](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1684) provides the discovery
+evidence below. The conceptual assessment and the Unit A authorization results are carried
+forward from the earlier assessment.
 
 ---
 
@@ -74,32 +71,33 @@ through network discovery tools that all active logical network interfaces are f
 
 #### Test Unit B: Completeness of Logical Interface Documentation (Network Interface Scanning)
 
-* **Assessment Basis**: Firmware source review and the declarations in
-  [IXIT 28-LogIntf](ixit_28-LogIntf.md). Functional verification requires live-DUT scans and packet
-  captures.
-* **Source-Derived Expected Behavior**: In the initialized, network-connected state, the DUT is
-  expected to expose the HTTP server on TCP Port 80 (Web-UI and REST API) and the mDNS responder
-  on UDP Port 5353 (hostname and HTTP service discovery). Transient setup services are limited to
-  the provisioning state. The outbound SNTP client uses a local UDP source port dynamically
-  assigned from 49152-65535 with a boot-randomized allocator; that port may change after reboot
-  or SNTP restart and can appear `open|filtered` in a UDP scan. It is not an inbound NTP service
-  (UDP/123 is the server destination). Identifying a scanned UDP port as the SNTP client requires
-  correlation with captured outbound traffic to server UDP/123. Source review alone does not
-  establish that no undocumented listeners are accessible on the DUT.
-* **Verdict**: **PENDING** — integration and review of functional evidence for the revised inventory.
+On 2026-12-11 from 17:22 to 17:37 UTC, the
+[Unit B runner at `6481b869`](https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/6481b8698a21f7eaf10e829760170fd5fef00879/cra/303645/tests/test_5_5_5_2_b.py)
+scanned a Ruuvi Gateway running firmware `v1.17.7` (nRF52 `v2.0.0`). The gateway was online
+over Ethernet with factory-default LAN authentication. The scans covered IPv4 ports 1–65535 for
+both TCP and UDP. Wi-Fi station mode, the provisioning hotspot, and IPv6 were outside this run.
 
-### Follow-Up After Test-Script Merge
+| Check | Observed result |
+|:------|:----------------|
+| HTTP | TCP/80 responded and was identified as Ruuvi Gateway HTTP. |
+| mDNS | UDP/5353 responded to a direct DNS-SD query with a PTR record for `_http._tcp.local`. |
+| SNTP | A captured outbound request from UDP/55296 to server UDP/123 identified the one source port classified as `closed\|filtered` by the UDP scan. |
+| Restoration | The runner verified the original NTP configuration after the capture. |
 
-Once #1683, #1684, and #1685 have merged into `master` and live-DUT evidence is available for
-review, update the assessments as follows.
+The HTTP and mDNS responses matched [IXIT 28-LogIntf](ixit_28-LogIntf.md) and
+[IXIT 13-SoftServ](ixit_13-SoftServ.md). UDP/55296 was the SNTP client port for this run and
+can change when the client restarts. No additional listeners responded. The bounded UDP scan
+allowed one retry. After correlation with the captured request, zero ports remained
+indeterminate under the runner's criteria. A silent UDP port alone cannot establish the absence
+of a listener.
 
-* Update Unit A from reviewed live-DUT authorization evidence for the checks in #1683.
-* Update Unit B from reviewed live-DUT scans and packet captures for the checks in #1684,
-  referencing the merged script revision, tested firmware, run date, and evidence artifacts.
-  Record actual Ethernet/Wi-Fi and operating-state coverage, HTTP/mDNS observations, SNTP
-  request/source-port correlation, scan limitations, and configuration restoration results.
-* Replace expectations with observed results only where supported, then update the unit, summary,
-  and group verdicts. Merging scripts alone does not establish a functional PASS.
+**Verdict**: **PASS** for the tested Ethernet LAN configuration. All ten runner checks passed.
+The local evidence log is `test_5_5_5_2_b_20261211T172215.657434Z.log`
+(SHA-256 `527fd99a04f107be22523766da92300976772474bded9082fcb601781969d215`).
+
+The [Unit A runner](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1683) tests authorization
+separately. The [5.6-1-2 C audit](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1685) is
+assessed separately in test group 5.6-1.
 
 ---
 
@@ -109,7 +107,7 @@ review, update the assessments as follows.
 |:-------------------|:-------------------------------------------|:--------------------------------------------------------------------------------------------------------------------------------------|:-----------:|
 | **5.5-5-1 Unit a** | Conceptual Auth Check for Security Changes | Security-relevant configuration endpoints require mandatory authentication in both factory default and initialized states.            |  **PASS**   |
 | **5.5-5-2 Unit a** | Functional Authorization Verification      | Functional testing confirms unauthenticated REST requests redirect to `/#auth` (HTTP 401) and read-only token writes return HTTP 403. |  **PASS**   |
-| **5.5-5-2 Unit b** | Logical Interface Discovery Scanning       | Source-derived HTTP/mDNS and dynamic SNTP expectations documented; scan/capture evidence integration and verdict review pending.      | **PENDING** |
+| **5.5-5-2 Unit b** | Logical Interface Discovery Scanning       | Ethernet IPv4 scans confirmed HTTP and mDNS. An outbound request identified the dynamic SNTP client port.                             |  **PASS**   |
 
 ---
 
@@ -121,8 +119,9 @@ network-accessible functionalities that allow security-relevant changes (
 `SoftServ-Local-Management-WebUI`, `SoftServ-Local-Programmatic-API`,
 `SoftServ-Hotspot-Orchestration`) enforce active authentication and authorization in both factory
 default and initialized states. Unauthenticated configuration requests trigger HTTP 302 redirects to
-`/#auth` (HTTP 401), while token-role escalation returns HTTP 403. Completeness of the revised
-logical-interface inventory, including mDNS and the dynamic SNTP client socket, remains pending
-integration and review of live-DUT scan and packet-capture evidence in the follow-up assessment.
+`/#auth` (HTTP 401), while token-role escalation returns HTTP 403. On the tested Ethernet LAN, the
+documented HTTP and mDNS services responded, and the captured outbound SNTP request accounted
+for the remaining UDP scan finding.
 
-**Group Verdict**: **PENDING** — Unit 5.5-5-2 b evidence integration and verdict review outstanding.
+**Group Verdict**: **PASS** based on the retained conceptual and Unit A results and the
+2026-12-11 Unit B discovery run.

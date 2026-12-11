@@ -13,8 +13,8 @@ Information for Testing (IXIT) documents and self-assessment test group complian
 * **Supplier Organization (SO)**: Ruuvi Innovations Oy
 * **Assessment Methodology**: `ETSI TS 103 701` V2.1.1
 * **Reference Standard**: `ETSI EN 303 645` V3.1.3 (2024-09)
-* **ICS Status**: Network-discovery functional verdicts are pending review of live-DUT
-  evidence. See test groups 5.5-5 and 5.6-1.
+* **ICS Status**: Unit 5.5-5-2 B passed on the tested Ethernet LAN. Unit 5.6-1-2 C
+  awaits separate live-DUT evidence review.
 
 ### ICS Guide & Notation
 
