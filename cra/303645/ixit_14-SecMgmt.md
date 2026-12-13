@@ -39,9 +39,9 @@ Governs the lifecycle management of the 64-bit hardware-unique identifier (
     `ETSI EN 303 645 Provision 5.1-2` natively as a unique pre-installed password. Updating the
     administrative credentials during or after onboarding is fully supported via the Web-UI but is
     not forced.
-  * *Sensitive Data Exposure Protection:* Sensitive security parameters (such as user-defined
-    passwords, Wi-Fi passkeys, and API tokens) are logically filtered and never exposed or returned
-    in cleartext over the Web-UI configuration interface or diagnostic log streams.
+  * *Sensitive Data Exposure Protection:* Public Web-UI configuration reads omit or mask
+    user-defined passwords, Wi-Fi passphrases and API tokens. Treat diagnostic logs as
+    sensitive, especially when using a debug build.
   * *HMAC Key Exposure & Dynamic Rotation:* An attacker possessing physical access to the device
     casing can read the `DEVICEID` sticker to attempt telemetry spoofing for that specific gateway.
     Because `DEVICEID` is globally unique, this physical attack vector is strictly localized and
@@ -66,23 +66,20 @@ login credentials (`SecParam-LAN-WebUI-Credentials`) and the device network acce
 * **Generation & Provisioning:** The default factory administrative password is derived from the
   hexadecimal representation of the hardware `DEVICEID` (the nRF52 FICR identifier mapped under
   `SecParam-Hardware-DeviceID`) printed on the external casing sticker label. Custom administrative
-  credentials and network SSIDs/passkeys are generated manually by the operator during the
-  multi-step onboarding wizard. When the administrator provisions a custom access secret, the
-  frontend Web-UI concatenates the user parameters (
-  `username + ':' + gatewayName + ':' + unencrypted_password`) and runs an MD5 hashing block to
-  translate it into a secure signature hash array.
-* **Storage:** Persistently written within the main application configuration file (`ruuvi.json`)
-  located inside the internal non-volatile flash partition (`nvs`). As defined in
-  `SecParam-LAN-WebUI-Credentials`, the password string itself is stored exclusively as a
-  pre-computed cryptographic hash digest format (`lan_auth_pass`). Network credentials (
-  `wifi_sta_config.password`) are retained in cleartext within `ruuvi.json` since flash encryption
-  is not enabled on the microcontroller layout. Protection against unauthorized data disclosure is
-  handled logically: the firmware's runtime engine explicitly strips or masks these sensitive
-  credential variables out of the `ruuvi.json` payload data stream whenever configuration states are
-  read via the network-facing Web-UI. Furthermore, these credential fields are completely omitted
-  from the diagnostic console trace maps streaming across `LogIntf-USB-UART-Log-Stream`.
-* **Updates:** Modified on-demand by an authenticated administrator holding an active session
-  context established through the LAN Web-UI panel.
+  credentials are set through the Web-UI. For a custom administrator password the Web-UI
+  computes the MD5 digest of `username + ':' + gatewayName + ':' + unencrypted_password`.
+  The Wi-Fi station uses a separate network profile. Setup can provision it with an SSID
+  and passphrase or through successful WPS enrolment.
+* **Storage:** The gateway stores the custom Web-UI password digest (`lan_auth_pass`) and
+  Wi-Fi passphrase (`wifi_sta_config.password`) separately in `ruuvi.json` on `nvs`.
+  In firmware `v1.17.7`, flash encryption is disabled and the station passphrase is stored
+  in cleartext. The public configuration includes the SSID and omits the passphrase.
+  The [configuration logger](../../main/gw_cfg_log.c) masks the station passphrase at
+  its normal INFO level. Debug logging can expose it.
+* **Updates:** An authenticated administrator can change the Web-UI password. The gateway
+  can reuse a saved Wi-Fi station profile during setup. Selecting Ethernet changes the active
+  connection and retains the saved SSID and passphrase, including a profile first provisioned
+  during testing. A successful Ethernet recovery check cannot establish credential erasure.
 * **Decommissioning, Archival & Destruction:** Eradication of these parameters is achieved via the
   local hardware factory reset functionality (`DelFunc-Hardware-Factory-Reset`). Triggered by
   holding the physical `CONFIGURE` button through a reboot cycle until the status LED indicates
@@ -92,10 +89,10 @@ login credentials (`SecParam-LAN-WebUI-Credentials`) and the device network acce
   `gw_cfg_storage_deinit_erase_init()`). This permanently removes saved network configurations,
   custom administrator credentials, and custom keys, reverting the device to its unique
   factory-default state. No archival records are kept on the DUT.
-* **Compromise Management:** If local credentials are compromised, an administrator can invalidate
-  active credentials by triggering a hardware factory reset via the physical `CONFIGURE` button or
-  by authenticating into the Web-UI and submitting an updated password string to replace the stored
-  hash.
+* **Compromise Management:** Replace a compromised Web-UI password through the authenticated
+  Web-UI or perform a hardware factory reset. For Wi-Fi, change the passphrase on the access
+  point and update the station profile. Erasing the gateway's copy alone leaves the access
+  point's passphrase valid.
 
 #### Cross-Reference
 
@@ -225,7 +222,7 @@ of the physical nRF52811 co-processor sub-system.
 | Management Process ID                 | Target Parameters Governed                                          | Primary Provisioning Method                                    | Destruction / Decommissioning Mechanism                                                                                     | Associated Index ID                                                                                      |
 |:--------------------------------------|:--------------------------------------------------------------------|:---------------------------------------------------------------|:----------------------------------------------------------------------------------------------------------------------------|:---------------------------------------------------------------------------------------------------------|
 | `SecMgmt-Hardware-Silicon-Root`       | `SecParam-Hardware-DeviceID`                                        | Pre-programmed by Silicon Vendor (nRF52 FICR registers)        | Physical Component Destruction Only                                                                                         | `SecParam-Hardware-DeviceID`                                                                             |
-| `SecMgmt-Local-Credentials`           | `SecParam-LAN-WebUI-Credentials`<br>`SecParam-WiFi-STA-Credentials` | MD5 Hashed Onboarding Setup / Manual Input                     | Hardware Factory Reset (`DelFunc-Hardware-Factory-Reset`: `CONFIGURE` button held ~11 s, formatting `nvs` and `gw_cfg_def`) | `SecParam-LAN-WebUI-Credentials`<br>`SecParam-WiFi-STA-Credentials`<br>`DelFunc-Hardware-Factory-Reset`  |
+| `SecMgmt-Local-Credentials`           | `SecParam-LAN-WebUI-Credentials`<br>`SecParam-WiFi-STA-Credentials` | Web-UI password digest and separate Wi-Fi station profile | Hardware Factory Reset (`DelFunc-Hardware-Factory-Reset`: `CONFIGURE` button held ~11 s, formatting `nvs` and `gw_cfg_def`) | `SecParam-LAN-WebUI-Credentials`<br>`SecParam-WiFi-STA-Credentials`<br>`DelFunc-Hardware-Factory-Reset`  |
 | `SecMgmt-Programmatic-M2M-Tokens`     | `SecParam-LAN-Bearer-Tokens`                                        | Browser Web Crypto API / Direct M2M JSON Payload Configuration | UI Key Clearing / Hardware Factory Reset (`DelFunc-Hardware-Factory-Reset`)                                                 | `SecParam-LAN-Bearer-Tokens`<br>`DelFunc-Hardware-Factory-Reset`                                         |
 | `SecMgmt-Outbound-Assets-And-Secrets` | `SecParam-HMAC-Symmetric-Secrets`<br>and Remote Telemetry Assets    | Manual Web Entry / Dynamic Header Session Key Rotation         | Hardware Factory Reset (`DelFunc-Hardware-Factory-Reset`: formatting `nvs` and `gw_cfg_def`)                                | `SecParam-HMAC-Symmetric-Secrets`<br>`SecParam-Remote-Config-Assets`<br>`DelFunc-Hardware-Factory-Reset` |
 | `SecMgmt-CoProcessor-Integrity`       | `SoftComp-nRF52FW` Firmware Stack Blocks                            | Boot-Time Automated SWD Dynamic RAM Stub Injection             | Automatic Host Overwrite / NVS Firmware Rollback Flash Partition formatting                                                 | `SoftComp-nRF52FW`<br>`SecComMech-CoProcessor-SWD-Validation`                                            |
