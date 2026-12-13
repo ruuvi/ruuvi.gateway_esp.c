@@ -100,8 +100,9 @@ not a fixed threshold; the five-second restart timer alone does not prove erasur
   authorization-only probe uses exactly `POST /ruuvi.json` with `{}` and hash verification.
 - Save candidate recovery credentials before each possibly applied change and retain prior
   candidates until verified. Restore and verify after partial setup, failures, and exceptions. A
-  changed or unverifiable final state prevents PASS; unverified restoration is overall ERROR with
-  operator recovery advice, while any proven security FAIL remains in its own outcome.
+  changed or unverifiable final state outside the requested lab provisioning prevents PASS.
+  Unverified restoration requires an overall ERROR with operator recovery advice. Retain
+  any proven security FAIL in its own outcome.
 - Host tests must validate complete login bodies independently, including password response, session
   cookie, and outstanding challenge; consume successful challenges and reject missing, stale,
   replayed, or cross-session submissions. Include a full run through the real client and fake HTTP
@@ -126,7 +127,7 @@ be reported as a finding.
 
 Use [`cra/303645/tests/lib`](../tests/lib/README.md) as the primary implementation reference. Follow
 the structure, execution contract, and user experience of the existing tasks
-[`task_5_1_5_2_b.md`](task_5_1_5_2_b.md) and [`task_5_1_1_2_b.md`](task_5_1_1_2_b.md) and reuse the
+[`task_5_1_5_2_b.md`][brute-force-task] and [`task_5_1_1_2_b.md`][password-task] and reuse the
 shared modules in [`cra/303645/tests/lib`](../tests/lib/README.md) rather than duplicating
 configuration, logging, model, result, or error-classification code. Treat `nmap`, firmware, and
 IXIT sources as behavioral references rather than implementation templates.
@@ -184,7 +185,8 @@ diagnostic listener is expected.
 The [automation-feasibility assessment](../Functional_Test_Automation_Assessment.md) classifies this
 unit **AUTO**: full-range scanning and comparison to IXIT 28 are scriptable, with outbound traffic
 correlation needed to identify the dynamic SNTP source port. Implement it as an objective
-scan-and-compare with no manual/subjective step.
+scan and comparison. The operator selects equipment when several candidates match and
+confirms each CONFIGURE press with Enter. The observations determine the verdicts.
 
 ### Expected network-surface model (initialized, non-hotspot state)
 
@@ -232,9 +234,8 @@ The offline suite starts each case with a copy of the checked-in IXIT. Negative 
 copy to verify rejection. Changes to the authoritative fields require review before updating the
 expected rows or digests.
 
-By default, record a separate `COVERAGE LIMITATION` for `LogIntf-WiFi-WPS-Client`. The optional
-[WPS observation](#optional-wps-observation) adds radio evidence for one monitored channel. The
-LAN verdict always uses the original 12 checks.
+Perform a separate [WPS observation](#wps-observation) for `LogIntf-WiFi-WPS-Client` on one
+monitored channel during each initialized transport. Each LAN verdict uses the original 12 checks.
 
 When targeted hotspot probes conclusively resolve ambiguous UDP 53/67/68 to closed or open,
 remove those ports from each unresolved ambiguity set and its count, including `closed|filtered`,
@@ -249,7 +250,8 @@ custom format or authentication can enable outbound custom HTTP telemetry. Inbou
 cannot establish that this outbound client is disabled. Reject missing, wrongly typed, or unequal
 values as setup **ERROR**, leaving custom-telemetry checks NOT RUN and configuration unchanged.
 
-Before the NTP-only POST, require factory-default `mqtt_data_format` from the generated defaults,
+Before any partial configuration POST, including the empty object used to finish setup,
+require factory-default `mqtt_data_format` from the generated defaults,
 and require `mqtt_prefix` = `ruuvi/<verified gw_mac>/` and `mqtt_client_id` = `<verified gw_mac>`.
 These last two defaults are device-derived in `gw_cfg_default.c`; derive them from the
 verified response MAC in canonical uppercase, independently of valid `.env` MAC letter case. Missing, wrong-type or custom
@@ -273,7 +275,8 @@ selected HTTP base URL in evidence.
 
 ## Tooling preconditions and privilege model
 
-Identical to the sibling scan task. `nmap` is a hard external precondition:
+The full workflow requires Linux root privileges for adapter management and capture.
+The following `nmap` requirements also apply.
 
 1. **Locate** `nmap` (`shutil.which`); absent → **ERROR** (precondition: `apt-get install nmap`).
 2. **Version** `>= 7.40` (stable `-oX`, `-sV`, `--defeat-icmp-ratelimit`); parse `nmap --version`;
@@ -328,9 +331,10 @@ Scan the **resolved LAN IP** with `-Pn -n --reason -oX`, parsing `nmap` **XML** 
   ERROR.
 - Before the UDP scan, capture an outbound NTP client request from the verified DUT to the test host
   with `tcpdump`. Start capture before temporarily setting `ntp_server1` to the host IPv4 address;
-  read back the change. The captured source port must be the sole `closed|filtered` port in the full
-  UDP scan. No fixed port, earlier capture, or server UDP/123 substitutes for this same-run
-  correlation. Restore `ntp_server1` and verify the full original configuration afterward, including
+  read back the change. The captured source port must be `closed|filtered` in the full scan and
+  the only unresolved port after independent checks. No fixed port, earlier capture, or server
+  UDP/123 substitutes for this same-run correlation. Restore `ntp_server1` and verify the
+  full original configuration afterward, including
   after a lost POST response, capture failure, or scan error.
 - **Deterministic positive probe** for the known responder: send a direct mDNS query to UDP 5353 and
   record the answer; feed it to the IXIT 28 comparison.
@@ -342,8 +346,53 @@ Scan the **resolved LAN IP** with `-Pn -n --reason -oX`, parsing `nmap` **XML** 
 
 ### Retries and stability
 
-Use small finite `nmap` retries (documented constants); re-confirm any FAIL-triggering open port
-with an independent re-probe so a single transient reading cannot flip the verdict.
+The runner uses the same verified gateway IPv4 address throughout each transport check.
+Both full scans cover ports 1–65535 and allow one Nmap retry. The Wi-Fi pass leaves
+more time between probes to reduce load on the gateway.
+
+| Transport | Minimum scan delay | TCP host timeout | UDP host timeout |
+| --- | ---: | ---: | ---: |
+| Ethernet | 5 ms | 600 s | 1,800 s |
+| Wi-Fi | 7.5 ms (8 ms in Nmap) | 2,700 s | 3,600 s |
+
+Nmap [truncates fractional milliseconds](https://github.com/nmap/nmap/blob/master/nbase/nbase_misc.c#L325).
+The runner rounds the 7.5 ms minimum up to 8 ms for Wi-Fi scans, rechecks and confirmations.
+At that spacing each full Wi-Fi scan takes at least about 8 minutes 44 seconds before
+retries and service detection. Each subprocess has a further 30 seconds to finish.
+
+The runner requests Nmap timing updates every 30 seconds during scans. For example,
+
+```text
+Wi-Fi TCP port scan 40.0% | elapsed 00:12:00 | ~00:18:00 left | ETA 15:32:10 local
+```
+
+Elapsed time covers the current Nmap invocation. The percentage, time left and local
+finish time refer to the current phase. Service detection may start a new percentage
+after the port scan. If Nmap has no estimate, the runner shows `ETA pending`. After
+45 seconds without a fresh timing record it reports elapsed time while waiting for an
+update. These lines also appear in the evidence log and do not advance the 28 steps.
+Only the complete scan XML can establish port coverage.
+
+On Wi-Fi the runner requests individual port results for TCP as well as UDP. If the scan
+reports only a count for some filtered ports, those ports remain unresolved. The runner
+never guesses their numbers from mixed groups of omitted ports.
+
+During the Wi-Fi pass the runner automatically rechecks up to 512 identified ambiguous
+ports per protocol in a batch. It skips larger batches to avoid repeating a broad scan.
+The first round covers filtered TCP ports and UDP ports marked `filtered`, `open|filtered`
+or `closed|filtered`. It excludes the captured SNTP source and any mDNS port already
+resolved by a direct answer. A second round covers only ports still unresolved after
+the first. Each round uses the same Wi-Fi delay, a 120 s host timeout, one Nmap retry
+and a 30 s allowance for subprocess completion. UDP rechecks omit service detection
+and use normal ICMP rate-limit handling. These rounds need no operator input.
+
+Keep the full scan, each recheck, remaining port numbers and final counts in the log.
+Only a definite closed or open observation resolves an ambiguous result. An unexpected
+open port still requires independent confirmation before FAIL, including when a recheck
+first detects it. TCP/80 still requires HTTP identification, and mDNS still requires
+its direct answer. Retain the separate hotspot server checks. Unresolved coverage
+outside the single expected SNTP exception remains ERROR. A later error preserves
+earlier confirmed findings and still requires NTP and Ethernet recovery.
 
 ## Hostname resolution
 
@@ -367,7 +416,7 @@ Build the expected model from IXIT 28 (with IXIT 15 as physical context) in code
    custom-telemetry inbound listener → else FAIL finding (this is the minimization emphasis).
 5. **mDNS/5353** recorded and compared to its enabled IXIT entry; confirmed `_http._tcp` responder →
    PASS contribution.
-6. **UDP coverage**: the captured SNTP source must be the sole `closed|filtered` port. Any other
+6. **UDP coverage**: the captured SNTP source must be the sole unresolved `closed|filtered` port. Any other
    unresolved UDP port is ERROR. A direct mDNS answer or a conclusive targeted hotspot probe can
    resolve `open|filtered` or `filtered` observations. Record the separate 802.11-management WPS
    scope limitation.
@@ -379,8 +428,8 @@ Build the expected model from IXIT 28 (with IXIT 15 as physical context) in code
 
 ### Exit codes
 
-- `0` — PASS: documented listeners and disablement checks passed, the captured SNTP source is the
-  sole `closed|filtered` UDP port, and full configuration restoration was verified.
+- `0` — PASS requires successful LAN and WPS checks on both transports, a single
+  `closed|filtered` UDP port matching each captured SNTP source, and verified recovery.
 - `1` — FAIL: an undocumented confirmed-open socket, unexpectedly active transient or disabled
   interface, or missing enabled listener was found.
 - `2` — ERROR: setup, capture, scan, protocol, or restoration could not be verified.
@@ -435,71 +484,228 @@ cd cra/303645/tests
 sudo .venv/bin/python test_5_6_1_2_c.py
 ```
 
-No CLI arguments; load `.env` from the current working directory. Root/`CAP_NET_RAW` required for
-the UDP portion (documented; unprivileged → UDP ERROR). `tcpdump` and permission to capture local
-UDP/123 traffic are also required. All timeouts are finite production constants. Expect a few
-minutes for the TCP scan up to the UDP `--host-timeout` budget; progress must show the active phase
-(resolve, preflight, TCP scan, UDP scan, mDNS probe, disablement checks, compare).
+The Linux entry point takes no arguments. It checks the effective user ID before opening
+evidence or accessing hardware. An unprivileged invocation prints the command above and exits
+with code 2. Run from the tests directory with the matching Python environment. Keep
+`wps_observation.py` beside the runner in portable copies.
 
-### Optional WPS observation
+### Equipment and local configuration
 
-The runner can passively observe the DUT after the TCP scan and before any NTP configuration
-change. On v1.17.7 the preflight configuration read arms a 60-second configuration-mode
-timer. The runner allows at least 65 seconds after that read before recording. Keep the
-configurator closed and confirm the initialized, non-provisioning state for the RF interval
-in the bench record (for example, with timestamped serial logs). It never starts WPS or changes the host radio configuration. Use a separate Linux
-monitor-mode adapter fixed on the lab's 2.4 GHz channel, with `iw`, `dumpcap`, and `tshark`.
-The existing command works without these tools when `RUUVI_WPS_CONFIG` is unset.
+Use a dedicated initialized Ethernet gateway with its setup hotspot closed. Keep the gateway
+and the Linux test host connected to Ethernet for the entire run. Both Ethernet and the
+password-protected 2.4 GHz test network must allow the host to reach the DUT and receive its
+NTP requests. Use an isolated lab router, a stable channel, and a spare USB adapter that
+supports managed and monitor modes. Leave that adapter disconnected and managed by
+NetworkManager. Keep other WPS registrars and enrollees out of the test area.
 
-Prepare two local artifacts for the same DUT. Save its original hotspot `/info.json` during setup.
-It maps `DEVICE_ID` and `DEVICE_ADDR` to the ESP32 station's `WIFI_MAC`. Its `ESP_FW` must match
-the authenticated LAN baseline. During a separate,
-operator-controlled session when WPS is known to be active, save a radiotap positive-control
-capture with the same monitor, channel, station, and reference AP. Include DUT probe requests
-and reference AP beacons. A Ruuvi push-button enrollee probe has WPS request type 1 and device
-password ID 4. An AP advertising WPS is insufficient. The operator records the setup state,
-firmware and capture provenance with the artifacts.
+Install `nmap` 7.40 or newer, `tcpdump`, `iw`, `ip`, `nmcli`, `dumpcap`, `tshark`,
+`stdbuf` (GNU coreutils) and BusyBox with the `udhcpc` applet. The DHCP event hook
+uses `/usr/bin/python3`.
+The runner creates its own temporary monitor interface named `wpsmon0`.
 
-Store the following JSON in a local file. Replace the example interface, channel frequency,
-reference AP BSSID and artifact paths with the bench values. Relative paths resolve beside the JSON.
+Keep the existing `gw_id`, `gw_mac` and `gw_hostname` in the local `.env`. Use the Ethernet
+hostname or IPv4 address at startup. Supply the lab SSID and password as literal values
+without quotes. The lab must choose the intended network and provide its credentials.
+For example, replace the placeholders in this excerpt.
 
-```json
-{
-  "monitor": "mon0",
-  "frequency_mhz": 2412,
-  "reference_bssid": "02:00:00:00:00:01",
-  "dut_info": "dut-info.json",
-  "positive_control": "wps-active.pcapng"
-}
+```dotenv
+wifi_ssid=LAB_2G
+wifi_password=replace-with-the-lab-password
 ```
 
-From `cra/303645/tests`, run:
+The runner discovers disconnected, monitor-capable stations managed by NetworkManager. It
+scans on the selected adapter for visible 2.4 GHz access points advertising the exact lab SSID.
+For each selection, one candidate is automatic. With several candidates, enter the number
+of the intended adapter or reference access point. The adapter list includes the interface
+name and radio identifier. Access points are listed by BSSID, channel, frequency and signal.
+The runner logs the selections. Enter `q` to cancel. No candidates, EOF or ambiguity without
+an interactive terminal stop setup before the runner takes over the adapter.
 
-```bash
-sudo env RUUVI_WPS_CONFIG=/absolute/path/to/wps.json .venv/bin/python test_5_6_1_2_c.py
-```
+The BSSID belongs to the router's 2.4 GHz radio. The gateway's station MAC comes from
+`/info.json`. Selecting a reference BSSID only controls the observation. The firmware accepts an
+SSID for association, so use a unique lab network and verify the gateway joins the expected
+channel. Do not use real production credentials.
 
-Keep `wps_observation.py` beside the runner when using a portable copy.
-The initialized observation lasts 120 seconds. Its capture filter retains only probe requests from
-the DUT station and beacons from the reference AP. The timestamped PCAPNG stays beside the evidence
-log, which records the identities, frequency, time interval, capture hashes, probe counts, reference
-beacon coverage and reported drops. Preserve both captures and the operator's record locally.
+**First-time provisioning persists.** The gateway must have an empty station SSID or the
+matching lab profile. The runner refuses to replace a different network. If empty, the
+firmware saves the requested Wi-Fi credentials on connection. Returning to Ethernet retains
+this lab profile. The normal configuration API cannot erase just this profile. The runner
+announces this before setup and never performs a factory reset. For exact preservation from
+the very first run, use a gateway with the lab profile already saved and Ethernet selected.
+The runner reuses that profile without sending a replacement password. Record any first-time
+provisioning in the bench record. Dispose of lab credentials separately after testing.
 
-* **WPS PASS** means zero DUT enrollee probes in the observed interval on the specified channel,
-  with a validated positive control, zero reported capture drops and reference beacons throughout
-  (maximum gap three seconds, including the interval boundaries). This result covers that channel
-  and interval only. Assess other relevant channels or states separately before claiming full coverage.
-* **WPS FAIL** means a DUT push-button enrollee probe was observed in the initialized state.
-* **WPS ERROR** means the requested observation was inconclusive, including a missing control,
-  monitor/tool failure, missing channel metadata, unexpected WPS probe attributes or capture gaps.
-  With the option unset, WPS is **NOT RUN**.
-* The console and evidence log report LAN and WPS separately. When WPS is requested, the overall
-  exit code is 2 for an error, otherwise 1 for any failure, otherwise 0. WPS errors do not prevent
-  the LAN checks or NTP restoration. The default LAN-only exit codes are unchanged.
+### Operator sequence and recovery
+
+Run in an interactive terminal. At each **PRESS CONFIGURE ON THE GATEWAY NOW** prompt,
+briefly press and release **CONFIGURE** on the gateway, then press **Enter** on the
+keyboard. If the setup hotspot is already open, press only **Enter**. The runner waits
+without a timeout and starts the hotspot search timer only after confirmation. This
+also applies if recovery prompts you to reopen setup. Ctrl+C cancels the run. Closing
+the input stream stops the run without confirming the prompt.
+
+1. Start the Python runner once and select equipment if prompted. **Do not activate WPS
+   on the router during this test.** The runner checks reference beacons. If WPS pairing is
+   already active on the router, the runner waits for it to expire before prompting you.
+2. Confirm the first **CONFIGURE** prompt to collect the DUT control. The
+   runner uses a fresh passive scan to find the setup SSID on its current channel before
+   each connection, then verifies the association and obtains a DHCP lease.
+   It installs only a host route to `10.10.0.1`, binds setup HTTP to the dedicated adapter,
+   verifies device ID, MAC and firmware, and compares the public configuration. CONFIGURE
+   opens setup. The runner sends `POST /connect_wps` to start the gateway's enrollee,
+   refreshes the setup timer and switches the adapter to monitor mode. It collects DUT
+   probe requests (request type 1, password ID 4) and reference beacons on the selected
+   channel. These probes show the monitor can detect the DUT's WPS discovery traffic.
+   Pairing with the router could change the saved credentials.
+   After the capture, the runner rejoins the hotspot, checks the gateway identity,
+   cancels WPS and verifies Ethernet recovery.
+3. Leave the gateway alone during the initialized Ethernet checks. After those checks,
+   confirm the Wi-Fi prompt. The runner uses the matching saved profile or
+   sends an encrypted station request. It finds the same setup BSSID again, including after
+   a channel change, and checks the station SSID, connection result and assigned IP.
+   It verifies the initialized Wi-Fi endpoint with a new authenticated session and repeats
+   the checks, including a fresh NTP capture and WPS observation.
+4. Confirm the final **CONFIGURE** prompt to restore Ethernet. The runner cancels
+   the station connection, restores the original Ethernet parameters and verifies the
+   authenticated endpoint. During recovery, reopen the hotspot only if prompted and closed.
+   The setup hotspot may start on channel 1 or a previously saved channel. Never hold
+   **CONFIGURE** down. Ctrl+C requests cancellation and recovery. Wait for cleanup to finish.
+
+Before requesting DHCP, the runner requires one `iw link` report matching the setup BSSID,
+SSID and frequency. If the station is disconnected or the report is incomplete, it checks
+up to five times, half a second apart. A conflicting identifier or explicit connection
+failure ends that attempt immediately. The log records the reason without listing other
+network names.
+
+When reconnecting for Ethernet recovery, the runner first checks the last known setup
+channel with a five-second scan event timeout. After the first failed join, it rechecks the
+channel where it just saw the hotspot once. It searches all available 2.4 GHz channels
+if needed. A miss on one channel cannot establish that the hotspot is closed. The runner
+keeps the original setup BSSID and verifies the gateway identity again before sending
+recovery requests.
+
+The [configuration read](../../../main/http_server_cb_on_get.c#L63) restarts a
+[60-second timer](../../../main/ruuvi_gateway.h#L48). Immediately after starting WPS
+the runner sends one extra `GET /ruuvi.json` over the verified setup connection.
+It checks any successful response against the Ethernet baseline. The connect and read
+timeouts are each two seconds. A connection error produces a warning and the runner
+proceeds with the time left from the earlier configuration read. A rejected request,
+invalid reply or changed configuration stops the control and triggers recovery.
+
+The single adapter leaves the hotspot to capture on the reference channel. It cannot
+send periodic HTTP requests while it is in monitor mode. After reconnecting, the runner
+verifies identity, cancels WPS and reads the configuration again. The gateway can
+[close the setup hotspot](../../../main/main_loop.c#L400) just after assigning a DHCP
+lease. If all three attempts to read `/info.json` fail with connection errors during
+Ethernet recovery, the runner drops that lease and searches all supported 2.4 GHz
+channels again. If the hotspot is still visible it reconnects automatically, obtains
+a fresh lease and checks the identity again. Two consecutive full scans with the
+reference AP visible and the setup hotspot absent end this extra search early.
+
+If the automatic recovery search fails, the runner offers one more search after **Enter**.
+Two consecutive full scans with the router visible and the hotspot absent lead to the
+usual **CONFIGURE** prompt. If the result is inconclusive, the runner displays
+**RETRY ETHERNET RECOVERY**. Press **CONFIGURE** only if you know the hotspot has
+closed. If it is open or you are unsure, press only **Enter**. This retry does not
+restart WPS or replay any writes. A failed final attempt or a mismatched identity
+leaves recovery unverified. Ethernet link restoration alone cannot confirm WPS
+cancellation or a match with the authenticated configuration baseline.
+
+Before the first **CONFIGURE** prompt and after each setup session, the runner checks for two
+consecutive passive scans with the reference AP on its selected channel and the setup
+hotspot absent. It scans all enabled 2.4 GHz channels listed by the adapter, including
+passive-only channels. If the list is unavailable or omits the selected channel, the
+runner uses the adapter's default passive scan.
+
+The runner starts `iw event -t` automatically before each passive scan. It brings up the
+adapter, requests a fresh scan with `iw dev <adapter> scan trigger … flush passive` and
+waits for a matching scan start and finish on that adapter. The event timeout is 18 seconds
+for a full scan and five seconds for a single channel. A missing, aborted or ambiguous
+sequence invalidates the attempt. Only a confirmed scan allows `iw dev <adapter> scan dump`.
+If reading the results takes more than three seconds, the runner retries the read once.
+Both reads belong to one scan and can count only once toward hotspot closure.
+
+Press **CONFIGURE** only when prompted. The console and log show whether the
+setup hotspot is still visible, the reference AP is missing or on another channel, or a
+scan failed. Each interruption resets the count. After a timeout bringing up the link,
+triggering a scan or waiting for events, the runner brings the dedicated Wi-Fi interface
+down and back up between scans for the rest of the run. Keep Ethernet connected.
+The runner still requires two fresh successful scans.
+Four consecutive scan errors stop the check. The runner starts no further attempts after
+55 seconds, though a scan already in progress can finish later.
+If the runner stops before attempting a connection, Ethernet recovery reads `NOT RUN`.
+Check Ethernet, wait for the setup hotspot to close and confirm the router is on a stable
+2.4 GHz channel before restarting.
+
+Network writes are restricted to the identity-checked setup hotspot. Each transition checks
+`/status.json` for integer `urc=0`, the expected SSID (null for Ethernet) and a usable
+IPv4 address. After checking the complete expected configuration, the runner finishes each
+setup session with `POST /ruuvi.json` and body `{}`. With remote configuration disabled,
+the [firmware handler](../../../main/http_server_cb_on_post.c#L76) starts the
+[five-second timer](../../../main/ruuvi_gateway.h#L49). Another configuration or status
+read can extend that timer, so the runner leaves the hotspot and performs the passive
+closure check before checking the full public configuration again over authenticated LAN. An empty object
+still runs the configuration parser. A successful POST alone cannot establish recovery.
+
+The initial and recovered public
+configurations must match exactly after WPS. After station testing, only the requested
+first-time lab SSID may be newly present. Both NTP restorations require exact equality to
+their respective transport baselines. Any unexpected difference or unverified recovery
+prevents PASS. If recovery fails, use the verified gateway's configurator to cancel WPS,
+select Ethernet and compare the settings against the recorded baseline. The runner removes
+its monitor and lease and returns the adapter to NetworkManager with its prior autoconnect
+setting, including after a failed test.
+
+### WPS observation
+
+Every run collects a fresh DUT positive control for its two initialized observations.
+The private `logs/wps-control-…` directory contains identity and configuration snapshots,
+`wps-active.pcapng` and `wps.json`. Keep these evidence files together. Older runs cannot
+supply the control for a new run.
+
+To leave time for reconnection, the runner first captures six seconds and gives TShark
+up to three seconds to check for both a valid DUT enrollee probe and a reference beacon.
+It starts recovery immediately if both are present. If either is missing or the early
+check times out, the runner appends a second 12-second PCAPNG section to the same file.
+An ambiguous sample stops the control. After recovery the runner validates the complete
+artifact, including both sections when present. Only positive detection uses this early
+finish. No setup timer refresh runs during the initialized observations.
+
+Each initialized observation begins after the TCP scan and before changing NTP. A separate
+timing check allows at least 65 seconds since the latest authenticated LAN configuration
+read, which can re-enter configuration mode even with the hotspot closed. Time spent
+scanning counts toward this interval. Each observation lasts 120 seconds. The capture filter retains
+only DUT probe requests and reference beacons. Keep all initialized PCAPNG files, the control
+and the evidence log together. Each attempt has its own file. The log records the attempt number,
+identities, channel, timing, hash, frame counts, longest reference gap and its start time relative
+to the capture, and reported drops.
+
+If the only problems are reported packet drops, missing reference beacons or a reference gap
+over three seconds, the runner reports the measurements and repeats the full 120-second
+observation once on the same channel and transport. No CONFIGURE press or router action is
+needed. The runner checks the monitor before and after each negative observation. A single
+window must meet all the PASS criteria on its own. Two incomplete windows yield ERROR.
+Any confirmed DUT enrollee probe ends the check with FAIL, even if that capture also has gaps.
+Ambiguous frames, missing drop statistics, invalid timing and tool failures stop the observation
+without a retry.
+
+- **WPS PASS** requires zero DUT enrollee probes, a valid control, zero reported drops and
+  reference coverage with no gaps over three seconds, including both interval boundaries.
+  This result covers only the observed channel, states and intervals.
+- **WPS FAIL** indicates a DUT push-button enrollee probe during an initialized observation.
+- **WPS ERROR** indicates insufficient evidence, including invalid control, monitor or capture
+  failures, missing metadata, ambiguous probes or reference gaps. An observation error does
+  not bypass the LAN acquisition or NTP restoration for that transport.
+- The log records separate Ethernet and Wi-Fi LAN and WPS results. A missing required check
+  prevents overall PASS. Errors take precedence over failures and preserve earlier findings.
+- If a completed scan leaves coverage uncertain, the console reports the filtered TCP count
+  or the unresolved UDP counts after rechecks and whether the captured SNTP source appears in the
+  `closed|filtered` list. These results indicate incomplete evidence. Only a confirmed
+  open port can establish an undocumented listener.
 
 ## Evidence log
 
-Every invocation, including precondition failures, creates the exclusive structured evidence log
+After the root check, every invocation creates the exclusive structured evidence log
 `logs/test_5_6_1_2_c_<UTC-date-time>.log` via `EvidenceLog`, including: test case/unit and UTC
 start/end/duration; DUT config; resolved IP and method; `nmap` path/version/privilege; exact command
 lines; raw XML; parsed open/closed/filtered sets; `tcpdump` command/output, captured SNTP source
@@ -516,21 +722,23 @@ rejects a non-default configuration. Keep generated logs local and out of commit
 DUT credentials. The prohibition on dumping protocol bodies/secrets applies to terminal explanations;
 it does not redact the complete local protocol evidence. Do not share these logs as public reports.
 
-A completed run emits 12 numbered progress phases: `.env` loading, ten acquisition phases, and
-the restoration phase in `finally`. The last phase runs after mutation even when acquisition fails;
-setup failures can stop before all phases. Each emitted numbered line is mirrored in evidence.
+A completed run emits 28 numbered steps. Four setup steps cover configuration, identity,
+discovery and the positive control. Each transport has ten acquisition steps and NTP
+restoration. The other two steps cover switching to Wi-Fi and restoring Ethernet. Setup
+failures can stop before all steps. Each emitted numbered line is mirrored in evidence.
 
 ## DUT preconditions
 
 - Dedicated test gateway in the **initialized state** (SoftAP/provisioning hotspot inactive),
-  reachable on the same LAN segment over Ethernet or Wi-Fi STA.
+  reachable over Ethernet initially and over Wi-Fi STA on the same LAN during the second pass.
 - Custom HTTP/MQTT telemetry left at defaults (disabled) so the disablement checks reflect the
   documented baseline; no firmware update / remote-config in progress; no heavy competing load.
 - Test host has `nmap` >= 7.40 runnable with `root`/`CAP_NET_RAW`, `tcpdump`, and can resolve the
   DUT `.local` hostname (or `.env` supplies an IP literal).
 
-This unit temporarily changes only `ntp_server1`. Run it on a dedicated gateway; the original value
-and complete public configuration must be restored and verified before PASS.
+Each LAN pass temporarily changes only `ntp_server1`. Verify the full transport baseline
+afterward. The setup and recovery phases manage WPS, the lab station profile and Ethernet as
+described above.
 
 ## Required procedure
 
@@ -539,20 +747,29 @@ and complete public configuration must be restored and verified before PASS.
 3. Resolve `gw_hostname` to a LAN IP (ERROR on failure, mDNS precondition).
 4. Preflight `nmap` presence/version/privilege (ERROR on failure). Authenticate and validate DUT
    identity and relevant factory-default fields, including disabled custom telemetry, before scans.
-5. Full TCP connect scan `1-65535`; parse XML; re-confirm any unexpected open port; explicitly
-   assert no SSH/Telnet/diagnostic port.
+5. Collect and verify a fresh positive control. Perform steps 5–10 on each verified initialized
+   transport. Run the full TCP connect scan, re-confirm any unexpected open port, check for
+   SSH/Telnet/diagnostic listeners and perform the passive WPS observation.
 6. Start `tcpdump`, set `ntp_server1` to the test host IPv4 address, verify the single-field change,
    and capture the gateway's outbound NTP source port.
-7. Privileged UDP scan of the source-declared range with a finite budget; parse XML; require that
-   the captured source port is the only `closed|filtered` port.
+7. Run the privileged UDP scan of the source-declared range with a finite budget. Parse the
+   XML and check that the captured source port is `closed|filtered`.
 8. Deterministic mDNS probe (UDP 5353) and transient hotspot-server disablement probes; record
    results.
-9. Build the expected model from IXIT 28 (+ IXIT 15 context) and compare, including disablement of
-   transient/disabled interfaces.
+9. Compare the results with IXIT 28 and IXIT 15, including transient interface disablement.
+   Apply the [Wi-Fi rechecks](#retries-and-stability) within each protocol's comparison.
+   Require the captured source port to be the only unresolved UDP port.
 10. Restore the original `ntp_server1` even after failed capture or scan; verify the full final
-    configuration. Aggregate PASS/FAIL/ERROR; write the verdict; print `Overall verdict: ...`.
+    configuration. After both passes restore Ethernet, aggregate results and print the overall verdict.
 
 ## Host-side implementation tests
+
+Exercise automatic and interactive selection, cancellation, fresh controls, verified hotspot
+closure after an empty configuration POST, association across a channel change,
+encrypted first-time provisioning, stale identity, lost replies and recovery using offline
+radio and HTTP fixtures. Confirm the normal entry point checks both verified addresses.
+Check independent WPS capture windows, retained artifacts, boundary gaps, persistent loss,
+invalid timing and immediate failure for a confirmed enrollee probe on either attempt.
 
 Include authenticated preflight through the real client and shared fake gateway, with identity,
 non-default fields, and Basic/Digest setup-error cases; assert no scan starts after failed
@@ -563,6 +780,9 @@ canned `nmap` XML, fake resolver, fake mDNS/transient-probe sockets, temporary d
 clock. No real `nmap`/DNS/mDNS calls. Cover at least:
 
 - production constants (port ranges, `--host-timeout`, `--max-retries`, min `nmap` version);
+- per-phase progress and ETA on both transports, including delayed estimates and log mirroring;
+- Wi-Fi pacing, batch membership, shrinking second rounds, unlisted and excessive ambiguity,
+  persistent loss, newly confirmed listeners and recovery after a recheck timeout;
 - clean PASS: TCP open == `{80}` HTTP, direct mDNS answer on 5353, no undeclared confirmed-open UDP,
   and transient/disabled interfaces inactive → PASS/exit 0;
 - an SSH/Telnet/other extra open TCP port → FAIL/exit 1 with re-confirmation exercised;
@@ -603,8 +823,11 @@ clock. No real `nmap`/DNS/mDNS calls. Cover at least:
   [`Functional_Test_Automation_Assessment.md`](../Functional_Test_Automation_Assessment.md) (5.6-1-2
   c — AUTO).
 - Contract & patterns: [`task_5_5_5_2_b.md`](task_5_5_5_2_b.md) (shared helper),
-  [`task_5_1_5_2_b.md`](task_5_1_5_2_b.md), [`task_5_1_1_2_b.md`](task_5_1_1_2_b.md),
+  [`task_5_1_5_2_b.md`][brute-force-task], [`task_5_1_1_2_b.md`][password-task],
   [`cra/303645/tests/lib`](../tests/lib/README.md).
+
+[brute-force-task]: https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/20ce697172eaac80f0457b42d2b381cde6a8de60/cra/303645/tasks/task_5_1_5_2_b.md
+[password-task]: https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/75125cdec60fb5106a625a50a7eaab5a0e15e167/cra/303645/tasks/task_5_1_1_2_b.md
 
 ## Runner naming
 

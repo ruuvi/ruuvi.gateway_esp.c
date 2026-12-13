@@ -1,24 +1,32 @@
-"""Live ETSI 5.6-1-2 Unit c initialized LAN logical-interface scan."""
+"""Live ETSI 5.6-1-2 Unit c Ethernet, Wi-Fi station and WPS checks."""
 
 from __future__ import annotations
 
 import hashlib
+import ipaddress
+import json
+import math
 import os
 import re
 import secrets
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Protocol, TextIO, cast
+from types import FrameType
+from typing import Any, Callable, Iterator, Protocol, TextIO, cast
 
 import requests
 from Crypto.PublicKey import ECC
+from requests.adapters import HTTPAdapter
 
 import wps_observation
 from lib.config import (
@@ -28,10 +36,18 @@ from lib.config import (
     default_config_values,
     load_dut_config,
 )
-from lib.errors import GatewayAuthenticationModeError, InvalidSetup
+from lib.errors import GatewayAuthenticationModeError, GatewayConnectionError, InvalidSetup
 from lib.evidence import AssertionEvidence, EvidenceLog, format_utc, utc_now
-from lib.gateway import GatewayApi, GatewayCfgDesc, GatewayCfgLanAuthType, GatewayClient, InteractiveAuthResult
-from lib.http_api import HttpMethod, HttpStatus
+from lib.gateway import (
+    EncryptedJsonEnvelope,
+    GatewayApi,
+    GatewayCfgDesc,
+    GatewayCfgLanAuthType,
+    GatewayClient,
+    InteractiveAuthResult,
+    InteractiveChallengeRequest,
+)
+from lib.http_api import HttpHeader, HttpMethod, HttpStatus
 from lib.models import DutConfig, ProgressReporter, RunResult
 from lib.netscan import (
     DatagramSocket,
@@ -41,12 +57,14 @@ from lib.netscan import (
     ResolvedHost,
     Resolver,
     ScanError,
+    ScanProgress,
     ScanResult,
     check_nmap,
     find_nmap,
     new_datagram_socket,
     probe_mdns,
     resolve_host,
+    run_nmap_with_progress,
     run_tcp_connect_scan,
     run_udp_scan,
     system_resolver,
@@ -60,11 +78,21 @@ UDP_HOST_TIMEOUT: int = 1800
 MAX_RETRIES: int = 1
 TARGETED_RETRIES: int = 2
 FULL_SCAN_DELAY_MS: int = 5
+WIFI_MIN_DELAY_MS: float = 7.5
+# Nmap truncates fractional milliseconds. Round up to preserve the requested minimum.
+WIFI_SCAN_DELAY_MS: int = math.ceil(WIFI_MIN_DELAY_MS)
+WIFI_TCP_HOST_TIMEOUT: int = 2700
+WIFI_UDP_HOST_TIMEOUT: int = 3600
+SCAN_STATS_INTERVAL: int = 30
+WIFI_RECHECK_ROUNDS: int = 2
+WIFI_RECHECK_TIMEOUT: int = 120
+WIFI_RECHECK_LIMIT: int = 512
 MDNS_TIMEOUT: float = 3.0
 TCPDUMP_START_TIMEOUT: float = 10.0
 NTP_REQUEST_TIMEOUT: float = 25.0
 NTP_CAPTURE_FILTER: str = "udp dst port 123 and udp[4:2] = 56 and (udp[8] & 7) = 3"
 TOTAL_STEPS: int = 12  # Wrapper .env phase, ten acquisition phases, and finally-block restoration.
+BENCH_STEPS: int = 6 + 2 * (TOTAL_STEPS - 1)
 DEFAULT_FIELDS: tuple[str, ...] = AUTHENTICATION_DEFAULT_FIELDS + (
     "use_http", "http_url", "http_data_format", "http_auth", "use_mqtt", "mqtt_data_format", "remote_cfg_use",
     "ntp_use", "ntp_use_dhcp", "ntp_server1", "ntp_server2", "ntp_server3", "ntp_server4",
@@ -361,13 +389,32 @@ class RecoveryEvidence(EvidenceLog):
             self.attempt(self._stream.close)
 
 
+def connected_ip(status: dict[str, Any], ssid: str | None) -> str | None:
+    if not same_public_value(status.get("urc"), 0) or "ssid" not in status or status["ssid"] != ssid:
+        return None
+    address: Any = status.get("ip")
+    if not isinstance(address, str):
+        return None
+    try:
+        ip: ipaddress.IPv4Address = ipaddress.IPv4Address(address)
+    except ValueError:
+        return None
+    if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or address == wps_observation.HOTSPOT_IP:
+        return None
+    return str(ip)
+
+
+def duration_text(seconds: int) -> str:
+    return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+
 class FunctionalTest_5_6_1_2_c:
     def __init__(
         self, config: DutConfig, evidence: EvidenceLog,
         *, session_factory: Callable[[], requests.Session] = requests.Session,
         random_bytes: Callable[[int], bytes] = secrets.token_bytes,
         ecc_generate: Callable[..., ECC.EccKey] = ECC.generate,
-        runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
         resolver: Resolver = system_resolver,
         socket_factory: Callable[..., DatagramSocket] = new_datagram_socket,
         find_executable: Callable[[str], str | None] = find_nmap,
@@ -381,6 +428,8 @@ class FunctionalTest_5_6_1_2_c:
         wps_settings: Path | None = None,
     ) -> None:
         self.wps_settings: Path | None = wps_settings
+        self.transport: str | None = None
+        self.expected_config: dict[str, Any] | None = None
         self.ixit_directory: Path = Path(__file__).resolve().parent.parent if ixit_directory is None else ixit_directory
         self.config: DutConfig = config
         self.evidence: RecoveryEvidence = evidence if isinstance(evidence, RecoveryEvidence) else RecoveryEvidence(evidence)
@@ -389,7 +438,7 @@ class FunctionalTest_5_6_1_2_c:
             endpoint, self.evidence, session_factory=session_factory,
             random_bytes=random_bytes, ecc_generate=ecc_generate,
         )
-        self.runner: Callable[..., subprocess.CompletedProcess[str]] = runner
+        self.runner: Callable[..., subprocess.CompletedProcess[str]] | None = runner
         self.resolver: Resolver = resolver
         self.socket_factory: Callable[..., DatagramSocket] = socket_factory
         self.find_executable: Callable[[str], str | None] = find_executable
@@ -400,6 +449,7 @@ class FunctionalTest_5_6_1_2_c:
         self.progress: Callable[[str], None] = progress if progress is not None else lambda message: None
         self.output: Callable[[str], None] = output if output is not None else lambda message: None
         self.outcomes: dict[str, str] = {check: "NOT RUN" for check in CHECKS}
+        self.coverage_details: dict[str, str] = {}
         self.findings: list[Finding] = []
         self.factory_reset_required: bool = False
         self.mdns_confirmed: bool = False
@@ -416,7 +466,7 @@ class FunctionalTest_5_6_1_2_c:
         if not passed:
             raise InvalidSetup(description)
 
-    def _preflight_gateway(self) -> None:
+    def preflight_gateway(self) -> None:
         self.outcomes["factory-default preflight"] = "ERROR"
         try:
             login: InteractiveAuthResult = self.gateway.authenticate_interactive("Admin", self.config.gw_id)
@@ -477,6 +527,22 @@ class FunctionalTest_5_6_1_2_c:
         self.evidence.write("FULL CONFIGURATION BASELINE", payload)
         self.outcomes["factory-default preflight"] = "PASS"
 
+    def verify_transport(self, address: str) -> None:
+        if self.auth_session is None or self.baseline_config is None:
+            raise InvalidSetup("Missing authenticated configuration")
+        if self.expected_config is not None and not same_public_value(self.baseline_config, self.expected_config):
+            raise InvalidSetup(f"{self.transport} configuration differs from the verified hotspot configuration")
+        response: requests.Response = self.gateway.request(self.auth_session, HttpMethod.GET, GatewayApi.STATUS)
+        if response.status_code != HttpStatus.C_200_OK:
+            raise InvalidSetup(f"Authenticated GET /status.json returned {response.status_code}")
+        status: dict[str, Any] = self.gateway.response_json(response, GatewayApi.STATUS, dict)
+        ethernet: bool = self.transport == "Ethernet"
+        ssid: str | None = None if ethernet else self.config.wifi_ssid
+        if (self.baseline_config.get(GatewayCfgDesc.USE_ETH) is not ethernet
+                or connected_ip(status, ssid) != address):
+            raise InvalidSetup(f"Expected active {self.transport} at {address}. Check /status.json in the log.")
+        self.evidence.write("VERIFIED TRANSPORT", {"interface": self.transport, "ip": address})
+
     def _read_config(self, session: requests.Session) -> dict[str, Any]:
         response: requests.Response = self.gateway.request(session, HttpMethod.GET, GatewayApi.CONFIG)
         if response.status_code != HttpStatus.C_200_OK:
@@ -519,14 +585,42 @@ class FunctionalTest_5_6_1_2_c:
         actual: dict[str, Any] = self._read_config(login.session)
         if not same_public_value(actual, baseline):
             raise ScanError("NTP restoration failed: final /ruuvi.json differs from the full baseline") from post_error
+        if self.transport:
+            self.auth_session = login.session
+            self.verify_transport(self.gateway.config.gw_hostname)
         if post_error is not None:
             self.evidence.write("NTP RESTORATION", "POST reported an error; full GET confirms baseline")
         self.evidence.write("NTP RESTORATION", {"ntp_server1": original, "full_baseline_verified": True})
 
-    def _logged_runner(self, command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def _scan_progress(self, protocol: str, status: ScanProgress | None, elapsed: int) -> None:
+        label: str = f"{self.transport} {protocol}" if self.transport else protocol
+        timing: str = f"elapsed {duration_text(elapsed)}"
+        if status is None:
+            self._say(f"{label} scan in progress | {timing} | waiting for Nmap ETA")
+            return
+        # Display only known phase names. Keep raw XML and debug output in the private log.
+        phase: str = {"connect scan": "port scan", "udp scan": "port scan", "service scan": "service detection",
+                      "arp ping scan": "host discovery"}.get(status.task.lower(), "Nmap task")
+        estimate: str = "ETA pending"
+        if status.remaining is not None:
+            finish: datetime = datetime.fromtimestamp(status.timestamp + status.remaining, tz=timezone.utc).astimezone()
+            estimate = f"~{duration_text(status.remaining)} left | ETA {finish:%H:%M:%S} local"
+        self._say(f"{label} {phase} {status.percent:.1f}% | {timing} | {estimate}")
+
+    def logged_runner(self, command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         self.evidence.write("NMAP COMMAND", command)
+        result: subprocess.CompletedProcess[str]
         try:
-            result: subprocess.CompletedProcess[str] = self.runner(command, **kwargs)
+            if self.runner is not None:
+                result = self.runner(command, **kwargs)
+            elif "--stats-every" in command:
+                protocol: str = "UDP" if "-sU" in command else "TCP"
+                result = run_nmap_with_progress(
+                    command, timeout=kwargs["timeout"], clock=self.clock or time.monotonic,
+                    report=lambda status, elapsed: self._scan_progress(protocol, status, elapsed),
+                )
+            else:
+                result = subprocess.run(command, check=kwargs.pop("check", False), **kwargs)
         except Exception as error:
             error: Exception
             self._log_raw_xml(command)
@@ -563,9 +657,11 @@ class FunctionalTest_5_6_1_2_c:
 
     def _confirmation(self, ip: str, port: int, info: NmapInfo, protocol: str) -> ScanResult:
         kwargs: dict[str, Any] = {
-            "nmap_path": info.path, "runner": self._logged_runner,
-            "host_timeout": 60, "max_retries": TARGETED_RETRIES,
+            "nmap_path": info.path, "runner": self.logged_runner,
+            "host_timeout": 60, "max_retries": TARGETED_RETRIES, "stats_interval": SCAN_STATS_INTERVAL,
         }
+        if self.transport == "Wi-Fi":
+            kwargs["scan_delay_ms"] = WIFI_SCAN_DELAY_MS
         if self.clock is not None:
             kwargs["clock"] = self.clock
         if protocol == "tcp":
@@ -575,11 +671,59 @@ class FunctionalTest_5_6_1_2_c:
         self._record_scan(f"{protocol.upper()} CONFIRMATION {port}", result)
         return result
 
-    def _compare_tcp(self, ip: str, info: NmapInfo, result: ScanResult) -> None:
-        declared: frozenset[int] = frozenset(
-            port for entry in EXPECTED_INTERFACES if entry.protocol == "tcp"
-            and entry.status == "Enabled" and entry.role == "inbound" for port in entry.ports
-        )
+    def _wifi_rechecks(self, ip: str, info: NmapInfo, protocol: str,
+                       pending: frozenset[int]) -> Iterator[ScanResult]:
+        """Revisit only identified ambiguous ports on the verified Wi-Fi endpoint."""
+        if self.transport != "Wi-Fi" or not pending:
+            return
+        if len(pending) > WIFI_RECHECK_LIMIT:
+            self._say(f"Wi-Fi {protocol.upper()} recheck skipped. {len(pending)} unresolved ports exceed "
+                      f"the limit of {WIFI_RECHECK_LIMIT}. Coverage remains incomplete.")
+            return
+        attempt: int
+        for attempt in range(1, WIFI_RECHECK_ROUNDS + 1):
+            label: str = f"Wi-Fi {protocol.upper()} recheck {attempt}/{WIFI_RECHECK_ROUNDS}"
+            noun: str = "port" if len(pending) == 1 else "ports"
+            self._say(f"{label} for {len(pending)} unresolved {noun}.")
+            ports: str = ",".join(map(str, sorted(pending)))
+            kwargs: dict[str, Any] = {
+                "nmap_path": info.path, "runner": self.logged_runner, "enumerate_ports": True,
+                "scan_delay_ms": WIFI_SCAN_DELAY_MS, "host_timeout": WIFI_RECHECK_TIMEOUT,
+                "stats_interval": SCAN_STATS_INTERVAL,
+                "max_retries": MAX_RETRIES,
+            }
+            if self.clock is not None:
+                kwargs["clock"] = self.clock
+            if protocol == "tcp":
+                retry: ScanResult = run_tcp_connect_scan(ip, ports, **kwargs)
+            else:
+                retry = run_udp_scan(ip, ports, has_raw_privilege=info.has_raw_privilege,
+                                     defeat_icmp_ratelimit=False, service_detection=False, **kwargs)
+            self._record_scan(label, retry)
+            # An ambiguous reply, even in a different state, cannot resolve the original observation.
+            pending = pending - retry.closed_ports - retry.open_ports
+            self.evidence.write(f"{label} REMAINING", sorted(pending))
+            yield retry
+            if not pending:
+                break
+
+    def _confirm_extra(self, ip: str, info: NmapInfo, protocol: str, ports: frozenset[int],
+                       *, initial: str = "open") -> None:
+        port: int
+        for port in sorted(ports):
+            confirmation: ScanResult = self._confirmation(ip, port, info, protocol)
+            if port not in confirmation.open_ports:
+                raise ScanError(f"unstable {protocol.upper()} finding on {port}: independent probe did not confirm open")
+            hotspot: bool = protocol == "udp" and port in HOTSPOT_PORTS
+            detail: str = "transient hotspot server active" if hotspot else "no enabled IXIT 28 inbound entry"
+            self.findings.append(Finding(protocol, port, detail, initial, "open"))
+            self.outcomes[f"{protocol.upper()} undocumented listeners"] = "FAIL"
+            if protocol == "tcp":
+                self.outcomes["custom telemetry disabled"] = "FAIL"
+            elif hotspot:
+                self.outcomes["hotspot servers disabled"] = "FAIL"
+
+    def _compare_http(self, result: ScanResult, declared: frozenset[int]) -> None:
         http: PortObservation | None = next(
             (item for item in result.observations if item.port == 80 and item.state == "open"), None,
         )
@@ -589,21 +733,39 @@ class FunctionalTest_5_6_1_2_c:
         )
         self.evidence.write("ASSERTION", AssertionEvidence("80/tcp is open and HTTP-fingerprinted",
                             self.outcomes["documented HTTP listener"], http))
-        extra: list[int] = sorted(result.open_ports - declared)
+
+    def _compare_tcp(self, ip: str, info: NmapInfo, result: ScanResult) -> None:
+        declared: frozenset[int] = frozenset(
+            port for entry in EXPECTED_INTERFACES if entry.protocol == "tcp"
+            and entry.status == "Enabled" and entry.role == "inbound" for port in entry.ports
+        )
+        self._compare_http(result, declared)
         self.outcomes["TCP undocumented listeners"] = "ERROR"
-        port: int
-        for port in extra:
-            confirmation: ScanResult = self._confirmation(ip, port, info, "tcp")
-            if port not in confirmation.open_ports:
-                raise ScanError(f"unstable TCP finding on {port}: independent probe did not confirm open")
-            self.findings.append(Finding("tcp", port, "no enabled IXIT 28 inbound entry", "open", "open"))
-            self.outcomes["TCP undocumented listeners"] = "FAIL"
-            self.outcomes["custom telemetry disabled"] = "FAIL"
+        extra: frozenset[int] = result.open_ports - declared
+        self._confirm_extra(ip, info, "tcp", extra)
+        resolved: set[int] = set()
+        retry: ScanResult
+        for retry in self._wifi_rechecks(ip, info, "tcp", result.filtered_ports):
+            if 80 in retry.closed_ports or 80 in retry.open_ports:
+                self._compare_http(retry, declared)
+            self._confirm_extra(ip, info, "tcp", retry.open_ports - declared, initial="filtered")
+            extra |= retry.open_ports - declared
+            resolved.update(retry.closed_ports, retry.open_ports)
+        remaining: int = result.filtered_count - len(resolved)
+        self.evidence.write("TCP COVERAGE COMPARISON", {
+            "filtered_count": result.filtered_count, "independently_resolved": sorted(resolved),
+            "unresolved_filtered_count": remaining,
+        })
         self.outcomes["TCP undocumented listeners"] = "FAIL" if extra else "PASS"
-        self.outcomes["TCP coverage"] = "ERROR" if result.filtered_count else "PASS"
+        self.outcomes["TCP coverage"] = "ERROR" if remaining else "PASS"
+        if remaining:
+            noun: str = "port" if remaining == 1 else "ports"
+            self.coverage_details["TCP coverage"] = f"Could not resolve {remaining} filtered TCP {noun}."
+            if len(result.filtered_ports) < result.filtered_count:
+                self.coverage_details["TCP coverage"] += " Nmap omitted individual port numbers."
         self.outcomes["custom telemetry disabled"] = "FAIL" if extra else "PASS"
         self.evidence.write("ASSERTION", AssertionEvidence("no custom telemetry or other undeclared TCP listener",
-                            self.outcomes["custom telemetry disabled"], extra))
+                            self.outcomes["custom telemetry disabled"], sorted(extra)))
 
     def _compare_udp(self, ip: str, info: NmapInfo, result: ScanResult, ntp_source_port: int) -> None:
         declared: frozenset[int] = frozenset(
@@ -612,25 +774,31 @@ class FunctionalTest_5_6_1_2_c:
         )
         self.outcomes["UDP undocumented listeners"] = "ERROR"
         self.outcomes["hotspot servers disabled"] = "ERROR"
-        extra: list[int] = sorted(result.open_ports - declared)
-        port: int
-        for port in extra:
-            confirmation: ScanResult = self._confirmation(ip, port, info, "udp")
-            if port not in confirmation.open_ports:
-                raise ScanError(f"unstable UDP finding on {port}: independent probe did not confirm open")
-            detail: str = "transient hotspot server active" if port in HOTSPOT_PORTS else "no enabled IXIT 28 server entry"
-            self.findings.append(Finding("udp", port, detail, "open", "open"))
-            self.outcomes["UDP undocumented listeners"] = "FAIL"
-            if port in HOTSPOT_PORTS:
-                self.outcomes["hotspot servers disabled"] = "FAIL"
+        extra: frozenset[int] = result.open_ports - declared
+        self._confirm_extra(ip, info, "udp", extra)
+        independently_resolved: set[int] = {5353} if self.mdns_confirmed else set()
+        # Keep the captured source's original state for the full-scan SNTP comparison.
+        ambiguous: frozenset[int] = result.filtered_ports | result.open_filtered | result.closed_filtered
+        pending: frozenset[int] = ambiguous - independently_resolved - {ntp_source_port}
+        retry: ScanResult
+        for retry in self._wifi_rechecks(ip, info, "udp", pending):
+            # A successful direct mDNS answer already excluded 5353 from this batch.
+            if 5353 in retry.closed_ports:
+                self.outcomes["documented mDNS responder"] = "FAIL"
+                self.evidence.write("ASSERTION", AssertionEvidence(
+                    "LogIntf-mDNS-Responder answers _http._tcp", "FAIL", "no answer and 5353/udp closed on recheck",
+                ))
+            self._confirm_extra(ip, info, "udp", retry.open_ports - declared, initial="indeterminate")
+            extra |= retry.open_ports - declared
+            independently_resolved.update(retry.closed_ports, retry.open_ports)
         self.outcomes["UDP undocumented listeners"] = "FAIL" if extra else "PASS"
         hotspot_states: list[tuple[int, str]] = []
-        independently_resolved: set[int] = {5353} if self.mdns_confirmed else set()
+        port: int
         for port in sorted(HOTSPOT_PORTS):
-            if port in result.open_ports:
+            if port in extra:
                 hotspot_states.append((port, "open"))
                 continue
-            if port in result.closed_ports:
+            if port in result.closed_ports or port in independently_resolved:
                 hotspot_states.append((port, "closed"))
                 continue
             targeted: ScanResult = self._confirmation(ip, port, info, "udp")
@@ -688,11 +856,13 @@ class FunctionalTest_5_6_1_2_c:
             "captured SNTP source is the sole closed|filtered UDP port", self.outcomes["UDP coverage"], comparison,
         ))
         if not exact_sntp_only:
-            self._say(
-                f"UDP coverage ERROR: expected only captured SNTP source {ntp_source_port}/udp "
-                f"as closed|filtered; observed {unresolved_closed_filtered_count} unresolved closed|filtered, "
+            listed: str = "is" if ntp_source_port in unresolved_closed_filtered else "is not"
+            self.coverage_details["UDP coverage"] = (
+                f"Observed {unresolved_closed_filtered_count} unresolved closed|filtered, "
                 f"{unresolved_open_filtered_count} unresolved open|filtered, "
-                f"{unresolved_filtered_count} unresolved filtered"
+                f"{unresolved_filtered_count} unresolved filtered. "
+                f"The captured SNTP source {ntp_source_port}/udp {listed} listed as closed|filtered. "
+                "It must be the only unresolved port."
             )
 
     def _compare_mdns(self, ip: str, udp: ScanResult) -> None:
@@ -729,7 +899,7 @@ class FunctionalTest_5_6_1_2_c:
             })
             self.progress("Checking nmap version and UDP privilege")
             info: NmapInfo = check_nmap(
-                NMAP_MIN_VERSION, runner=self._logged_runner, find_executable=self.find_executable,
+                NMAP_MIN_VERSION, runner=self.logged_runner, find_executable=self.find_executable,
                 **({"privilege": self.privilege} if self.privilege is not None else {}),
             )
             self.evidence.write("NMAP PREFLIGHT", info)
@@ -737,7 +907,9 @@ class FunctionalTest_5_6_1_2_c:
                 self.outcomes["UDP coverage"] = "ERROR"
                 raise ScanError(f"{RAW_PRIVILEGE_HELP} {info.privilege_error}")
             self.progress("Authenticating and checking factory-default identity and configuration")
-            self._preflight_gateway()
+            self.preflight_gateway()
+            if self.transport:
+                self.verify_transport(resolved.ip)
             last_config_read: float = time.monotonic()
             self.outcomes["IXIT declaration prerequisite"] = "ERROR"
             validate_interface_declarations(self.ixit_directory)
@@ -751,12 +923,19 @@ class FunctionalTest_5_6_1_2_c:
                 })
             self.progress("Scanning full TCP range and confirming unexpected listeners")
             self.outcomes["TCP coverage"] = "ERROR"
+            wifi: bool = self.transport == "Wi-Fi"
+            delay: int = WIFI_SCAN_DELAY_MS if wifi else FULL_SCAN_DELAY_MS
+            if wifi:
+                self._say(f"Wi-Fi TCP and UDP minimum delay: {WIFI_MIN_DELAY_MS:g} ms "
+                          f"(Nmap uses {delay} ms between probes).")
             tcp: ScanResult = run_tcp_connect_scan(
-                resolved.ip, PORTS, nmap_path=info.path, runner=self._logged_runner,
-                host_timeout=TCP_HOST_TIMEOUT, max_retries=MAX_RETRIES, scan_delay_ms=FULL_SCAN_DELAY_MS,
+                resolved.ip, PORTS, nmap_path=info.path, runner=self.logged_runner,
+                host_timeout=WIFI_TCP_HOST_TIMEOUT if wifi else TCP_HOST_TIMEOUT,
+                max_retries=MAX_RETRIES, scan_delay_ms=delay, enumerate_ports=wifi, stats_interval=SCAN_STATS_INTERVAL,
                 **({"clock": self.clock} if self.clock is not None else {}),
             )
             self._record_scan("TCP", tcp)
+            self._say(f"Full TCP scan completed in {duration_text(int(tcp.elapsed))}.")
             self._compare_tcp(resolved.ip, info, tcp)
             if self.wps_settings is not None:
                 self._say("Observing the initialized DUT on the configured Wi-Fi monitor channel")
@@ -764,6 +943,7 @@ class FunctionalTest_5_6_1_2_c:
                     baseline: dict[str, Any] = self.baseline_config or {}
                     wps_verdict, wps_detail = wps_observation.observe_wps(
                         self.wps_settings, self.config, baseline.get("fw_ver", ""), self.evidence, last_config_read,
+                        report=self._say,
                     )
                 except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
                     wps_verdict, wps_detail = "ERROR", f"{type(error).__name__}: {error}"
@@ -796,12 +976,14 @@ class FunctionalTest_5_6_1_2_c:
             self.progress("Scanning full privileged UDP range")
             self.outcomes["UDP coverage"] = "ERROR"
             udp: ScanResult = run_udp_scan(
-                resolved.ip, PORTS, nmap_path=info.path, runner=self._logged_runner,
-                host_timeout=UDP_HOST_TIMEOUT, max_retries=MAX_RETRIES, scan_delay_ms=FULL_SCAN_DELAY_MS,
+                resolved.ip, PORTS, nmap_path=info.path, runner=self.logged_runner,
+                host_timeout=WIFI_UDP_HOST_TIMEOUT if wifi else UDP_HOST_TIMEOUT,
+                max_retries=MAX_RETRIES, scan_delay_ms=delay, stats_interval=SCAN_STATS_INTERVAL,
                 has_raw_privilege=info.has_raw_privilege, enumerate_ports=True,
                 **({"clock": self.clock} if self.clock is not None else {}),
             )
             self._record_scan("UDP", udp)
+            self._say(f"Full UDP scan completed in {duration_text(int(udp.elapsed))}.")
             self.progress("Probing documented mDNS responder")
             self._compare_mdns(resolved.ip, udp)
             self.progress("Confirming UDP listeners and hotspot-server disablement")
@@ -858,11 +1040,13 @@ class FunctionalTest_5_6_1_2_c:
         for check, outcome in self.outcomes.items():
             self.evidence.write("FINAL CHECK RESULT", {"check": check, "result": outcome})
             if outcome in {"FAIL", "ERROR"}:
-                self._say(f"{check} {outcome}")
+                detail: str = self.coverage_details.get(check, "")
+                self._say(f"{check} {outcome}" + (f" — {detail}" if detail else ""))
         self.evidence.write("FINDING TABLE", self.findings)
         self.evidence.write("LAN RESULT", verdict)
-        self._say(f"LAN verdict: {verdict}")
-        self._say(f"WPS verdict: {wps_verdict} ({wps_detail})")
+        prefix: str = f"{self.transport} " if self.transport else ""
+        self._say(f"{prefix}LAN verdict: {verdict}")
+        self._say(f"{prefix}WPS verdict: {wps_verdict} ({wps_detail})")
         self.evidence.write("WPS RESULT", {"verdict": wps_verdict, "detail": wps_detail})
         if self.wps_settings is not None:
             self.outcomes.update({"LAN": verdict, "WPS": wps_verdict})
@@ -870,11 +1054,459 @@ class FunctionalTest_5_6_1_2_c:
                 verdict = "ERROR"
             elif wps_verdict == "FAIL":
                 verdict = "FAIL"
-        self.evidence.write("OVERALL RESULT", verdict)
+        self.evidence.write(f"{self.transport} RESULT" if self.transport else "OVERALL RESULT", verdict)
         if self.evidence.failed:
             verdict = "ERROR"
         return RunResult(0 if verdict == "PASS" else 1 if verdict == "FAIL" else 2,
                          verdict, dict(self.outcomes), set(), recovery)
+
+
+class SetupAdapter(HTTPAdapter):
+    """Constrain every setup request, including the ECDH exchange, to the leased adapter."""
+
+    def __init__(self, interface: str) -> None:
+        self.interface: str = interface
+        super().__init__()
+
+    def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **kwargs: Any) -> None:
+        kwargs["socket_options"] = [(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.interface.encode() + b"\0")]
+        super().init_poolmanager(connections, maxsize, block, **kwargs)
+
+
+class InitializedBench:
+    def __init__(self, config: DutConfig, log: RecoveryEvidence, progress: ProgressReporter,
+                 report: Callable[[str], None], make_scan: Callable[[DutConfig], FunctionalTest_5_6_1_2_c],
+                 session_factory: Callable[[], requests.Session]) -> None:
+        self.config: DutConfig = config
+        self.log: RecoveryEvidence = log
+        self.progress: ProgressReporter = progress
+        self.report: Callable[[str], None] = report
+        self.make_scan: Callable[[DutConfig], FunctionalTest_5_6_1_2_c] = make_scan
+        self.directory: Path = Path(tempfile.mkdtemp(prefix="wps-control-", dir=log.path.parent)).resolve()
+        self.radio: wps_observation.BenchRadio = wps_observation.BenchRadio(config, self.directory, log, report)
+        self.baseline: dict[str, Any] = {}
+        self.ethernet_address: str = ""
+        self.station: str | None = None
+        self.settings: Path = self.directory / "wps.json"
+        self.recovery: str | None = None
+        self.results: dict[str, str] = {
+            "Ethernet LAN": "NOT RUN", "Ethernet WPS": "NOT RUN",
+            "Wi-Fi LAN": "NOT RUN", "Wi-Fi WPS": "NOT RUN", "Ethernet recovery": "NOT RUN",
+        }
+
+        def setup_session() -> requests.Session:
+            session: requests.Session = session_factory()
+            session.mount("http://", SetupAdapter(self.radio.interface))
+            return session
+
+        self.hotspot: GatewayClient = GatewayClient(
+            replace(config, gw_hostname=wps_observation.HOTSPOT_IP), log, session_factory=setup_session, timeout=(4, 10),
+        )
+
+    def save(self, name: str, payload: dict[str, Any]) -> None:
+        def write() -> None:
+            (self.directory / name).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+        self.log.attempt(write)
+
+    def ethernet(self, address: str, expected: dict[str, Any] | None = None) -> dict[str, Any]:
+        scan: FunctionalTest_5_6_1_2_c = self.make_scan(replace(self.config, gw_hostname=address))
+        scan.transport = "Ethernet"
+        scan.expected_config = expected
+        scan.gateway = scan.gateway_factory(scan.config)
+        try:
+            scan.preflight_gateway()
+            scan.verify_transport(address)
+        finally:
+            if scan.factory_reset_required and expected is None:
+                self.recovery = FACTORY_RESET_MESSAGE
+            if scan.auth_session:
+                scan.auth_session.close()
+        if scan.baseline_config is None:
+            raise InvalidSetup("Missing Ethernet baseline")
+        return scan.baseline_config
+
+    def preflight(self) -> str:
+        if not self.config.wifi_ssid or not self.config.wifi_password:
+            raise InvalidSetup("Set wifi_ssid and wifi_password in .env for the dedicated 2.4 GHz lab network.")
+        scan: FunctionalTest_5_6_1_2_c = self.make_scan(self.config)
+        resolved: ResolvedHost = resolve_host(self.config.gw_hostname, resolver=scan.resolver)
+        self.log.write("INITIAL ETHERNET RESOLUTION", resolved)
+        address: str = resolved.ip
+        self.baseline = self.ethernet(address)
+        sta: Any = self.baseline.get(GatewayCfgDesc.WIFI_STA_CONFIG)
+        if not isinstance(sta, dict) or sta.get(GatewayCfgDesc.SSID) not in ("", self.config.wifi_ssid):
+            raise InvalidSetup("Use a dedicated Ethernet gateway with an empty or matching lab Wi-Fi SSID.")
+        if (not isinstance(self.baseline.get("fw_ver"), str) or not self.baseline["fw_ver"]
+                or type(self.baseline.get("eth_dhcp")) is not bool):
+            raise InvalidSetup("Missing firmware version or Ethernet configuration")
+        validate_interface_declarations(scan.ixit_directory)
+        self.save("baseline.json", self.baseline)
+        self.report(f"Radio evidence directory: {self.directory}")
+        if not sta[GatewayCfgDesc.SSID]:
+            self.report("First Wi-Fi connection will save the lab credentials on this gateway. "
+                        "They remain saved after Ethernet is restored. Use a dedicated DUT only.")
+        self.progress.step("Discovering the dedicated adapter and the lab router")
+        self.radio.discover()
+        if not sys.stdin.isatty():
+            raise InvalidSetup("Run in an interactive terminal to confirm each CONFIGURE press with Enter.")
+        info: NmapInfo = check_nmap(
+            NMAP_MIN_VERSION, runner=scan.logged_runner, find_executable=scan.find_executable,
+            **({"privilege": scan.privilege} if scan.privilege is not None else {}),
+        )
+        if not info.has_raw_privilege:
+            raise InvalidSetup(RAW_PRIVILEGE_HELP)
+        return address
+
+    def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        if not self.radio.lease:
+            raise InvalidSetup("No setup hotspot lease")
+        attempt: int
+        session: requests.Session
+        for attempt in range(3):
+            try:
+                with self.hotspot.new_session() as session:
+                    response: requests.Response = self.hotspot.request(session, method, path, json_body=body)
+                if response.status_code != HttpStatus.C_200_OK:
+                    raise InvalidSetup(f"Setup {method} {path} returned HTTP {response.status_code}")
+                return self.hotspot.response_json(response, path, dict) if method == HttpMethod.GET else {}
+            except GatewayConnectionError:
+                if method != HttpMethod.GET or attempt == 2:
+                    raise
+                time.sleep(1)
+        raise InvalidSetup("Missing hotspot response")
+
+    def verify_identity(self, name: str) -> None:
+        info: dict[str, Any] = self.request(HttpMethod.GET, GatewayApi.INFO)
+        if (str(info.get("DEVICE_ID")).lower() != self.config.gw_id.lower()
+                or str(info.get("DEVICE_ADDR")).lower() != self.config.gw_mac.lower()
+                or info.get("ESP_FW") != self.baseline["fw_ver"]):
+            raise InvalidSetup("Hotspot identity or firmware differs from the authenticated Ethernet DUT")
+        station: str = wps_observation.mac(info["WIFI_MAC"])
+        if (station in (self.radio.router.bssid, wps_observation.mac(info["ETHERNET_MAC"]), self.config.gw_mac.lower())
+                or self.station not in (None, station)):
+            raise InvalidSetup("Ambiguous or changed Wi-Fi station identity")
+        self.station = station
+        self.save(name, info)
+
+    def configure(self, reason: str, *, uncertain: bool = False) -> None:
+        prompt: str
+        if uncertain:
+            prompt = (">>> RETRY ETHERNET RECOVERY <<<\n"
+                      "Briefly press CONFIGURE on the gateway only if you know the setup hotspot has closed.\n"
+                      "If it is open or you are unsure, skip CONFIGURE.")
+        else:
+            prompt = (">>> PRESS CONFIGURE ON THE GATEWAY NOW <<<\n"
+                      f"Briefly press and release CONFIGURE to {reason}.\n"
+                      "If the setup hotspot is already open, skip CONFIGURE.")
+        self.report(f"\a\n{prompt}\nKeep Ethernet connected.\n"
+                    "Press Enter to confirm and start hotspot discovery. Ctrl+C cancels.")
+        while True:
+            reply: str = sys.stdin.readline()
+            if not reply:
+                raise InvalidSetup("Input closed before CONFIGURE was confirmed.")
+            if reply in ("\n", "\r\n"):
+                self.log.write("RECOVERY RETRY CONFIRMED" if uncertain else "CONFIGURE CONFIRMED", reason)
+                return
+            self.report("Press Enter without typing anything to confirm, or Ctrl+C to cancel.")
+
+    def reconnect(self, *, recovering: bool) -> None:
+        identity_file: str = "recovery-info.json" if recovering else "rejoined-info.json"
+        try:
+            self.radio.join(prefer_last_channel=recovering)
+            try:
+                self.verify_identity(identity_file)
+            except GatewayConnectionError:
+                if not recovering:
+                    raise
+                # The 60-second setup timer can expire between DHCP and GET /info.json.
+                # Drop the stale lease and check all channels before asking for CONFIGURE.
+                self.report("The gateway stopped responding after DHCP. Searching again for the setup hotspot.")
+                self.radio.join(stop_if_closed=True)
+                self.verify_identity(identity_file)
+        except (wps_observation.HotspotUnavailable, GatewayConnectionError) as error:
+            error: wps_observation.HotspotUnavailable | GatewayConnectionError
+            if not recovering:
+                raise
+            if self.radio.lease:
+                self.radio.leave()
+            closed: bool = isinstance(error, wps_observation.HotspotClosed)
+            if isinstance(error, GatewayConnectionError):
+                self.report("The gateway identity check is still unreachable after reconnecting.")
+            else:
+                self.report(f"Could not rejoin the setup hotspot for Ethernet recovery. {error}")
+            self.configure("reopen setup for Ethernet recovery", uncertain=not closed)
+            self.radio.join()
+            self.verify_identity(identity_file)
+
+    def wait_connected(self, ssid: str | None) -> str:
+        deadline: float = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            try:
+                status: dict[str, Any] = self.request(HttpMethod.GET, GatewayApi.STATUS)
+            except GatewayConnectionError:
+                # A station association can move the ESP32 SoftAP onto the router's channel.
+                self.reconnect(recovering=ssid is None)
+                continue
+            address: str | None = connected_ip(status, ssid)
+            if address:
+                return address
+            time.sleep(1)
+        raise InvalidSetup("No verified Wi-Fi connection" if ssid else "No verified Ethernet connection")
+
+    def start_wifi(self) -> None:
+        if self.baseline[GatewayCfgDesc.WIFI_STA_CONFIG][GatewayCfgDesc.SSID]:
+            # Reuse an existing matching station profile without replacing its password.
+            self.request(HttpMethod.POST, GatewayApi.CONNECT, {"ssid": self.config.wifi_ssid, "password": None})
+            return
+        exchange: InteractiveChallengeRequest = self.hotspot.prepare_interactive_challenge_request()
+        with exchange.session:
+            response: requests.Response = self.hotspot.send_interactive_challenge_request(exchange)
+            if response.status_code != HttpStatus.C_200_OK:
+                raise InvalidSetup(f"Hotspot key exchange returned HTTP {response.status_code}")
+            key: bytes = self.hotspot.derive_ecdh(exchange, response).aes_key
+            envelope: EncryptedJsonEnvelope = self.hotspot.build_encrypted_json(
+                key, {"ssid": self.config.wifi_ssid, "password": self.config.wifi_password},
+            )
+            # Only the wire envelope belongs in evidence. Never log its plaintext or the setup key.
+            response = self.hotspot.request(exchange.session, HttpMethod.POST, GatewayApi.CONNECT,
+                                            headers={HttpHeader.RUUVI_ECDH_ENCRYPTED: "true"},
+                                            json_body=envelope.json_body())
+            if response.status_code != HttpStatus.C_200_OK:
+                raise InvalidSetup(f"Wi-Fi provisioning returned HTTP {response.status_code}")
+
+    def wifi_config(self, *, ethernet: bool) -> dict[str, Any]:
+        return {**self.baseline, GatewayCfgDesc.USE_ETH: ethernet,
+                GatewayCfgDesc.WIFI_STA_CONFIG: {GatewayCfgDesc.SSID: self.config.wifi_ssid}}
+
+    def close_hotspot(self) -> None:
+        # Only after checking the complete setup snapshot. The firmware parses even {} as a partial update.
+        # No subsequent GET on the hotspot: /ruuvi.json and /status.json can restart the long timer.
+        self.report("Closing the gateway setup hotspot automatically.")
+        self.request(HttpMethod.POST, GatewayApi.CONFIG, {})
+        self.radio.verify_closed()
+
+    def restore(self, *, wifi: bool) -> str:
+        if not self.radio.lease:
+            if wifi:
+                self.configure("return the gateway to Ethernet")
+            self.reconnect(recovering=True)
+        else:
+            try:
+                self.verify_identity("recovery-info.json")
+            except GatewayConnectionError:
+                self.reconnect(recovering=True)
+        self.request(HttpMethod.DELETE, GatewayApi.CONNECT)
+        try:
+            current: dict[str, Any] = self.request(HttpMethod.GET, GatewayApi.CONFIG)
+        except GatewayConnectionError:
+            self.reconnect(recovering=True)
+            current = self.request(HttpMethod.GET, GatewayApi.CONFIG)
+        if current.get(GatewayCfgDesc.USE_ETH) is False:
+            fields: tuple[str, ...] = ("use_eth", "eth_dhcp")
+            if not self.baseline["eth_dhcp"]:
+                fields += ("eth_static_ip", "eth_netmask", "eth_gw", "eth_dns1", "eth_dns2")
+            self.request(HttpMethod.POST, GatewayApi.CONFIG, {k: self.baseline[k] for k in fields})
+        self.request(HttpMethod.POST, GatewayApi.CONNECT, {"ssid": None, "password": None})
+        address: str = self.wait_connected(None)
+        restored: dict[str, Any] = self.request(HttpMethod.GET, GatewayApi.CONFIG)
+        self.save("restored.json" if wifi else "after-wps.json", restored)
+        if not same_public_value(restored, self.baseline):
+            if not wifi or not same_public_value(restored, self.wifi_config(ethernet=True)):
+                raise InvalidSetup("Unexpected public configuration change after Ethernet restoration")
+            self.report("The lab station profile remains saved. All other public fields match the Ethernet baseline.")
+        self.close_hotspot()
+        self.ethernet(address, restored)
+        self.report(f"Verified authenticated Ethernet recovery at {address}.")
+        return address
+
+    @contextmanager
+    def setup(self, *, wifi: bool) -> Iterator[None]:
+        if wifi and not self.baseline[GatewayCfgDesc.WIFI_STA_CONFIG][GatewayCfgDesc.SSID]:
+            self.report("This step saves the lab Wi-Fi credentials on the gateway. "
+                        "Cancel before pressing CONFIGURE if the profile must remain empty.")
+        self.configure("connect to lab Wi-Fi" if wifi else "collect the DUT WPS positive control")
+        self.results["Ethernet recovery"] = "ERROR"
+        try:
+            self.radio.join()
+            self.verify_identity("wifi-info.json" if wifi else "dut-info.json")
+        except (Exception, KeyboardInterrupt):
+            if not self.radio.association_attempted:
+                self.results["Ethernet recovery"] = "NOT RUN"
+                self.recovery = ("USER ACTION REQUIRED: No hotspot connection was attempted. "
+                                 "Check Ethernet and wait for the gateway setup hotspot to close before retrying.")
+                raise
+            # Associating alone can suspend Ethernet. Never write to an unidentified hotspot.
+            self.recovery = ("USER ACTION REQUIRED: Setup identity unverified. Check Ethernet on the intended "
+                             "gateway and close its configuration hotspot before retrying.")
+            raise
+        try:
+            if not same_public_value(self.request(HttpMethod.GET, GatewayApi.CONFIG), self.baseline):
+                raise InvalidSetup("Hotspot configuration differs from the authenticated baseline")
+            yield
+        finally:
+            self.log.recovering = True
+            try:
+                if wifi:
+                    self.log.attempt(lambda: self.progress.step("Restoring and verifying Ethernet"))
+                self.ethernet_address = self.restore(wifi=wifi)
+                self.results["Ethernet recovery"] = "PASS"
+            except (Exception, KeyboardInterrupt):
+                self.recovery = (self.recovery or "") + (
+                    " USER ACTION REQUIRED: Ethernet recovery unverified. Open the verified gateway's "
+                    "setup hotspot, cancel WPS, select Ethernet and compare with baseline.json."
+                )
+                raise
+            finally:
+                self.log.recovering = False
+        if self.log.failed:
+            raise InvalidSetup("Evidence recording failed during recovery")
+
+    def wait_idle(self) -> None:
+        self.report("WPS pairing is active on the router. Waiting for it to expire automatically.")
+        deadline: float = time.monotonic() + 190
+        consecutive: int = 0
+        while time.monotonic() < deadline:
+            consecutive = consecutive + 1 if self.radio.router_state() == "idle" else 0
+            if consecutive == 2:
+                return
+        raise InvalidSetup("Could not verify two consecutive idle router samples")
+
+    def verify_router_idle(self) -> None:
+        self.radio.monitor()
+        self.report("Checking reference beacons. Do not activate WPS on the router during this test.")
+        sample: int
+        for sample in range(15):
+            state: str = self.radio.router_state()
+            if state == "idle":
+                break
+            if state == "pbc":
+                self.wait_idle()
+                break
+            if sample == 4:
+                self.report("Still waiting for usable reference beacons.")
+        else:
+            raise InvalidSetup("No usable router beacons. Check reception, BSSID and channel.")
+
+    def refresh_wps_timer(self) -> None:
+        """Refresh the setup timer while the single radio still has a verified hotspot route."""
+        if not self.radio.lease:
+            raise InvalidSetup("Missing verified setup connection for the WPS control")
+        # A busy WPS radio may already be off channel. Do not spend the capture window on GET retries.
+        client: GatewayClient = GatewayClient(self.hotspot.config, self.log,
+                                              session_factory=self.hotspot.session_factory, timeout=(2, 2))
+        session: requests.Session
+        try:
+            with client.new_session() as session:
+                response: requests.Response = client.request(session, HttpMethod.GET, GatewayApi.CONFIG)
+        except GatewayConnectionError as error:
+            error: GatewayConnectionError
+            self.log.write("WPS TIMER REFRESH ERROR", str(error))
+            self.report("Could not confirm the setup timer refresh. Starting the WPS capture immediately.")
+            return
+        if response.status_code != HttpStatus.C_200_OK:
+            raise InvalidSetup(f"WPS timer refresh returned HTTP {response.status_code}")
+        current: dict[str, Any] = client.response_json(response, GatewayApi.CONFIG, dict)
+        if not same_public_value(current, self.baseline):
+            raise InvalidSetup("Gateway configuration changed while starting WPS")
+        self.report("Refreshed the 60-second setup timer before switching to monitor mode.")
+
+    def collect_control(self) -> None:
+        router: wps_observation.AccessPoint = self.radio.router
+        self.verify_router_idle()
+        with self.setup(wifi=False):
+            if self.station is None:
+                raise InvalidSetup("Missing verified Wi-Fi station for the WPS control")
+            self.report("Starting WPS on the gateway automatically. No action needed.")
+            self.request(HttpMethod.POST, GatewayApi.CONNECT_WPS, {})
+            self.refresh_wps_timer()
+            # monitor() releases the hotspot lease. Timer refreshes cannot run during this capture.
+            self.radio.monitor()
+            self.radio.record_control(self.station)
+        self.save("wps.json", {"monitor": wps_observation.MONITOR, "frequency_mhz": router.frequency,
+                               "reference_bssid": router.bssid, "dut_info": "dut-info.json",
+                               "positive_control": "wps-active.pcapng"})
+        control: tuple[str, str, str, int] = wps_observation.validate_control(
+            self.settings, self.config, self.baseline["fw_ver"], self.log,
+        )
+        if control != (self.station, router.bssid, wps_observation.MONITOR, router.frequency):
+            raise InvalidSetup("Positive control differs from the verified station, monitor, router or channel")
+        self.report(f"Verified fresh DUT positive control: {self.settings}")
+
+    def scan(self, transport: str, address: str, expected: dict[str, Any]) -> bool:
+        self.results[f"{transport} WPS"] = "ERROR"
+        self.radio.monitor()
+        self.results[f"{transport} WPS"] = "NOT RUN"
+        self.results[f"{transport} LAN"] = "ERROR"
+        self.report(f"Starting initialized {transport} checks at {address}. Wait for the next CONFIGURE prompt.")
+        scan: FunctionalTest_5_6_1_2_c = self.make_scan(replace(self.config, gw_hostname=address))
+        scan.transport = transport
+        scan.expected_config = expected
+        scan.wps_settings = self.settings
+        result: RunResult = scan.run()
+        self.log.recovering = False
+        self.results.update({f"{transport} {name}": value for name, value in result.outcomes.items()})
+        if result.recovery_message:
+            self.recovery = result.recovery_message
+        return result.outcomes["LAN"] != "ERROR" and not self.log.failed
+
+    def run_wifi(self) -> None:
+        self.progress.step("Switching the verified gateway to the lab Wi-Fi network")
+        with self.setup(wifi=True):
+            self.start_wifi()
+            # Do not rely on the old association, address, or the default channel.
+            self.reconnect(recovering=False)
+            address: str = self.wait_connected(self.config.wifi_ssid)
+            if self.radio.last_hotspot_frequency != self.radio.router.frequency:
+                raise InvalidSetup("The connected gateway is on a different channel from the lab reference AP.")
+            expected: dict[str, Any] = self.wifi_config(ethernet=False)
+            if not same_public_value(self.request(HttpMethod.GET, GatewayApi.CONFIG), expected):
+                raise InvalidSetup("Wi-Fi configuration differs from the expected station and transport change")
+            self.save("wifi-baseline.json", expected)
+            self.close_hotspot()
+            self.scan("Wi-Fi", address, expected)
+
+    def run(self) -> RunResult:
+        failed: bool = False
+        try:
+            self.progress.step("Verifying the initialized Ethernet DUT and its public configuration")
+            self.ethernet_address = self.preflight()
+            self.progress.step("Collecting a fresh gateway WPS positive control")
+            self.results["WPS positive control"] = "ERROR"
+            with self.radio.dedicated():
+                try:
+                    self.radio.verify_closed()
+                    self.collect_control()
+                    self.results["WPS positive control"] = "PASS"
+                    if self.scan("Ethernet", self.ethernet_address, self.baseline):
+                        self.run_wifi()
+                finally:
+                    self.log.recovering = True
+        except (Exception, KeyboardInterrupt) as error:
+            error: Exception | KeyboardInterrupt
+            self.log.recovering = True
+            failed = True
+            self.log.exception(error)  # noqa: TRY401 - EvidenceLog requires the exception object.
+            self.report(f"Bench ERROR: {type(error).__name__}: {error}")
+        self.log.recovering = True
+        verdicts: list[str] = list(self.results.values())
+        component: str
+        for component in ("LAN", "WPS"):
+            values: tuple[str, str] = (self.results[f"Ethernet {component}"], self.results[f"Wi-Fi {component}"])
+            combined: str = ("NOT RUN" if values == ("NOT RUN", "NOT RUN") else
+                             "ERROR" if "ERROR" in values or "NOT RUN" in values else
+                             "FAIL" if "FAIL" in values else "PASS")
+            if component == "WPS" and self.results.get("WPS positive control") == "ERROR":
+                combined = "ERROR"
+            self.results[component] = combined
+            self.report(f"{component} verdict: {combined} (Ethernet: {values[0]}, Wi-Fi: {values[1]})")
+        self.report(f"Ethernet recovery: {self.results['Ethernet recovery']}")
+        self.log.write("BENCH RESULTS", self.results)
+        verdict: str = ("ERROR" if failed or self.log.failed or "ERROR" in verdicts or "NOT RUN" in verdicts else
+                        "FAIL" if "FAIL" in verdicts else "PASS")
+        self.log.write("OVERALL RESULT", verdict)
+        return RunResult(0 if verdict == "PASS" else 1 if verdict == "FAIL" else 2,
+                         verdict, self.results, set(), self.recovery)
 
 
 def execute_test_5_6_1_2_c(
@@ -882,7 +1514,7 @@ def execute_test_5_6_1_2_c(
     *, session_factory: Callable[[], requests.Session] = requests.Session,
     random_bytes: Callable[[int], bytes] = secrets.token_bytes,
     ecc_generate: Callable[..., ECC.EccKey] = ECC.generate,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     resolver: Resolver = system_resolver,
     socket_factory: Callable[..., DatagramSocket] = new_datagram_socket,
     find_executable: Callable[[str], str | None] = find_nmap,
@@ -893,7 +1525,6 @@ def execute_test_5_6_1_2_c(
     ixit_directory: Path | None = None,
     now: Callable[[], datetime] = utc_now,
     output: Callable[[str], None] = print,
-    wps_settings: Path | None = None,
 ) -> RunResult:
     directory: Path = Path.cwd() if work_dir is None else work_dir
     result: RunResult = RunResult(2, "ERROR", {check: "NOT RUN" for check in CHECKS}, set())
@@ -910,7 +1541,7 @@ def execute_test_5_6_1_2_c(
         log.attempt(lambda: output(message))
         log.write_line(message)
 
-    progress: ProgressReporter = ProgressReporter(report, TOTAL_STEPS)
+    progress: ProgressReporter = ProgressReporter(report, BENCH_STEPS)
     try:
         log.attempt(lambda: output(f"Open log file: {log.path}"))
         log.write("TEST CASE AND UNIT", TEST_ID)
@@ -923,24 +1554,27 @@ def execute_test_5_6_1_2_c(
         progress.step("Loading and validating .env")
         config: DutConfig = load_dut_config(directory / ".env")
         log.write("DUT CONFIGURATION", config)
-        result = FunctionalTest_5_6_1_2_c(
-            config, log, wps_settings=wps_settings, session_factory=session_factory, random_bytes=random_bytes,
-            ecc_generate=ecc_generate, runner=runner, resolver=resolver,
-            socket_factory=socket_factory, find_executable=find_executable,
-            local_ip=local_ip, capture_factory=capture_factory,
-            privilege=privilege, clock=clock, ixit_directory=ixit_directory, progress=progress.step, output=output,
-        ).run()
+
+        def make_scan(endpoint: DutConfig) -> FunctionalTest_5_6_1_2_c:
+            return FunctionalTest_5_6_1_2_c(
+                endpoint, log, session_factory=session_factory, random_bytes=random_bytes,
+                ecc_generate=ecc_generate, runner=runner, resolver=resolver,
+                socket_factory=socket_factory, find_executable=find_executable,
+                local_ip=local_ip, capture_factory=capture_factory,
+                privilege=privilege, clock=clock, ixit_directory=ixit_directory, progress=progress.step, output=output,
+            )
+
+        result = InitializedBench(config, log, progress, report, make_scan, session_factory).run()
     except Exception as error:
         error: Exception
         log.recovering = True
         log.exception(error)  # noqa: TRY401 - EvidenceLog needs the exception object.
-        report(f"setup ERROR: {type(error).__name__}")
+        report(f"setup ERROR: {type(error).__name__}" + (f": {error}" if isinstance(error, InvalidSetup) else ""))
+        result.outcomes.update({"LAN": "ERROR", "WPS": "NOT RUN"})
+        report("LAN verdict: ERROR")
+        report("WPS verdict: NOT RUN (preflight incomplete)")
     finally:
         log.recovering = True
-        if wps_settings is not None and "WPS" not in result.outcomes:
-            result.outcomes.update({"LAN": "ERROR", "WPS": "NOT RUN"})
-            report("LAN verdict: ERROR")
-            report("WPS verdict: NOT RUN (preflight incomplete)")
         if result.recovery_message is not None:
             log.write("USER ACTION REQUIRED", result.recovery_message)
             log.attempt(lambda: output(result.recovery_message or ""))
@@ -956,9 +1590,19 @@ def execute_test_5_6_1_2_c(
     return result
 
 
+def interrupt_bench(_signum: int, _frame: FrameType | None) -> None:
+    raise KeyboardInterrupt
+
+
 def main() -> int:
-    settings: str | None = os.environ.get("RUUVI_WPS_CONFIG")
-    return execute_test_5_6_1_2_c(wps_settings=Path(settings) if settings is not None else None).exit_code
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        print("The dedicated Wi-Fi adapter, packet capture and UDP checks require root on Linux. "
+              "Run: sudo .venv/bin/python test_5_6_1_2_c.py")
+        return 2
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, interrupt_bench)
+    signal.signal(signal.SIGHUP, interrupt_bench)
+    return execute_test_5_6_1_2_c(output=lambda message: print(message, flush=True)).exit_code
 
 
 if __name__ == "__main__":

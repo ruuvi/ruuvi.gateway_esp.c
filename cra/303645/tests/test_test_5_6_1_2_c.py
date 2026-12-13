@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import os
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import dataclass
@@ -16,15 +19,20 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import urlsplit
 
 import requests
+from Crypto.Cipher import AES
+from Crypto.Cipher._mode_cbc import CbcMode
+from Crypto.PublicKey import ECC
+from Crypto.Util.Padding import unpad
 
 import test_5_6_1_2_c as target
 import wps_observation as wps
 from lib.config import FACTORY_RESET_MESSAGE, default_config_values
 from lib.gateway import GatewayCfgDesc, GatewayCfgLanAuthType, GatewayClient
-from lib.http_api import HttpMethod
-from lib.models import DutConfig, RunResult
-from lib.netscan import DatagramSocket, ExtraportsGroup, PortObservation, ResolveRecords, ScanResult
+from lib.http_api import HttpHeader, HttpMethod
+from lib.models import DutConfig, ProgressReporter, RunResult
+from lib.netscan import DatagramSocket, ExtraportsGroup, PortObservation, ResolveRecords, ScanProgress, ScanResult
 from test_support.fake_gateway import DefaultAuthGateway, FakeResponse, FakeSession, RecordedRequest
+from wps_observation import run_tool
 
 CONFIG: DutConfig = DutConfig("00:11:22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF", "gateway.local")
 NOW: datetime = datetime(2026, 9, 23, 5, 0, tzinfo=timezone.utc)
@@ -90,8 +98,9 @@ class FakeNmap:
         self.tcp_open: set[int] = {80}
         self.udp_open: set[int] = {5353}
         self.udp_ambiguous: dict[int, str] = {}
+        self.port_history: dict[tuple[str, str, int], list[str]] = {}
         self.targeted_states: dict[int, str] = {}
-        self.tcp_filtered: bool = False
+        self.tcp_filtered_count: int = 0
         self.http_filtered: bool = False
         self.fail_udp: bool = False
         self.incomplete_udp: bool = False
@@ -113,9 +122,10 @@ class FakeNmap:
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
         specification: str = command[command.index("-p") + 1]
         full: bool = specification == target.PORTS
-        if not full and self.failed_confirmation == (protocol, int(specification)):
+        ports: set[int] = set(range(1, 65536)) if full else {int(value) for value in specification.split(",")}
+        if not full and self.failed_confirmation and self.failed_confirmation[0] == protocol \
+                and self.failed_confirmation[1] in ports:
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-        ports: set[int] = set(range(1, 65536)) if full else {int(specification)}
         open_ports: set[int] = (self.tcp_open if protocol == "tcp" else self.udp_open) & ports
         if protocol == "tcp" and not full and self.unstable_tcp:
             open_ports = set()
@@ -123,14 +133,29 @@ class FakeNmap:
             {port: state for port, state in self.udp_ambiguous.items() if port in ports and port not in open_ports}
             if protocol == "udp" and full else {}
         )
-        if protocol == "udp" and not full:
-            port: int = int(specification)
-            state: str = self.targeted_states.get(port, "open" if port in open_ports else "closed")
+        port: int
+        state: str
+        if protocol == "udp" and len(ports) == 1:
+            port = int(specification)
+            state = self.targeted_states.get(port, "open" if port in open_ports else "closed")
             open_ports = {port} if state == "open" else set()
             ambiguous = {port: state} if state in {"open|filtered", "closed|filtered", "filtered"} else {}
         if protocol == "tcp" and self.http_filtered:
             open_ports.discard(80)
             ambiguous[80] = "filtered"
+        host: str
+        transport: str
+        history: list[str]
+        for (host, transport, port), history in self.port_history.items():
+            if host != command[-1] or transport != protocol or port not in ports:
+                continue
+            state = history.pop(0)
+            open_ports.discard(port)
+            ambiguous.pop(port, None)
+            if state == "open":
+                open_ports.add(port)
+            elif state != "closed":
+                ambiguous[port] = state
         remaining: set[int] = ports - open_ports - ambiguous.keys()
         explicit: str = "".join(
             f'<port protocol="{protocol}" portid="{port}"><state state="open" reason="response"/>'
@@ -155,11 +180,11 @@ class FakeNmap:
                 f'<port protocol="udp" portid="{port}"><state state="open" reason="response"/></port>'
                 for port in sorted(open_ports)
             )
-            state: str
             for state in sorted(set(ambiguous.values())):
                 extras += f'<extraports state="{state}" count="{sum(value == state for value in ambiguous.values())}"/>'
-        if protocol == "tcp" and full and self.tcp_filtered:
-            extras = f'<extraports state="closed" count="{len(remaining) - 1}"/><extraports state="filtered" count="1"/>'
+        if protocol == "tcp" and full and self.tcp_filtered_count:
+            extras = (f'<extraports state="closed" count="{len(remaining) - self.tcp_filtered_count}"/>'
+                      f'<extraports state="filtered" count="{self.tcp_filtered_count}"/>')
         xml: str = (
             f'<nmaprun><scaninfo protocol="{protocol}" services="{specification}" '
             f'numservices="{len(ports)}"/><host><status state="up"/><ports>{extras}{explicit}'
@@ -193,7 +218,7 @@ class FakeMdnsSocket(DatagramSocket):
             b"\x09_services\x07_dns-sd\x04_udp\x05local\x00\x00\x0c\x00\x01"
             b"\x00\x00\x00\x01\x00\x12\x05_http\x04_tcp\x05local\x00"
         )
-        return response, ("192.0.2.10", 5353)
+        return response, self.destination or ("192.0.2.10", 5353)
 
     def close(self) -> None:
         self.closed = True
@@ -298,14 +323,25 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
                 records.append((socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0)))
             return records
 
-        return target.execute_test_5_6_1_2_c(
-            self.directory, wps_settings=wps_settings, session_factory=lambda: ScanSession(self.gateway, self.wire_calls, self.wire_hosts),
-            runner=self.nmap, resolver=resolve, socket_factory=lambda family, kind: self.mdns,
-            find_executable=lambda name: "/usr/bin/nmap" if executable else None,
-            local_ip=lambda dut_ip: "192.0.2.20", capture_factory=lambda: self.ntp_capture,
-            privilege=lambda: privilege, clock=lambda: 1.0, ixit_directory=self.ixit_directory,
-            now=lambda: NOW, output=self.lines.append,
-        )
+        def single_transport(config: DutConfig, _log: target.RecoveryEvidence, _progress: ProgressReporter,
+                             _report: Callable[[str], None],
+                             make_scan: Callable[[DutConfig], target.FunctionalTest_5_6_1_2_c],
+                             _sessions: Callable[[], requests.Session]) -> target.FunctionalTest_5_6_1_2_c:
+            scan: target.FunctionalTest_5_6_1_2_c = make_scan(config)
+            scan.wps_settings = wps_settings
+            return scan
+
+        # Exercise the scan in isolation without exposing a live option to bypass the DUT control.
+        with patch("test_5_6_1_2_c.InitializedBench", side_effect=single_transport), \
+                patch.object(target, "BENCH_STEPS", target.TOTAL_STEPS):
+            return target.execute_test_5_6_1_2_c(
+                self.directory, session_factory=lambda: ScanSession(self.gateway, self.wire_calls, self.wire_hosts),
+                runner=self.nmap, resolver=resolve, socket_factory=lambda family, kind: self.mdns,
+                find_executable=lambda name: "/usr/bin/nmap" if executable else None,
+                local_ip=lambda dut_ip: "192.0.2.20", capture_factory=lambda: self.ntp_capture,
+                privilege=lambda: privilege, clock=lambda: 1.0, ixit_directory=self.ixit_directory,
+                now=lambda: NOW, output=self.lines.append,
+            )
 
     def evidence(self) -> str:
         logs: list[Path] = list(self.directory.joinpath("logs").glob("test_5_6_1_2_c_*.log"))
@@ -478,7 +514,7 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
                             scan_function: Callable[..., ScanResult] = real_scan, **kwargs: Any) -> ScanResult:
                     return scan_result if ports == "1-65535" else scan_function(ip, ports, **kwargs)
 
-                with patch.object(target, "run_udp_scan", side_effect=acquire):
+                with patch("test_5_6_1_2_c.run_udp_scan", side_effect=acquire):
                     result: RunResult = self.execute()
                 expected: str = "PASS" if hidden_count == 0 else "ERROR"
                 self.assertEqual(expected, result.verdict)
@@ -510,7 +546,7 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
         # The HTTP transport must receive the selected literal and never resolve that name.
         client_factory: MagicMock
         with patch.object(target.socket, "getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")), \
-                patch.object(target, "GatewayClient", wraps=GatewayClient) as client_factory:
+                patch("test_5_6_1_2_c.GatewayClient", wraps=GatewayClient) as client_factory:
             result: RunResult = self.execute(addresses=("192.0.2.10", "192.0.2.99"))
         client_factory.assert_called_once()
         self.assertEqual("http://192.0.2.10", client_factory.call_args[0][0].base_url)
@@ -876,6 +912,7 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 2)
         self.assertEqual(result.outcomes["documented HTTP listener"], "ERROR")
         self.assertEqual(result.outcomes["TCP coverage"], "ERROR")
+        self.assertIn("1 filtered TCP port.", "\n".join(self.lines))
         self.assertNotIn('"result": "FAIL"', self.evidence())
 
     def assert_restored_after_reporting_error(self, result: RunResult, baseline: dict[str, Any]) -> None:
@@ -998,6 +1035,7 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
         self.assertEqual("ERROR", result.outcomes["UDP coverage"])
         self.assertEqual("PASS", result.outcomes["NTP configuration restoration"])
         self.assertIn('"captured_sntp_source_port": 62923', self.evidence())
+        self.assertIn("62923/udp is not listed as closed|filtered", "\n".join(self.lines))
 
     def test_timeout_incomplete_and_unstable_findings_are_errors(self) -> None:
         scenario: str
@@ -1167,50 +1205,145 @@ class WpsObservationTests(unittest.TestCase):
         self.evidence.path = self.directory / "run.log"
         self.control: str = self.frame(5, self.station, probe=True) + self.frame(6, self.ap)
         self.initialized: str = "".join(self.frame(t, self.ap) for t in range(100, 221, 2))
+        self.repeated: str = "".join(self.frame(t, self.ap) for t in range(300, 421, 2))
         self.stats: str = "Packets received/dropped on interface 'mon0': 61/0 (pcap:0/dumpcap:0/flushed:0/ps_ifdrop:0)"
+        self.repeat_stats: str = self.stats
         self.monitor: str = "type monitor\nchannel 1 (2412 MHz), width: 20 MHz"
+        self.reports: list[str] = []
+        self.monitor_checks: int = 0
         self.capture_count: int = 0
+        self.dumpcap_exit: int = 0
 
     @staticmethod
     def frame(epoch: int, sender: str, *, probe: bool = False) -> str:
         return "\t".join([str(epoch), "2412", sender, "0x04" if probe else "", "0x01" if probe else "",
                           "0x0004" if probe else "", "0", "60", "60", ""]) + "\n"
 
-    def tool(self, command: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+    def tool(self, command: list[str], timeout: int, *, stdout: int = subprocess.PIPE) -> subprocess.CompletedProcess[str]:
         self.assertGreater(timeout, 0)
         if command[0] == "iw":
+            self.monitor_checks += 1
             return subprocess.CompletedProcess(command, 0, self.monitor, "")
         if command[0] == "dumpcap":
             self.capture_count += 1
+            self.assertIn("duration:120", command)
             capture_filter: str = command[command.index("-f") + 1]
             self.assertIn(f"subtype probe-req and wlan addr2 {self.station}", capture_filter)
             self.assertIn(f"subtype beacon and wlan addr2 {self.ap}", capture_filter)
             self.assertNotIn(CONFIG.gw_mac.lower(), capture_filter)
-            Path(command[-1]).write_bytes(b"initialized fixture")
-            return subprocess.CompletedProcess(command, 0, "", self.stats)
+            self.assertEqual("-", command[command.index("-w") + 1])
+            self.assertNotEqual(subprocess.PIPE, stdout)
+            script: str = ("import sys\n"
+                           "sys.stdout.buffer.write(bytes([255, 0, 128]))\n"
+                           "sys.stderr.write(sys.argv[1])\n"
+                           "sys.exit(int(sys.argv[2]))")
+            stats: str = self.stats if self.capture_count == 1 else self.repeat_stats
+            return run_tool([sys.executable, "-c", script, stats, str(self.dumpcap_exit)], timeout, stdout=stdout)
         self.assertEqual("tshark", command[0])
-        body: str = self.control if command[command.index("-r") + 1].endswith("active.pcapng") else self.initialized
+        body: str = self.initialized if self.capture_count == 1 else self.repeated
+        if command[command.index("-r") + 1].endswith("active.pcapng"):
+            body = self.control
         return subprocess.CompletedProcess(command, 0, body, "")
 
-    def observe(self) -> str:
-        with patch.object(wps, "run_tool", self.tool), patch.object(wps.time, "time", side_effect=[100.0, 220.0]):
-            return wps.observe_wps(self.settings, CONFIG, "v1.17.7", self.evidence, wps.time.monotonic() - 70)[0]
+    def observe(self, end: float = 220.0) -> tuple[str, str]:
+        self.capture_count = 0
+        with patch.object(wps, "run_tool", self.tool), \
+                patch.object(wps.time, "time", side_effect=[100.0, end, 300.0, 420.0]):
+            return wps.observe_wps(self.settings, CONFIG, "v1.17.7", self.evidence, wps.time.monotonic() - 70,
+                                   report=self.reports.append)
 
     def test_scoped_negative_and_positive_observations(self) -> None:
-        self.assertEqual("PASS", self.observe())
+        self.assertEqual("PASS", self.observe()[0])
+        self.assertEqual(1, self.capture_count)
+        artifact: Path = next(self.directory.glob("run_wps_*.pcapng"))
+        self.assertEqual(b"\xff\x00\x80", artifact.read_bytes())
+        self.assertEqual(0o600, artifact.stat().st_mode & 0o777)
         self.initialized += self.frame(220, self.station, probe=True)
-        self.assertEqual("FAIL", self.observe())
+        self.assertEqual("FAIL", self.observe()[0])
 
-    def test_no_pass_on_gaps_drops_or_unclassified_wps(self) -> None:
+    def test_dumpcap_failure_keeps_diagnostic_and_partial_artifact(self) -> None:
+        self.dumpcap_exit = 1
+        self.stats = "dumpcap: capture interface disappeared"
+        verdict: str
+        detail: str
+        verdict, detail = self.observe()
+        self.assertEqual("ERROR", verdict)
+        self.assertIn("exit 1", detail)
+        self.assertIn(self.stats, detail)
+        label: str
+        record: dict[str, Any]
+        label, record = self.evidence.write.call_args.args
+        self.assertEqual("WPS DUMPCAP ERROR", label)
+        self.assertEqual(self.stats, record["stderr"])
+        self.assertEqual(b"\xff\x00\x80", Path(record["artifact"]).read_bytes())
+
+    def test_dumpcap_timeout_reports_its_last_diagnostic(self) -> None:
+        timeout: subprocess.TimeoutExpired = subprocess.TimeoutExpired("dumpcap", 135, stderr=b"capture stalled")
+        with patch(f"{__name__}.run_tool", side_effect=timeout):
+            self.assertEqual(("ERROR", "dumpcap timeout after 135s: capture stalled"), self.observe())
+
+    def test_missing_drops_and_ambiguous_probes_are_not_retried(self) -> None:
         self.stats = ""
-        self.assertEqual("ERROR", self.observe())
+        self.assertEqual(("ERROR", "dumpcap did not report a drop count"), self.observe())
         self.stats = "Packets received/dropped on interface 'mon0': 61/3"
-        self.assertEqual("ERROR", self.observe())
-        self.stats = self.stats.replace("/3", "/0")
         self.initialized += self.frame(220, self.station, probe=True).replace("0x0004", "0x0000")
-        self.assertEqual("ERROR", self.observe())
-        self.initialized = self.frame(100, self.ap) + self.frame(220, self.ap)
-        self.assertEqual("ERROR", self.observe())
+        expected: str = "ambiguous DUT probe or invalid radio frame metadata, dumpcap reported 3 dropped packets"
+        self.assertEqual(("ERROR", expected), self.observe())
+        self.assertEqual([], self.reports)
+        self.assertEqual(1, self.capture_count)
+
+    def test_gap_repeats_one_independent_window_and_keeps_both_artifacts(self) -> None:
+        self.initialized = self.initialized.replace(self.frame(146, self.ap), "")
+        self.assertEqual("PASS", self.observe()[0])
+        self.assertEqual((2, 4), (self.capture_count, self.monitor_checks))
+        self.assertEqual(1, len(self.reports))
+        self.assertIn("reference beacon gap of 4.000000 s at +44.000 s exceeded 3 s", self.reports[0])
+        records: list[dict[str, Any]] = [call.args[1] for call in self.evidence.write.call_args_list
+                                         if call.args[0] == "WPS INITIALIZED OBSERVATION"]
+        self.assertEqual([(1, 100, 220, 4), (2, 300, 420, 2)],
+                         [(r["attempt"], r["start_epoch_utc"], r["end_epoch_utc"], r["max_beacon_gap_s"])
+                          for r in records])
+        artifacts: set[Path] = {Path(r["artifact"]) for r in records}
+        self.assertEqual(2, len(artifacts))
+        self.assertEqual(artifacts, set(self.directory.glob("run_wps_*.pcapng")))
+
+    def test_persistent_drops_do_not_pass_or_trigger_a_third_capture(self) -> None:
+        self.stats = "Packets received/dropped on interface 'mon0': 61/3"
+        self.repeat_stats = "Packets received/dropped on interface 'mon0': 61/2"
+        self.assertEqual(("ERROR", "dumpcap reported 2 dropped packets"), self.observe())
+        self.assertEqual(2, self.capture_count)
+        self.assertEqual(1, len(self.reports))
+        self.assertIn("dumpcap reported 3 dropped packets", self.reports[0])
+
+    def test_complementary_boundary_gaps_cannot_be_combined_to_pass(self) -> None:
+        self.initialized = "".join(self.frame(t, self.ap) for t in range(104, 221, 2))
+        self.repeated = "".join(self.frame(t, self.ap) for t in range(300, 417, 2))
+        verdict: str
+        detail: str
+        verdict, detail = self.observe()
+        self.assertEqual("ERROR", verdict)
+        self.assertIn("gap of 4.000000 s at +0.000 s", self.reports[0])
+        self.assertIn("gap of 4.000000 s at +116.000 s", detail)
+
+    def test_probe_on_either_attempt_fails_even_with_loss(self) -> None:
+        self.initialized = ""
+        self.repeated += self.frame(420, self.station, probe=True)
+        self.assertEqual("FAIL", self.observe()[0])
+        self.assertEqual(2, self.capture_count)
+        self.assertIn("no reference beacons", self.reports[0])
+        self.initialized = self.frame(102, self.station, probe=True)
+        self.stats = "Packets received/dropped on interface 'mon0': 1/3"
+        self.assertEqual("FAIL", self.observe()[0])
+        self.assertEqual(1, self.capture_count)
+
+    def test_short_or_invalid_timing_does_not_trigger_a_retry(self) -> None:
+        self.initialized = self.frame(102, self.ap)
+        self.assertIn("short capture", self.observe(end=211.0)[1])
+        self.initialized += self.frame(101, self.ap)
+        self.assertIn("out-of-order", self.observe()[1])
+        self.initialized = self.frame(102, self.ap).replace("102\t", "nan\t")
+        self.assertIn("invalid radio frame metadata", self.observe()[1])
+        self.assertEqual([], self.reports)
 
     def test_no_capture_for_wrong_control_identity_or_channel(self) -> None:
         before: str = self.control
@@ -1235,6 +1368,1209 @@ class WpsObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "distinct"):
             self.observe()
         self.assertEqual(0, self.capture_count)
+
+
+ROUTER: str = "02:00:00:00:00:ab"
+STATION: str = "02:00:00:00:00:01"
+SETUP_AP: str = "02:00:00:00:00:02"
+INFO: dict[str, str] = {"DEVICE_ADDR": CONFIG.gw_mac, "DEVICE_ID": CONFIG.gw_id, "ESP_FW": "test-fw",
+                        "WIFI_MAC": STATION, "ETHERNET_MAC": "02:00:00:00:00:03"}
+
+
+class BenchGateway(ScanGateway):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fields.update({"wifi_sta_config": {"ssid": ""}, "use_eth": True, "eth_dhcp": True, "fw_ver": "test-fw"})
+        self.wifi: bool = False
+        self.wps_active: bool = False
+        self.hotspot_open: bool = False
+        self.wrong_identity: bool = False
+        self.wrong_recovery: bool = False
+        self.unreachable_recovery_reads: int = 0
+        self.expire_on_recovery: bool = False
+        self.refresh_timeout: bool = False
+        self.enrolled: bool = False
+        self.corrupt_recovery: bool = False
+        self.corrupt_save: bool = False
+        self.empty_saves: int = 0
+        self.lost: str = ""
+        self.hotspot_calls: list[tuple[str, str]] = []
+        self.payload: dict[str, str] | None = None
+        self.shared_key: bytes = b""
+
+    def status(self) -> FakeResponse:
+        return FakeResponse(200, {"ssid": "Test:AP" if self.wifi else None, "urc": 0,
+                                  "ip": "192.0.2.12" if self.wifi else "192.0.2.10"})
+
+    def setup_response(self, request: requests.PreparedRequest) -> FakeResponse:
+        path: str = urlsplit(request.url or "").path
+        method: str = request.method or ""
+        body: dict[str, Any] = json.loads(request.body) if request.body else {}
+        self.hotspot_calls.append((method, path))
+        if method == "GET":
+            if path == "/auth":
+                raw: bytes = base64.b64decode(request.headers[HttpHeader.RUUVI_ECDH_PUBLIC_KEY])
+                point: ECC.EccPoint = ECC.EccPoint(int.from_bytes(raw[1:33], "big"), int.from_bytes(raw[33:], "big"))
+                shared: ECC.EccPoint = point * int(self.server_key.d)
+                self.shared_key = hashlib.sha256(int(shared.x).to_bytes(32, "big")).digest()
+                return FakeResponse(200, {}, {HttpHeader.RUUVI_ECDH_PUBLIC_KEY: self.server_public_b64})
+            if path == "/info.json":
+                if self.wps_active and self.unreachable_recovery_reads:
+                    self.unreachable_recovery_reads -= 1
+                    if self.expire_on_recovery:
+                        self.hotspot_open = False
+                    raise requests.ConnectionError("[Errno 113] No route to host")
+                wrong: bool = self.wrong_identity or (self.wps_active and self.wrong_recovery)
+                return FakeResponse(200, {**INFO, "DEVICE_ID": "other" if wrong else CONFIG.gw_id})
+            if path == "/ruuvi.json":
+                if self.wps_active and self.refresh_timeout:
+                    raise requests.Timeout("No reply during WPS startup")
+                return self._config_response()
+            if path == "/status.json":
+                return self.status()
+        if method == "DELETE" and path == "/connect.json":
+            self.wps_active = False
+            return FakeResponse(200, {})
+        if method != "POST":
+            raise AssertionError((method, path))
+        if path == "/connect_wps":
+            self.wps_active = True
+            if self.enrolled:
+                self.wifi = True
+                self.fields.update({"use_eth": False, "wifi_sta_config": {"ssid": "unexpected"}})
+        elif path == "/ruuvi.json" and body == {"use_eth": True, "eth_dhcp": True}:
+            self.fields.update(body)
+        elif path == "/ruuvi.json" and request.body == b"{}":
+            self.empty_saves += 1
+            self.hotspot_open = False
+            self._apply_config({})
+            if self.corrupt_save:
+                self.fields["coordinates"] = "unexpected"
+        elif path == "/connect.json" and body == {"ssid": None, "password": None}:
+            self.wifi = False
+            if self.corrupt_recovery:
+                self.fields["use_mqtt"] = True
+        elif path == "/connect.json":
+            if request.headers.get(HttpHeader.RUUVI_ECDH_ENCRYPTED) == "true":
+                cipher: CbcMode = AES.new(self.shared_key, AES.MODE_CBC, base64.b64decode(body["iv"]))
+                self.payload = json.loads(unpad(cipher.decrypt(base64.b64decode(body["encrypted"])), 16))
+                if self.payload != {"ssid": "Test:AP", "password": "test_SECRET"}:
+                    raise AssertionError("Incorrect station provisioning")
+            elif body != {"ssid": "Test:AP", "password": None} or self.fields["wifi_sta_config"]["ssid"] != "Test:AP":
+                raise AssertionError("Incorrect saved-profile selection")
+            self.fields.update({"use_eth": False, "wifi_sta_config": {"ssid": "Test:AP"}})
+            self.wifi = True
+        else:
+            raise AssertionError((method, path))
+        if self.lost == path and (path != "/connect.json" or self.wifi):
+            self.lost = ""
+            raise requests.Timeout("reply lost")
+        return FakeResponse(200, {})
+
+
+class BenchSession(FakeSession):
+    def __init__(self, gateway: BenchGateway) -> None:
+        super().__init__(gateway)
+        self.bench: BenchGateway = gateway
+
+    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> FakeResponse:
+        url: str = request.url or ""
+        if urlsplit(url).hostname == wps.HOTSPOT_IP:
+            if (not isinstance(self.get_adapter(url), target.SetupAdapter) or self.trust_env
+                    or kwargs.get("allow_redirects") is not False):
+                raise AssertionError("Setup request is not bound to the dedicated adapter")
+            return self.bench.setup_response(request)
+        if urlsplit(url).path == "/status.json" and self.authorized:
+            return self.bench.status()
+        return super().send(request, **kwargs)
+
+
+class PassiveScanTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.evidence: MagicMock = MagicMock(spec=target.EvidenceLog)
+        self.process: MagicMock = MagicMock()
+        self.process.poll.return_value = None
+        self.process.returncode = -15
+        self.radio: wps.BenchRadio = wps.BenchRadio(CONFIG, Path("."), self.evidence, MagicMock())
+        self.radio.interface = "test0"
+        self.radio.scan_frequencies = (2412, 2422)
+        self.start: bytes = b"1797139768.396924: test0 (phy #1): scan started\n"
+        self.finish: bytes = b"1797139771.013024: test0 (phy #1): scan finished: 2412 2422, private_ssid\n"
+        self.tools: MagicMock = MagicMock()
+        self.tools.side_effect = [subprocess.CompletedProcess([], 0, "", ""),
+                                  subprocess.CompletedProcess([], 0, "", ""),
+                                  subprocess.CompletedProcess([], 0, f"BSS {ROUTER}(on test0)\n\tfreq: 2422\n", "")]
+
+    def scan(self, chunks: list[bytes]) -> list[wps.AccessPoint]:
+        listener: MagicMock
+        with patch.object(wps.subprocess, "Popen", return_value=self.process) as listener, \
+                patch.object(wps, "run_tool", self.tools), patch.object(wps.time, "time", return_value=1797139768.0), \
+                patch.object(wps.select, "select", return_value=([self.process.stdout], [], [])), \
+                patch.object(wps.os, "read", side_effect=chunks):
+            result: list[wps.AccessPoint] = self.radio.scan()
+        self.assertEqual(["stdbuf", "-oL", "iw", "event", "-t"], listener.call_args.args[0])
+        return result
+
+    def test_fresh_pair_from_same_station_allows_one_dump(self) -> None:
+        old: bytes = b"1797139758.554460: test0 (phy #1): scan aborted:\n"
+        other: bytes = self.finish.replace(b"test0", b"other0")
+        result: list[wps.AccessPoint] = self.scan([old + self.start[:18], self.start[18:] + other + self.finish])
+        self.assertEqual([wps.AccessPoint(ROUTER, 2422, "")], result)
+        self.assertEqual([["ip", "link", "set", "dev", "test0", "up"],
+                          ["iw", "dev", "test0", "scan", "trigger", "freq", "2412", "2422", "flush", "passive"],
+                          ["iw", "dev", "test0", "scan", "dump"]],
+                         [call.args[0] for call in self.tools.call_args_list])
+        self.assertNotIn("private_ssid", str(self.evidence.write.call_args_list))
+        self.process.stdout.close.assert_called_once()
+        self.process.terminate.assert_called_once()
+        self.process.wait.assert_called_once_with(timeout=2)
+
+    def test_no_dump_for_aborted_stale_incomplete_or_conflicting_events(self) -> None:
+        record: bytes
+        for record in (self.start + self.finish.replace(b"finished", b"aborted"),
+                       self.start + self.finish.replace(b"#1", b"#2"),
+                       self.start + self.start + self.finish,
+                       self.start + self.finish.rstrip(b"\n"),
+                       self.start + self.finish.replace(b"test0", b"other0"),
+                       self.start.replace(b"1797139768", b"1797139758") + self.finish):
+            with self.subTest(record=record):
+                self.tools.reset_mock()
+                self.tools.side_effect = None
+                self.tools.return_value = subprocess.CompletedProcess([], 0, "", "")
+                with self.assertRaises(subprocess.SubprocessError):
+                    self.scan([record, b""])
+                self.assertEqual(2, self.tools.call_count)
+                self.assertTrue(self.process.terminate.called)
+
+    def test_listener_timeout_kills_unresponsive_child_and_does_not_dump(self) -> None:
+        self.process.wait.side_effect = [subprocess.TimeoutExpired("iw", 2), -9]
+        with patch.object(wps.subprocess, "Popen", return_value=self.process), \
+                patch.object(wps, "run_tool", self.tools), \
+                patch.object(wps.select, "select", side_effect=[([self.process.stdout], [], []), ([], [], [])]), \
+                patch.object(wps.time, "time", return_value=1797139768.0), \
+                patch.object(wps.os, "read", return_value=self.start), \
+                self.assertRaisesRegex(subprocess.TimeoutExpired, "completion"):
+            self.radio.scan()
+        self.assertEqual(2, self.tools.call_count)
+        self.process.kill.assert_called_once()
+        self.assertEqual(2, self.process.wait.call_count)
+
+
+class BenchWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root: Path = Path(temp.name)
+        self.env: str = (f"gw_id={CONFIG.gw_id}\ngw_mac={CONFIG.gw_mac}\ngw_hostname=192.0.2.10\n"
+                         "wifi_ssid=Test:AP\nwifi_password=test_SECRET\n")
+        self.lines: list[str] = []
+        self.gateway: BenchGateway = BenchGateway()
+        self.wifi_mdns: FakeMdnsSocket = FakeMdnsSocket()
+        self.nmap: FakeNmap = FakeNmap()
+        self.nmap.udp_ambiguous[62922] = "closed|filtered"
+        self.commands: list[str] = []
+        self.stations: str = "test0:wifi:disconnected\neth0:ethernet:connected\nwlan0:wifi:connected"
+        self.phy_bands: str = ("\t\t* 2412 MHz [1] (20.0 dBm)\n\t\t* 2422 MHz [3] (20.0 dBm)\n"
+                               "\t\t* 2467 MHz [12] (20.0 dBm) (no IR)\n\t\t* 2484 MHz [14] (disabled)\n"
+                               "\t\t* 5200 MHz [40] (20.0 dBm)\n")
+        self.aps: str = f"2422 MHz:{ROUTER}:95:Test:AP\n5200 MHz:02:00:00:00:00:bc:85:Test:AP"
+        self.states: list[str] = ["idle"]
+        self.terminal: MagicMock = MagicMock()
+        self.terminal.isatty.return_value = True
+        self.terminal.readline.return_value = "\n"
+        self.sleeps: list[float] = []
+        self.scan_results: str | None = None
+        self.read_timeouts: int = 0
+        self.link_down: bool = False
+        self.wait_for_scan: MagicMock = MagicMock()
+        self.closure_scans: list[str | None] = []
+        self.recovery_scans: list[str | None] = []
+        self.recovery_connect_results: list[str] = []
+        self.recovery_links: list[str] = []
+        self.one_scan_per_link: bool = False
+        self.scanned_since_down: bool = False
+        self.lingering_hotspot: int = 0
+        self.discovery_timeouts: int = 0
+        self.tune: int = 2422
+        self.wrong_channel: int = 0
+        self.lease: str = "10.10.0.2"
+        self.errors: list[str] = []
+        self.hotspot: str = f"BSS {SETUP_AP}(on test0)\n\tfreq: 2412\n\tSSID: Configure Ruuvi Gateway EEFF\n"
+        self.reopen: int = 0
+        self.controls: tuple[int, list[float], bool] = (2, [1.0, 2.0], False)
+        self.control_checks: MagicMock = MagicMock()
+        self.observations: list[tuple[str, str]] = [("PASS", "observed"), ("PASS", "observed")]
+        self.stop_capture: bool = False
+        self.no_dhcp: bool = False
+        self.reference_mhz: int = 2422
+
+    def tool(self, args: list[str], timeout: int, *, stdout: int = subprocess.PIPE) -> subprocess.CompletedProcess[str]:
+        self.assertGreater(timeout, 0)
+        cmd: str = " ".join(args)
+        self.commands.append(cmd)
+        result: str = ""
+        if self.errors and self.errors[0] in cmd:
+            self.errors.pop(0)
+            raise subprocess.CalledProcessError(1, args, stderr="temporary failure")
+        if cmd == "busybox --list":
+            result = "sh" if self.no_dhcp else "sh\nudhcpc\n"
+        elif "DEVICE,TYPE,STATE" in cmd:
+            result = self.stations
+        elif "FREQ,BSSID,SIGNAL,SSID" in cmd:
+            result = self.aps
+        elif cmd.startswith("iw phy "):
+            result = "Supported interface modes:\n\t * monitor\n" + self.phy_bands
+        elif cmd.startswith("iw dev wpsmon0 set freq "):
+            self.tune = int(args[-1])
+        elif cmd == "iw dev wpsmon0 info":
+            mhz: int = self.tune
+            if self.wrong_channel:
+                self.wrong_channel -= 1
+                mhz = 2437
+            result = f"type monitor\nchannel 3 ({mhz} MHz), width: 20 MHz\n"
+        elif cmd.endswith(" info"):
+            result = "wiphy 1\ntype managed\n"
+        elif "GENERAL.STATE" in cmd:
+            result = "30 (disconnected)"
+        elif "GENERAL.AUTOCONNECT" in cmd:
+            result = "yes"
+        elif cmd.startswith("dumpcap "):
+            if self.stop_capture and "probe-req" in cmd:
+                raise KeyboardInterrupt
+            os.write(stdout, b"simulated radiotap")
+        elif cmd.startswith("tshark "):
+            state: str = self.states.pop(0)
+            result = {"pbc": "1|1|0x0004\n", "idle": "1||\n2||\n3||\n", "unknown": ""}[state]
+        elif cmd == "ip link set dev test0 down":
+            self.scanned_since_down = False
+        elif cmd == "iw dev test0 scan dump":
+            if self.read_timeouts:
+                self.read_timeouts -= 1
+                raise subprocess.TimeoutExpired(args, timeout)
+            if self.scan_results is None:
+                raise AssertionError("No pending scan results")
+            result = self.scan_results
+            self.scan_results = None
+        elif cmd.startswith("iw dev test0 scan trigger ") and cmd.endswith("flush passive"):
+            self.scan_results = None
+            if self.link_down:
+                self.link_down = False
+                raise subprocess.CalledProcessError(156, args, stderr="command failed: Network is down (-100)")
+            if self.one_scan_per_link and self.scanned_since_down:
+                raise subprocess.TimeoutExpired(args, timeout)
+            self.scanned_since_down = True
+            samples: list[str | None] = self.recovery_scans if self.gateway.wps_active else self.closure_scans
+            if samples and (self.gateway.wps_active or not self.gateway.hotspot_open):
+                sample: str | None = samples.pop(0)
+                if sample is None:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                self.scan_results = sample
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if "freq" not in args or str(self.reference_mhz) in args:
+                result = f"BSS {ROUTER}(on test0)\n\tfreq: {self.reference_mhz}\n\tSSID: Test:AP\n"
+            if self.gateway.hotspot_open and self.discovery_timeouts:
+                self.discovery_timeouts -= 1
+                raise subprocess.TimeoutExpired(args, timeout)
+            if self.gateway.wps_active and self.reopen:
+                self.reopen -= 1
+            elif self.gateway.hotspot_open:
+                setup_mhz: str = "2422" if self.gateway.wifi else "2412"
+                if "freq" not in args or setup_mhz in args:
+                    result += self.hotspot.replace("2412", setup_mhz)
+            elif self.gateway.empty_saves and self.lingering_hotspot:
+                result += self.hotspot
+                self.lingering_hotspot -= 1
+            self.scan_results = result
+            result = ""
+        elif "connect -w" in cmd and self.gateway.wps_active and self.recovery_connect_results:
+            result = self.recovery_connect_results.pop(0)
+        elif cmd.endswith(" link"):
+            freq: int = 2422 if self.gateway.wifi else 2412
+            result = f"Connected to {SETUP_AP} (on test0)\n\tSSID: Configure Ruuvi Gateway EEFF\n\tfreq: {freq}\n"
+            if self.gateway.wps_active and self.recovery_links:
+                result = self.recovery_links.pop(0)
+        elif cmd.startswith("busybox udhcpc"):
+            result = f"LEASE={self.lease}\n"
+        return subprocess.CompletedProcess(args, 0, stdout=result, stderr="")
+
+    def execute(self, *, timed_scans: bool = False) -> RunResult:
+        def resolver(host: str, _port: int | None, **_kwargs: Any) -> ResolveRecords:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, 0))]
+
+        def operator(message: str) -> None:
+            self.lines.append(message)
+            if "PRESS CONFIGURE" in message:
+                self.gateway.hotspot_open = True
+
+        (self.root / ".env").write_text(self.env, encoding="utf-8")
+        self.control_checks.return_value = self.controls
+        with patch.object(wps, "run_tool", side_effect=self.tool), \
+                patch.object(wps, "scan_events"), patch.object(wps, "wait_for_scan", self.wait_for_scan), \
+                patch.object(wps.shutil, "which", return_value="/fake/bin"), \
+                patch.object(wps.socket, "socket"), patch.object(wps.time, "sleep", side_effect=self.sleeps.append), \
+                patch.object(sys, "stdin", self.terminal), \
+                patch.object(wps, "inspect_frames", self.control_checks), \
+                patch.object(wps, "observe_wps", side_effect=self.observations):
+            return target.execute_test_5_6_1_2_c(
+                self.root, session_factory=lambda: BenchSession(self.gateway),
+                runner=None if timed_scans else self.nmap, resolver=resolver,
+                socket_factory=lambda family, kind: self.wifi_mdns if self.gateway.wifi else FakeMdnsSocket(),
+                find_executable=lambda name: "/fake/nmap",
+                local_ip=lambda dut_ip: "192.0.2.20", capture_factory=lambda: FakeNtpCapture(self.gateway),
+                privilege=lambda: True, clock=lambda: 1.0, now=lambda: NOW, output=operator,
+            )
+
+    def test_live_eta_is_per_scan_phase_and_mirrored_without_extra_steps(self) -> None:
+        timeouts: list[int] = []
+
+        def simulate(command: list[str], *, report: Callable[[ScanProgress | None, int], None],
+                     timeout: int, clock: Callable[[], float]) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(1.0, clock())
+            self.assertEqual("30s", command[command.index("--stats-every") + 1])
+            timeouts.append(timeout)
+            report(None, 45)
+            report(ScanProgress("UDP Scan" if "-sU" in command else "Connect Scan", 30.2, 1800000000, 140), 60)
+            report(ScanProgress("Service scan", 0, 1800000140, None), 200)
+            return self.nmap(command, timeout=timeout)
+
+        with patch.object(target.subprocess, "run", side_effect=self.nmap), \
+                patch("test_5_6_1_2_c.run_nmap_with_progress", side_effect=simulate):
+            result: RunResult = self.execute(timed_scans=True)
+        self.assertEqual("PASS", result.verdict, self.lines)
+        self.assertEqual([630, 1830, 2730, 3630], timeouts)
+        self.assertEqual(28, sum(line.startswith("[Step ") for line in self.lines))
+        log: str = next((self.root / "logs").glob("*.log")).read_text(encoding="utf-8")
+        finish: datetime = datetime.fromtimestamp(1800000140, tz=timezone.utc).astimezone()
+        label: str
+        for label in ("Ethernet TCP", "Ethernet UDP", "Wi-Fi TCP", "Wi-Fi UDP"):
+            expected: str = (f"{label} port scan 30.2% | elapsed 00:01:00 | ~00:02:20 left | "
+                             f"ETA {finish:%H:%M:%S} local")
+            self.assertIn(expected, self.lines)
+            self.assertIn(expected, log)
+            self.assertIn(f"{label} scan in progress | elapsed 00:00:45 | waiting for Nmap ETA", self.lines)
+            self.assertIn(f"{label} service detection 0.0% | elapsed 00:03:20 | ETA pending", self.lines)
+
+    def test_default_run_discovers_wifi_provisions_and_scans_both_transports(self) -> None:
+        result: RunResult = self.execute()
+        self.assertEqual("PASS", result.verdict, self.lines)
+        self.assertEqual({"PASS"}, set(result.outcomes.values()))
+        self.assertEqual(["192.0.2.10"] * 2 + ["192.0.2.12"] * 2,
+                         [cmd[-1] for cmd in self.nmap.calls if "-p" in cmd])
+        self.assertEqual(28, sum(line.startswith("[Step ") for line in self.lines))
+        self.assertTrue(self.gateway.fields["use_eth"])
+        self.assertEqual("time.google.com", self.gateway.fields["ntp_server1"])
+        self.assertEqual("Test:AP", self.gateway.fields["wifi_sta_config"]["ssid"])
+        self.assertEqual(3, self.terminal.readline.call_count)
+        self.assertFalse(any(line.startswith("Select ") for line in self.lines))
+        output: str = "\n".join(self.lines)
+        self.assertNotIn("PRESS THE ROUTER", output)
+        self.assertNotIn("both buttons", output.lower())
+        self.assertNotIn("Leave the router alone", output)
+        self.assertEqual(1, output.count("Do not activate WPS on the router"))
+        self.assertIn("Starting WPS on the gateway automatically", output)
+        self.assertEqual(3, output.count("Closing the gateway setup hotspot automatically"))
+        self.assertEqual(2, output.count("Wait for the next CONFIGURE prompt"))
+        self.assertEqual(3, self.gateway.empty_saves)
+        self.assertNotIn(65, self.sleeps)
+        self.assertEqual(3, sum("PRESS CONFIGURE" in line for line in self.lines))
+        self.assertEqual([("POST", "/connect_wps"), ("DELETE", "/connect.json"), ("POST", "/connect.json"),
+                          ("POST", "/ruuvi.json"), ("POST", "/connect.json"), ("POST", "/ruuvi.json"),
+                          ("DELETE", "/connect.json"), ("POST", "/ruuvi.json"), ("POST", "/connect.json"),
+                          ("POST", "/ruuvi.json")],
+                         [call for call in self.gateway.hotspot_calls if call[0] != "GET"])
+        scans: set[str] = {cmd for cmd in self.commands if cmd.startswith("iw dev test0 scan ")}
+        self.assertEqual({"iw dev test0 scan trigger freq 2412 2422 2467 flush passive",
+                          "iw dev test0 scan trigger freq 2412 flush passive",
+                          "iw dev test0 scan trigger freq 2422 flush passive", "iw dev test0 scan dump"}, scans)
+        self.assertIn(f"iw dev test0 connect -w Configure Ruuvi Gateway EEFF 2412 {SETUP_AP}", self.commands)
+        self.assertIn(f"iw dev test0 connect -w Configure Ruuvi Gateway EEFF 2422 {SETUP_AP}", self.commands)
+        self.assertTrue(list((self.root / "logs").glob("wps-control-*/wps.json")))
+        self.assertNotIn("test_SECRET", next((self.root / "logs").glob("*.log")).read_text(encoding="utf-8"))
+        self.assertNotIn("test_SECRET", str(self.commands + self.lines))
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+
+    def test_nonroot_prints_invocation_before_test(self) -> None:
+        output: MagicMock
+        with patch.object(os, "geteuid", return_value=1000), patch("builtins.print") as output:
+            self.assertEqual(2, target.main())
+        self.assertIn("sudo .venv/bin/python test_5_6_1_2_c.py", str(output.call_args))
+
+    def test_required_setup_fails_before_radio_activity(self) -> None:
+        self.env = self.env.split("wifi_ssid=")[0]
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertIn("wifi_password", "\n".join(self.lines))
+        self.assertFalse(self.commands)
+
+    def test_unrelated_saved_network_is_preserved(self) -> None:
+        self.gateway.fields["wifi_sta_config"] = {"ssid": "other"}
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertFalse(self.commands)
+
+    def test_saved_wifi_profile_still_requires_fresh_control(self) -> None:
+        self.gateway.fields["wifi_sta_config"] = {"ssid": "Test:AP"}
+        self.observations[0] = ("FAIL", "DUT enrollee probes")
+        with patch.dict(os.environ, {"RUUVI_WPS_CONFIG": "obsolete-control.json"}):
+            result: RunResult = self.execute()
+        self.assertEqual(("PASS", "FAIL", 1), (result.outcomes["LAN"], result.outcomes["WPS"], result.exit_code))
+        self.assertEqual(1, self.gateway.hotspot_calls.count(("POST", "/connect_wps")))
+        self.assertNotIn("ROUTER'S WPS BUTTON", "\n".join(self.lines))
+        self.assertIsNone(self.gateway.payload)
+        self.assertTrue(self.gateway.fields["use_eth"])
+
+    def test_repeated_run_records_distinct_fresh_controls(self) -> None:
+        self.assertEqual(0, self.execute().exit_code)
+        self.states = ["idle"]
+        self.controls = (0, [1.0], False)
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertEqual(2, self.gateway.hotspot_calls.count(("POST", "/connect_wps")))
+        self.assertEqual(2, len(list((self.root / "logs").glob("wps-control-*/wps-active.pcapng"))))
+
+    def test_no_eligible_adapter(self) -> None:
+        self.stations = "wlan0:wifi:connected"
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertIn("No suitable Wi-Fi adapter", "\n".join(self.lines))
+        self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_no_matching_access_point(self) -> None:
+        self.aps = f"2422 MHz:{ROUTER}:90:Other\n5200 MHz:02:00:00:00:00:bc:70:Test:AP"
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertIn("No visible 2.4 GHz", "\n".join(self.lines))
+        self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_multiple_eligible_adapters_require_terminal(self) -> None:
+        self.terminal.isatty.return_value = False
+        self.stations += "\nwlan1:wifi:disconnected"
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertIn("interactive terminal", "\n".join(self.lines))
+        self.terminal.readline.assert_not_called()
+        self.assertFalse(any("managed no" in cmd for cmd in self.commands))
+
+    def test_duplicate_network_requires_terminal(self) -> None:
+        self.terminal.isatty.return_value = False
+        self.aps += "\n2412 MHz:02:00:00:00:00:04:100:Test:AP"
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertIn("Multiple choices for reference access point", "\n".join(self.lines))
+        self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_selection_cancel_and_eof_do_not_take_over_adapter(self) -> None:
+        reply: str
+        for reply in ("q\n", ""):
+            with self.subTest(reply=reply):
+                self.terminal.readline.return_value = reply
+                self.stations += "\nwlan1:wifi:disconnected"
+                self.assertEqual(2, self.execute().exit_code)
+                self.assertIn("Cancelled Wi-Fi adapter selection", "\n".join(self.lines))
+                self.assertFalse(any("managed no" in cmd for cmd in self.commands))
+
+    def test_interactive_selection_and_dut_only_with_transient_failures(self) -> None:
+        self.stations = "wlan1:wifi:disconnected\n" + self.stations
+        self.aps = "2412 MHz:02:00:00:00:00:04:100:Test:AP\n" + self.aps
+        self.terminal.readline.side_effect = ["abc\n", "0\n", "2\n", "3\n", "2\n", "\n", "\n", "\n"]
+        self.states = ["unknown", "idle"]
+        self.errors = ["flush passive", "connect -w", "busybox udhcpc"]
+        self.wrong_channel = 1
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        self.assertIn("iw dev wpsmon0 set freq 2412", self.commands)
+        self.assertEqual(8, self.terminal.readline.call_count)
+        self.assertIn("2. test0", "\n".join(self.lines))
+        self.assertIn(f"2. {ROUTER}  Channel 3  2422 MHz  Signal 95%", "\n".join(self.lines))
+        self.assertIn("nmcli device set test0 managed no", self.commands)
+        self.assertFalse(any("device set wlan1" in cmd for cmd in self.commands))
+        self.assertIn(f"Using reference AP {ROUTER}", next((self.root / "logs").glob("*.log")).read_text())
+        self.assertFalse(self.errors)
+        self.assertNotIn("ROUTER'S WPS BUTTON", "\n".join(self.lines))
+        self.assertEqual(3, self.commands[:self.commands.index("iw dev test0 interface add wpsmon0 type monitor")]
+                         .count("ip link set dev test0 up"))
+
+    def test_configure_requires_terminal_before_adapter_takeover(self) -> None:
+        self.terminal.isatty.return_value = False
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertIn("interactive terminal", "\n".join(self.lines))
+        self.assertFalse(any("managed no" in cmd for cmd in self.commands))
+        self.terminal.readline.assert_not_called()
+
+    def test_configure_wait_does_not_consume_discovery_deadline(self) -> None:
+        elapsed: float = 0.0
+
+        def confirm() -> str:
+            nonlocal elapsed
+            self.assertIn("PRESS CONFIGURE", self.lines[-1])
+            self.assertIn("Press Enter", self.lines[-1])
+            elapsed += 300.0
+            return "\n"
+
+        self.terminal.readline.side_effect = confirm
+        with patch.object(wps.time, "monotonic", side_effect=lambda: elapsed):
+            self.assertEqual(0, self.execute().exit_code, self.lines)
+        self.assertEqual(3, self.terminal.readline.call_count)
+        evidence: str = next((self.root / "logs").glob("*.log")).read_text()
+        self.assertEqual(3, evidence.count("CONFIGURE CONFIRMED"))
+        self.assertLess(evidence.index("CONFIGURE CONFIRMED"), evidence.index("Searching for the gateway"))
+
+    def test_configure_rejects_text_and_eof_without_starting_discovery(self) -> None:
+        self.terminal.readline.side_effect = ["unintended_input\n", ""]
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual("NOT RUN", result.outcomes["Ethernet recovery"])
+        self.assertEqual(2, self.terminal.readline.call_count)
+        self.assertEqual(1, sum("PRESS CONFIGURE" in line for line in self.lines))
+        self.assertNotIn("Searching for the gateway", "\n".join(self.lines))
+        self.assertFalse(self.gateway.hotspot_calls)
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+        evidence: str = next((self.root / "logs").glob("*.log")).read_text()
+        self.assertNotIn("unintended_input", evidence)
+        self.assertNotIn("CONFIGURE CONFIRMED", evidence)
+
+    def test_interrupt_at_final_configure_prompt_reports_unverified_recovery(self) -> None:
+        self.terminal.readline.side_effect = ["\n", "\n", KeyboardInterrupt]
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual("ERROR", result.outcomes["Ethernet recovery"])
+        self.assertIn("recovery unverified", result.recovery_message or "")
+        self.assertTrue(self.gateway.wifi)
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+
+    def test_handoff_failure_stops_after_four_attempts(self) -> None:
+        self.errors = ["flush passive"] * 4
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertEqual(4, self.commands.count("ip link set dev test0 up"))
+        self.assertFalse(self.gateway.hotspot_calls)
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+
+    def test_link_handoff_and_slow_read_still_require_two_fresh_scans(self) -> None:
+        self.link_down = True
+        self.read_timeouts = 1
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        initial: list[str] = self.commands[:self.commands.index("iw dev test0 interface add wpsmon0 type monitor")]
+        self.assertEqual(["trigger", "trigger", "dump", "dump", "trigger", "dump"],
+                         [cmd.split()[4] for cmd in initial if cmd.startswith("iw dev test0 scan ")])
+        self.assertIn("ENETDOWN", "\n".join(self.lines))
+        self.assertIn("Retrying the read once", "\n".join(self.lines))
+
+    def test_unconfirmed_completion_cannot_reuse_cached_results(self) -> None:
+        self.wait_for_scan.side_effect = subprocess.TimeoutExpired(["iw", "event", "completion"], 18)
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertIn("completion event", "\n".join(self.lines))
+        self.assertNotIn("iw dev test0 scan dump", self.commands)
+        self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_repeated_read_timeouts_are_distinct_from_missing_scan_events(self) -> None:
+        self.read_timeouts = 8
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertEqual(4, self.wait_for_scan.call_count)
+        self.assertEqual(8, self.commands.count("iw dev test0 scan dump"))
+        self.assertIn("reading completed scan results", "\n".join(self.lines))
+        self.assertNotIn("PRESS CONFIGURE", "\n".join(self.lines))
+
+    def test_unknown_phy_channels_use_default_passive_scan(self) -> None:
+        self.phy_bands = ""
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        self.assertIn("iw dev test0 scan trigger flush passive", self.commands)
+
+    def test_closure_deadline_preserves_scan_timeout_before_fourth_attempt(self) -> None:
+        self.closure_scans = [None, None, None]
+        with patch.object(wps.time, "monotonic", side_effect=[0.0, 0.0, 19.0, 38.0, 57.0]):
+            result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual("NOT RUN", result.outcomes["Ethernet recovery"])
+        error: str = next(line for line in self.lines if line.startswith("Bench ERROR"))
+        self.assertIn("timed out after 18 seconds", error)
+        self.assertNotIn("PRESS CONFIGURE", "\n".join(self.lines))
+        self.assertFalse(self.gateway.hotspot_calls)
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+
+    def test_closure_retries_stalled_scans_on_a_fresh_link(self) -> None:
+        self.one_scan_per_link = True
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        monitor_index: int = self.commands.index("iw dev test0 interface add wpsmon0 type monitor")
+        before_monitor: list[str] = self.commands[:monitor_index]
+        scans: list[int] = [i for i, cmd in enumerate(before_monitor) if cmd.endswith("flush passive")]
+        # One completed scan, one timeout, then two independent successes.
+        self.assertEqual(4, len(scans))
+        self.assertNotIn("ip link set dev test0 down", before_monitor[scans[0]:scans[1]])
+        index: int
+        for index in (2, 3):
+            self.assertEqual(["ip link set dev test0 down", "ip link set dev test0 up"],
+                             before_monitor[scans[index] - 2:scans[index]])
+        self.assertEqual(1, sum("timed out after 18 seconds" in line for line in self.lines))
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+
+    def test_first_scan_followed_by_three_timeouts_never_confirms_closure(self) -> None:
+        self.phy_bands = ""
+        self.closure_scans = [f"BSS {ROUTER}(on test0)\n\tfreq: 2422\n\tSSID: Test:AP\n", None, None, None]
+        with patch.object(wps.time, "monotonic", side_effect=[0.0, 0.0, 13.45, 32.48, 51.52, 70.55]):
+            result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual(4, self.commands.count("iw dev test0 scan trigger flush passive"))
+        self.assertEqual("NOT RUN", result.outcomes["Ethernet recovery"])
+        self.assertNotIn("PRESS CONFIGURE", "\n".join(self.lines))
+        self.assertFalse(self.gateway.hotspot_calls)
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+
+    def test_closure_requires_two_consecutive_observations_after_each_interruption(self) -> None:
+        reference: str = f"BSS {ROUTER}(on test0)\n\tfreq: 2422\n\tSSID: Test:AP\n"
+        neighbor: str = "BSS 02:00:00:00:00:bc(on test0)\n\tfreq: 2412\n\tSSID: unrelated_network\n"
+        self.closure_scans = [reference, reference + self.hotspot, reference, neighbor, reference, None,
+                              reference, reference]
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        monitor_index: int = self.commands.index("iw dev test0 interface add wpsmon0 type monitor")
+        before_monitor: list[str] = self.commands[:monitor_index]
+        self.assertEqual(8, sum(cmd.endswith("flush passive") for cmd in before_monitor))
+        output: str = "\n".join(self.lines)
+        self.assertIn("setup hotspot visible on 2412 MHz", output)
+        self.assertIn("reference AP missing", output)
+        self.assertIn("timed out after 18 seconds", output)
+        self.assertNotIn("unrelated_network", output)
+        self.assertNotIn("unrelated_network", next((self.root / "logs").glob("*.log")).read_text())
+
+    def test_closure_deadline_reports_missing_reference_or_visible_hotspot(self) -> None:
+        reference: str = f"BSS {ROUTER}(on test0)\n\tfreq: 2422\n\tSSID: Test:AP\n"
+        sample: str
+        expected: str
+        for sample, expected in (
+            ("", "reference AP missing"),
+            (reference.replace("2422", "2412"), "reference AP on 2412 MHz, expected 2422 MHz"),
+            (reference + self.hotspot, "setup hotspot visible on 2412 MHz"),
+            (reference, "setup hotspot absent (1/2)"),
+        ):
+            with self.subTest(expected=expected), patch.object(wps.time, "monotonic", side_effect=[0.0, 0.0, 60.0]):
+                self.lines.clear()
+                self.closure_scans = [sample]
+                self.assertEqual(2, self.execute().exit_code)
+                error: str = next(line for line in self.lines if line.startswith("Bench ERROR"))
+                self.assertIn(expected, error)
+                self.assertNotIn("PRESS CONFIGURE", "\n".join(self.lines))
+                self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_transient_hotspot_scan_timeout_retries_without_disconnecting(self) -> None:
+        self.discovery_timeouts = 1
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        self.assertNotIn("iw dev test0 disconnect", self.commands)
+        self.assertIn("timed out after 18 seconds", "\n".join(self.lines))
+
+    def test_hotspot_scan_timeouts_stop_before_association_or_dhcp(self) -> None:
+        self.discovery_timeouts = 4
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual(0, self.discovery_timeouts)
+        self.assertEqual("NOT RUN", result.outcomes["Ethernet recovery"])
+        self.assertEqual("NOT RUN", result.outcomes["LAN"])
+        self.assertEqual("ERROR", result.outcomes["WPS"])
+        error: str = next(line for line in self.lines if line.startswith("Bench ERROR"))
+        self.assertIn("discovery", error)
+        self.assertIn("timed out after 18 seconds", error)
+        self.assertNotIn("lease", error)
+        self.assertFalse(any("connect -w" in cmd or "udhcpc" in cmd or "disconnect" in cmd for cmd in self.commands))
+        self.assertFalse(self.gateway.hotspot_calls)
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+
+    def test_association_failure_is_distinct_from_dhcp_failure(self) -> None:
+        self.errors = ["connect -w"] * 16
+        result: RunResult = self.execute()
+        self.assertEqual("ERROR", result.outcomes["Ethernet recovery"])
+        self.assertIn("association", "\n".join(self.lines))
+        self.assertFalse(any("udhcpc" in cmd for cmd in self.commands))
+        self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_dhcp_failure_after_association_requires_ethernet_check(self) -> None:
+        self.errors = ["busybox udhcpc"] * 16
+        result: RunResult = self.execute()
+        self.assertEqual("ERROR", result.outcomes["Ethernet recovery"])
+        self.assertIn("DHCP", "\n".join(self.lines))
+        self.assertIn("Check Ethernet", result.recovery_message or "")
+        self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_missing_dhcp_client_precedes_prompts(self) -> None:
+        self.no_dhcp = True
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertNotIn("PRESS", "\n".join(self.lines))
+        self.assertEqual(["busybox --list"], self.commands)
+
+    def test_wrong_subnet_never_installed(self) -> None:
+        self.lease = "192.0.2.2"
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertFalse(any("address add" in cmd for cmd in self.commands))
+        self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_ambiguous_setup_hotspot(self) -> None:
+        self.hotspot += self.hotspot.replace(SETUP_AP, "02:00:00:00:00:05")
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertFalse(any("connect -w" in cmd for cmd in self.commands))
+
+    def test_wrong_device_stops_before_wps(self) -> None:
+        self.gateway.wrong_identity = True
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertEqual([("GET", "/info.json")], self.gateway.hotspot_calls)
+
+    def test_wrong_recovery_identity_prevents_mutation(self) -> None:
+        self.gateway.wrong_recovery = True
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertNotIn(("DELETE", "/connect.json"), self.gateway.hotspot_calls)
+        self.assertIn("recovery unverified", result.recovery_message or "")
+
+    def test_interrupted_capture_still_recovers(self) -> None:
+        self.stop_capture = True
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertFalse(self.gateway.wps_active)
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+
+    def test_lost_wps_reply_triggers_recovery(self) -> None:
+        self.gateway.lost = "/connect_wps"
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertFalse(self.gateway.wps_active)
+        self.assertIn(("DELETE", "/connect.json"), self.gateway.hotspot_calls)
+
+    def test_lost_station_reply_triggers_recovery(self) -> None:
+        self.gateway.lost = "/connect.json"
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertTrue(self.gateway.fields["use_eth"])
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+        self.assertEqual("NOT RUN", result.outcomes["Wi-Fi LAN"])
+
+    def test_unexpected_ethernet_change_blocks_handoff(self) -> None:
+        self.gateway.corrupt_recovery = True
+        result: RunResult = self.execute()
+        self.assertEqual(0, self.gateway.empty_saves)
+        self.assertEqual("ERROR", result.outcomes["Ethernet recovery"])
+        self.assertEqual(2, result.exit_code)
+        self.assertFalse(any("-p" in cmd for cmd in self.nmap.calls))
+
+    def test_empty_save_must_be_followed_by_authenticated_readback(self) -> None:
+        self.gateway.corrupt_save = True
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual(1, self.gateway.empty_saves)
+        self.assertEqual("ERROR", result.outcomes["Ethernet recovery"])
+        self.assertFalse(any("-p" in cmd for cmd in self.nmap.calls))
+
+    def test_failure_of_short_timer_save_prevents_pass(self) -> None:
+        self.gateway.lost = "/ruuvi.json"
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual(1, self.gateway.empty_saves)
+        self.assertTrue(self.gateway.fields["use_eth"])
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+
+    def test_empty_save_does_not_replace_hotspot_closure_checks(self) -> None:
+        self.lingering_hotspot = 3
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        self.assertEqual(0, self.lingering_hotspot)
+        # Eight closure checks, three extra while the hotspot lingers, and five joins.
+        self.assertEqual(16, sum(cmd.endswith("flush passive") for cmd in self.commands))
+
+    def test_no_dut_probes_in_control_prevents_pass(self) -> None:
+        self.controls = (0, [1.0], False)
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertFalse(self.gateway.wps_active)
+        self.assertFalse(any("-p" in cmd for cmd in self.nmap.calls))
+
+    def test_wps_timer_refresh_precedes_short_control_and_is_not_repeated_after_close(self) -> None:
+        result: RunResult = self.execute()
+        self.assertEqual("PASS", result.verdict, self.lines)
+        calls: list[tuple[str, str]] = self.gateway.hotspot_calls
+        start: int = calls.index(("POST", "/connect_wps"))
+        self.assertEqual([("GET", "/ruuvi.json"), ("POST", "/connect_wps"), ("GET", "/ruuvi.json"),
+                          ("GET", "/info.json"), ("DELETE", "/connect.json"), ("GET", "/ruuvi.json")],
+                         calls[start - 1:start + 5])
+        self.assertEqual([("GET", "/info.json"), ("GET", "/info.json"), None],
+                         [calls[i + 1] if i + 1 < len(calls) else None for i, cmd in enumerate(calls)
+                          if cmd == ("POST", "/ruuvi.json") and (i + 1 == len(calls) or calls[i + 1][0] == "GET")])
+        output: str = "\n".join(self.lines)
+        refresh: int = output.index("Refreshed the 60-second setup timer")
+        self.assertLess(output.index("Starting WPS on the gateway"), refresh)
+        self.assertLess(refresh, output.index("Tuning wpsmon0", refresh))
+        self.assertEqual(1, output.count("Refreshed the 60-second setup timer"))
+        self.assertEqual(3, self.terminal.readline.call_count)
+        captures: list[str] = [cmd for cmd in self.commands if "probe-req" in cmd]
+        self.assertEqual(1, len(captures))
+        self.assertIn("duration:6 ", captures[0])
+        self.assertEqual(2, self.control_checks.call_count)
+        self.assertEqual({"timeout": 3}, self.control_checks.call_args_list[0].kwargs)
+
+    def test_wps_timer_refresh_timeout_keeps_control_and_recovery(self) -> None:
+        self.gateway.refresh_timeout = True
+        result: RunResult = self.execute()
+        self.assertEqual("PASS", result.verdict, self.lines)
+        self.assertIn("Could not confirm the setup timer refresh", "\n".join(self.lines))
+        calls: list[tuple[str, str]] = self.gateway.hotspot_calls
+        start: int = calls.index(("POST", "/connect_wps"))
+        self.assertEqual([("GET", "/ruuvi.json"), ("GET", "/info.json")], calls[start + 1:start + 3])
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+
+    def test_partial_control_retains_both_sections_for_validation(self) -> None:
+        self.control_checks.side_effect = [(0, [1.0], False), self.controls]
+        result: RunResult = self.execute()
+        self.assertEqual("PASS", result.verdict, self.lines)
+        captures: list[str] = [cmd for cmd in self.commands if "probe-req" in cmd]
+        self.assertEqual(2, len(captures))
+        self.assertIn("duration:6 ", captures[0])
+        self.assertIn("duration:12 ", captures[1])
+        path: Path = next((self.root / "logs").glob("wps-control-*/wps-active.pcapng"))
+        self.assertEqual(b"simulated radiotap" * 2, path.read_bytes())
+        self.assertEqual(1, self.gateway.hotspot_calls.count(("POST", "/connect_wps")))
+
+    def test_slow_control_preview_does_not_bypass_final_validation(self) -> None:
+        self.control_checks.side_effect = [subprocess.TimeoutExpired("tshark", 3), (0, [1.0], False)]
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual("ERROR", result.outcomes["WPS positive control"])
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+        self.assertEqual(2, sum("probe-req" in cmd for cmd in self.commands))
+        self.assertFalse(any("-p" in cmd for cmd in self.nmap.calls))
+
+    def test_ambiguous_early_control_stops_and_recovers(self) -> None:
+        self.control_checks.side_effect = [(1, [1.0], True)]
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+        self.assertIn("Ambiguous frames", "\n".join(self.lines))
+        self.assertFalse(self.gateway.wps_active)
+        self.assertEqual(1, sum("probe-req" in cmd for cmd in self.commands))
+
+    def test_existing_router_window_and_hotspot_reopen(self) -> None:
+        self.states = ["pbc", "idle", "unknown", "idle", "idle"]
+        self.reopen = 16
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        output: str = "\n".join(self.lines)
+        self.assertIn("reopen setup", output)
+        self.assertLess(output.index("WPS pairing is active on the router"), output.index("PRESS CONFIGURE"))
+        self.assertNotIn("both buttons", output.lower())
+        self.assertEqual(4, self.terminal.readline.call_count)
+        self.assertFalse(self.states)
+
+    def test_recovery_falls_back_to_full_scan_when_last_channel_is_empty(self) -> None:
+        self.reopen = 1
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        start: int = self.commands.index("iw dev test0 scan trigger freq 2412 flush passive")
+        self.assertEqual("iw dev test0 scan trigger freq 2412 2422 2467 flush passive", self.commands[start + 3])
+        self.assertEqual(3, self.terminal.readline.call_count)
+
+    def test_hotspot_expiry_after_dhcp_reopens_without_restarting_wps(self) -> None:
+        self.gateway.unreachable_recovery_reads = 3
+        self.gateway.expire_on_recovery = True
+        result: RunResult = self.execute()
+        self.assertEqual("PASS", result.verdict, self.lines)
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+        self.assertEqual(4, self.terminal.readline.call_count)
+        output: str = "\n".join(self.lines)
+        self.assertIn("Setup hotspot closed after DHCP", output)
+        self.assertIn("reopen setup for Ethernet recovery", output)
+        self.assertNotIn("RETRY ETHERNET RECOVERY", output)
+        calls: list[tuple[str, str]] = self.gateway.hotspot_calls
+        self.assertEqual(1, calls.count(("POST", "/connect_wps")))
+        start: int = calls.index(("POST", "/connect_wps")) + 1
+        self.assertEqual([("GET", "/ruuvi.json")] + [("GET", "/info.json")] * 4 + [("DELETE", "/connect.json")],
+                         calls[start:start + 6])
+        release: str = "ip -4 address del 10.10.0.2/32 peer 10.10.0.1/32 dev test0"
+        dropped: int = self.commands.index(release, self.commands.index(release) + 1)
+        next_join: int = self.commands.index(f"iw dev test0 connect -w Configure Ruuvi Gateway EEFF 2412 {SETUP_AP}",
+                                             dropped)
+        # Two complete scans establish closure, then a fresh search after CONFIGURE.
+        self.assertEqual(3, self.commands[dropped:next_join].count("iw dev test0 scan dump"))
+
+    def test_recovery_read_failure_rejoins_visible_hotspot_without_prompt(self) -> None:
+        self.gateway.unreachable_recovery_reads = 3
+        result: RunResult = self.execute()
+        self.assertEqual("PASS", result.verdict, self.lines)
+        self.assertEqual(3, self.terminal.readline.call_count)
+        self.assertIn("stopped responding after DHCP", "\n".join(self.lines))
+        self.assertEqual(6, sum(cmd.startswith("busybox udhcpc") for cmd in self.commands))
+        self.assertFalse(self.gateway.wps_active)
+
+    def test_unreachable_identity_stops_after_one_automatic_and_one_operator_retry(self) -> None:
+        self.gateway.unreachable_recovery_reads = 9
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual("ERROR", result.outcomes["Ethernet recovery"])
+        self.assertEqual(2, self.terminal.readline.call_count)
+        self.assertEqual(1, sum("RETRY ETHERNET RECOVERY" in line for line in self.lines))
+        self.assertEqual(0, self.gateway.unreachable_recovery_reads)
+        self.assertNotIn(("DELETE", "/connect.json"), self.gateway.hotspot_calls)
+        self.assertFalse(any("-p" in cmd for cmd in self.nmap.calls))
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+
+    def test_changed_identity_after_hotspot_expiry_blocks_recovery_writes(self) -> None:
+        self.gateway.unreachable_recovery_reads = 3
+        self.gateway.expire_on_recovery = True
+        self.gateway.wrong_recovery = True
+        result: RunResult = self.execute()
+        self.assertEqual("ERROR", result.outcomes["Ethernet recovery"])
+        self.assertEqual(2, self.terminal.readline.call_count)
+        self.assertIn("Hotspot identity or firmware differs", "\n".join(self.lines))
+        self.assertNotIn(("DELETE", "/connect.json"), self.gateway.hotspot_calls)
+        self.assertEqual(1, self.gateway.hotspot_calls.count(("POST", "/connect_wps")))
+
+    def test_recovery_waits_for_complete_link_before_dhcp(self) -> None:
+        self.recovery_links = ["Not connected.\n", f"Connected to {SETUP_AP} (on test0)\n\tfreq: 2412\n"]
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        start: int = self.commands.index("iw dev test0 scan trigger freq 2412 flush passive")
+        self.assertEqual(["iw dev test0 link"] * 3, self.commands[start + 3:start + 6])
+        self.assertTrue(self.commands[start + 6].startswith("busybox udhcpc"))
+        self.assertNotIn("iw dev test0 disconnect", self.commands)
+        self.assertEqual(2, self.sleeps.count(0.5))
+        evidence: str = next((self.root / "logs").glob("*.log")).read_text()
+        self.assertIn("not connected", evidence)
+        self.assertIn("missing SSID", evidence)
+
+    def test_recovery_rejects_conflicting_links_without_leasing_or_logging_other_ssids(self) -> None:
+        valid: str = f"Connected to {SETUP_AP} (on test0)\n\tSSID: Configure Ruuvi Gateway EEFF\n\tfreq: 2412\n"
+        self.recovery_links = [valid.replace(SETUP_AP, ROUTER),
+                               valid.replace("Configure Ruuvi Gateway EEFF", "unrelated_network"),
+                               valid.replace("2412", "2422")]
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        start: int = self.commands.index("iw dev test0 scan trigger freq 2412 flush passive")
+        checks: list[int] = [i for i, cmd in enumerate(self.commands) if i > start and cmd == "iw dev test0 link"]
+        index: int
+        for index in checks[:3]:
+            self.assertEqual("iw dev test0 disconnect", self.commands[index + 1])
+        self.assertTrue(self.commands[checks[3] + 1].startswith("busybox udhcpc"))
+        output: str = "\n".join(self.lines)
+        self.assertIn("BSSID mismatch", output)
+        self.assertIn("SSID mismatch", output)
+        self.assertIn("frequency mismatch", output)
+        self.assertNotIn("unrelated_network", output)
+        self.assertNotIn("unrelated_network", next((self.root / "logs").glob("*.log")).read_text())
+
+    def test_recovery_connect_failure_with_zero_exit_rechecks_channel_before_dhcp(self) -> None:
+        self.recovery_connect_results = [f"failed to connect to {SETUP_AP}, status: 17: rejected\n"]
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        scan: str = "iw dev test0 scan trigger freq 2412 flush passive"
+        start: int = self.commands.index(scan)
+        retry: int = self.commands.index(scan, start + 1)
+        self.assertIn("iw dev test0 disconnect", self.commands[start:retry])
+        self.assertFalse(any(cmd.startswith("busybox udhcpc") for cmd in self.commands[start:retry]))
+        self.assertIn("iw reported connection failure (status 17)", "\n".join(self.lines))
+
+    def test_inconclusive_recovery_preserves_link_failure_and_retries_after_enter(self) -> None:
+        self.recovery_scans = [None, self.hotspot, None, ""]
+        self.recovery_links = ["Not connected.\n"] * 5
+        with patch.object(wps.time, "monotonic", side_effect=lambda: 0.0 if self.recovery_scans else 66.0):
+            result: RunResult = self.execute()
+        self.assertEqual(0, result.exit_code, self.lines)
+        self.assertEqual(4, self.terminal.readline.call_count)
+        output: str = "\n".join(self.lines)
+        self.assertIn("Last join attempt: Could not verify the setup hotspot association", output)
+        self.assertIn("not connected", output)
+        self.assertFalse(self.recovery_links)
+        self.assertIn("RETRY ETHERNET RECOVERY", output)
+        self.assertIn("If it is open or you are unsure", output)
+        self.assertEqual(3, output.count("PRESS CONFIGURE"))
+        cancel: int = self.gateway.hotspot_calls.index(("DELETE", "/connect.json"))
+        self.assertEqual(("GET", "/info.json"), self.gateway.hotspot_calls[cancel - 1])
+        self.assertEqual(1, self.gateway.hotspot_calls.count(("POST", "/connect_wps")))
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+
+    def test_recovery_scan_timeouts_allow_only_one_confirmed_retry(self) -> None:
+        self.recovery_scans.extend([None] * 8)
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual(2, self.terminal.readline.call_count)
+        self.assertEqual(1, sum("RETRY ETHERNET RECOVERY" in line for line in self.lines))
+        self.assertEqual("ERROR", result.outcomes["Ethernet recovery"])
+        self.assertNotIn(("DELETE", "/connect.json"), self.gateway.hotspot_calls)
+        self.assertEqual("nmcli device set test0 managed yes autoconnect yes", self.commands[-1])
+
+    def test_eof_at_recovery_retry_stops_without_sending_configuration(self) -> None:
+        self.recovery_scans = [None, None, None, None]
+        self.terminal.readline.side_effect = ["\n", ""]
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertIn("recovery unverified", result.recovery_message or "")
+        self.assertEqual([("POST", "/connect_wps"), ("GET", "/ruuvi.json")], self.gateway.hotspot_calls[-2:])
+
+    def test_recovery_cannot_rejoin(self) -> None:
+        self.reopen = 32
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertIn("recovery unverified", result.recovery_message or "")
+
+    def test_no_reference_beacons_stops_before_buttons(self) -> None:
+        self.states = ["unknown"] * 15
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertFalse(self.states)
+        self.assertNotIn("PRESS", "\n".join(self.lines))
+
+    def test_wrong_monitor_channel_stops_before_capture(self) -> None:
+        self.wrong_channel = 6
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertFalse(any(cmd.startswith("dumpcap") for cmd in self.commands))
+
+    def test_cached_channel_one_retries_via_six(self) -> None:
+        self.reference_mhz = 2412
+        self.aps = self.aps.replace("2422", "2412")
+        self.wrong_channel = 1
+        self.gateway.wrong_identity = True
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertIn("iw dev wpsmon0 set freq 2437", self.commands)
+        self.assertEqual([("GET", "/info.json")], self.gateway.hotspot_calls)
+
+    def test_accidental_enrolment_cannot_be_accepted_as_lab_provisioning(self) -> None:
+        self.gateway.enrolled = True
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual("ERROR", result.outcomes["Ethernet recovery"])
+        self.assertTrue(self.gateway.fields["use_eth"])
+        self.assertFalse(any("-p" in cmd for cmd in self.nmap.calls))
+
+    def test_ambiguous_wifi_observation_preserves_lan_and_cleanup(self) -> None:
+        self.observations[1] = ("ERROR", "insufficient beacon coverage")
+        result: RunResult = self.execute()
+        self.assertEqual(("PASS", "ERROR", 2), (result.outcomes["LAN"], result.outcomes["WPS"], result.exit_code))
+        self.assertEqual("PASS", result.outcomes["Wi-Fi NTP configuration restoration"])
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+        self.assertTrue(self.gateway.fields["use_eth"])
+
+    def test_wifi_rechecks_only_unresolved_ports_and_keeps_original_sntp_evidence(self) -> None:
+        wifi: str = "192.0.2.12"
+        tcp: list[int] = list(range(1000, 1084))
+        udp: list[int] = list(range(2000, 2021))
+        self.nmap.port_history.update({(wifi, "tcp", p): ["filtered", "closed"] for p in tcp})
+        self.nmap.port_history.update({(wifi, "udp", p): ["closed|filtered", "closed"] for p in udp})
+        self.nmap.port_history[wifi, "tcp", 1000] = ["filtered", "filtered", "closed"]
+        self.nmap.port_history[wifi, "udp", 2000] = ["closed|filtered", "open|filtered", "closed"]
+        self.nmap.port_history[wifi, "udp", 5353] = ["open|filtered"]
+        self.nmap.port_history[wifi, "udp", 62922] = ["closed|filtered"]
+        result: RunResult = self.execute()
+        self.assertEqual(("PASS", 0), (result.verdict, result.exit_code), self.lines)
+        self.assertTrue(all(not states for states in self.nmap.port_history.values()))
+        scans: list[tuple[str, ...]] = [cmd for cmd in self.nmap.calls if "-p" in cmd]
+        self.assertEqual([
+            ("192.0.2.10", "tcp", "1-65535", "5ms", "600s"),
+            ("192.0.2.10", "udp", "1-65535", "5ms", "1800s"),
+            (wifi, "tcp", "1-65535", "8ms", "2700s"),
+            (wifi, "tcp", ",".join(map(str, tcp)), "8ms", "120s"),
+            (wifi, "tcp", "1000", "8ms", "120s"),
+            (wifi, "udp", "1-65535", "8ms", "3600s"),
+            (wifi, "udp", ",".join(map(str, udp)), "8ms", "120s"),
+            (wifi, "udp", "2000", "8ms", "120s"),
+        ], [(cmd[-1], "tcp" if "-sT" in cmd else "udp", cmd[cmd.index("-p") + 1],
+             cmd[cmd.index("--scan-delay") + 1], cmd[cmd.index("--host-timeout") + 1]) for cmd in scans])
+        self.assertNotIn("-d3", scans[0])
+        self.assertTrue(all("-d3" in cmd for cmd in scans[2:]))
+        self.assertIn("Wi-Fi TCP and UDP minimum delay: 7.5 ms (Nmap uses 8 ms between probes).", self.lines)
+        evidence: str = next((self.root / "logs").glob("*.log")).read_text(encoding="utf-8")
+        self.assertIn('"filtered_count": 84', evidence)
+        self.assertIn('"closed_filtered_count": 22', evidence)
+        self.assertIn("Wi-Fi TCP recheck 1/2 REMAINING: [1000]", evidence)
+        self.assertIn("Wi-Fi UDP recheck 1/2 REMAINING: [2000]", evidence)
+        self.assertIn('"unresolved_closed_filtered": [62922]', evidence)
+        self.assertEqual(3, self.terminal.readline.call_count)
+
+    def test_wifi_coverage_errors_preserve_wps_verdicts_and_ethernet_recovery(self) -> None:
+        self.nmap.port_history.update({("192.0.2.12", "tcp", p): ["filtered"] * 3 for p in range(1000, 1084)})
+        self.nmap.port_history.update({("192.0.2.12", "udp", p): ["closed|filtered"] * 3 for p in range(2000, 2021)})
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual("PASS", result.outcomes["Ethernet LAN"])
+        self.assertEqual("ERROR", result.outcomes["Wi-Fi LAN"])
+        self.assertEqual("ERROR", result.outcomes["Wi-Fi TCP coverage"])
+        self.assertEqual("ERROR", result.outcomes["Wi-Fi UDP coverage"])
+        self.assertEqual("PASS", result.outcomes["WPS"])
+        self.assertEqual("PASS", result.outcomes["Wi-Fi NTP configuration restoration"])
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+        output: str = "\n".join(self.lines)
+        self.assertIn("84 filtered TCP ports", output)
+        self.assertIn("22 unresolved closed|filtered", output)
+        self.assertIn("62922/udp is listed as closed|filtered", output)
+        self.assertNotIn("undocumented listener FAIL", output)
+        self.assertTrue(all(not states for states in self.nmap.port_history.values()))
+
+    def test_wifi_recheck_requires_http_fingerprint_and_confirms_new_listeners(self) -> None:
+        self.nmap.port_history = {
+            ("192.0.2.12", "tcp", 80): ["filtered", "open"],
+            ("192.0.2.12", "tcp", 1111): ["filtered", "open", "open"],
+            ("192.0.2.12", "udp", 53): ["filtered", "open", "open"],
+            ("192.0.2.12", "udp", 2000): ["open|filtered", "closed"],
+        }
+        result: RunResult = self.execute()
+        self.assertEqual(("FAIL", 1), (result.verdict, result.exit_code), self.lines)
+        self.assertTrue(all(not states for states in self.nmap.port_history.values()))
+        self.assertEqual("PASS", result.outcomes["Wi-Fi documented HTTP listener"])
+        self.assertEqual("FAIL", result.outcomes["Wi-Fi TCP undocumented listeners"])
+        self.assertEqual("FAIL", result.outcomes["Wi-Fi custom telemetry disabled"])
+        self.assertEqual("FAIL", result.outcomes["Wi-Fi UDP undocumented listeners"])
+        self.assertEqual("FAIL", result.outcomes["Wi-Fi hotspot servers disabled"])
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+        evidence: str = next((self.root / "logs").glob("*.log")).read_text(encoding="utf-8")
+        self.assertIn('"initial": "filtered", "port": 1111', evidence)
+        self.assertIn('"initial": "indeterminate", "port": 53', evidence)
+
+    def test_wifi_recheck_closed_mdns_without_a_direct_answer_fails(self) -> None:
+        self.nmap.port_history["192.0.2.12", "udp", 5353] = ["open|filtered", "closed"]
+        self.wifi_mdns.answer = False
+        result: RunResult = self.execute()
+        self.assertEqual(("192.0.2.12", 5353), self.wifi_mdns.destination)
+        self.assertEqual(("FAIL", 1), (result.verdict, result.exit_code), self.lines)
+        self.assertEqual("PASS", result.outcomes["Ethernet LAN"])
+        self.assertEqual("FAIL", result.outcomes["Wi-Fi documented mDNS responder"])
+        self.assertEqual("PASS", result.outcomes["Wi-Fi UDP coverage"])
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+
+    def test_wifi_does_not_reinterpret_an_unexpected_captured_source_state(self) -> None:
+        self.nmap.port_history["192.0.2.12", "udp", 62922] = ["open|filtered"]
+        self.nmap.port_history["192.0.2.12", "udp", 2000] = ["closed|filtered", "closed"]
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual("ERROR", result.outcomes["Wi-Fi UDP coverage"])
+        self.assertIn("62922/udp is not listed as closed|filtered", "\n".join(self.lines))
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+
+    def test_wifi_recheck_timeout_keeps_confirmed_finding_and_restores_ntp(self) -> None:
+        self.nmap.port_history = {
+            ("192.0.2.12", "udp", 53): ["open", "open"],
+            ("192.0.2.12", "udp", 2000): ["open|filtered"],
+        }
+        self.nmap.failed_confirmation = ("udp", 2000)
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual("FAIL", result.outcomes["Wi-Fi hotspot servers disabled"])
+        self.assertEqual("FAIL", result.outcomes["Wi-Fi UDP undocumented listeners"])
+        self.assertEqual("ERROR", result.outcomes["Wi-Fi UDP coverage"])
+        self.assertEqual("PASS", result.outcomes["Wi-Fi NTP configuration restoration"])
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+
+    def test_wifi_does_not_guess_compressed_tcp_ids_or_repeat_a_large_udp_sweep(self) -> None:
+        def confirm() -> str:
+            if self.terminal.readline.call_count == 2:
+                self.nmap.tcp_filtered_count = 84
+            return "\n"
+
+        self.terminal.readline.side_effect = confirm
+        self.nmap.port_history.update({("192.0.2.12", "udp", p): ["filtered"] for p in range(2000, 2513)})
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual("ERROR", result.outcomes["Wi-Fi TCP coverage"])
+        self.assertEqual("ERROR", result.outcomes["Wi-Fi UDP coverage"])
+        self.assertIn("omitted individual port numbers", "\n".join(self.lines))
+        self.assertIn("513 unresolved ports exceed", "\n".join(self.lines))
+        self.assertEqual(["1-65535"] * 4, [cmd[cmd.index("-p") + 1] for cmd in self.nmap.calls if "-p" in cmd])
+
+    def test_wrong_wifi_channel_prevents_second_scan_and_restores_ethernet(self) -> None:
+        self.reference_mhz = 2412
+        self.aps = self.aps.replace("2422", "2412")
+        result: RunResult = self.execute()
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual("NOT RUN", result.outcomes["Wi-Fi LAN"])
+        self.assertIn("different channel", "\n".join(self.lines))
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+
+    def test_host_cleanup_failure_overrides_pass(self) -> None:
+        self.errors = ["managed yes autoconnect"]
+        result: RunResult = self.execute()
+        self.assertEqual(("PASS", "PASS", 2), (result.outcomes["LAN"], result.outcomes["WPS"], result.exit_code))
+        self.assertIn("managed yes", self.commands[-1])
+
+    def test_status_requires_exact_active_transport_and_usable_address(self) -> None:
+        status: dict[str, Any] = {"ssid": None, "urc": 0, "ip": "192.0.2.10"}
+        self.assertEqual("192.0.2.10", target.connected_ip(status, None))
+        self.assertIsNone(target.connected_ip(status, "Test:AP"))
+        self.assertIsNone(target.connected_ip({**status, "urc": False}, None))
+        self.assertIsNone(target.connected_ip({**status, "ip": "0.0.0.0"}, None))
+        self.assertIsNone(target.connected_ip({"urc": 0, "ip": "192.0.2.10"}, None))
 
 
 if __name__ == "__main__":

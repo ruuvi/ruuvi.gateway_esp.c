@@ -12,7 +12,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Protocol, Tuple, Union, cast
+from typing import BinaryIO, Callable, List, Protocol, TextIO, Tuple, Union, cast
 from xml.etree import ElementTree
 
 from .errors import InvalidSetup
@@ -60,6 +60,16 @@ class NmapInfo:
     version: tuple[int, int]
     has_raw_privilege: bool
     privilege_error: str = ""
+
+
+@dataclass(frozen=True)
+class ScanProgress:
+    """Informational Nmap task timing. Only the completed XML establishes coverage."""
+
+    task: str
+    percent: float
+    timestamp: int
+    remaining: int | None
 
 
 @dataclass(frozen=True)
@@ -283,16 +293,91 @@ def parse_nmap_xml(xml_text: str, protocol: str, requested: frozenset[int],
         raise ScanError(f"invalid nmap XML: {error}") from error
 
 
+def _latest_progress(path: Path) -> ScanProgress | None:
+    """Read only the tail of the growing XML, ignoring a partially written final tag."""
+    stream: BinaryIO
+    try:
+        with path.open("rb") as stream:
+            size: int = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 8192))
+            tail: bytes = stream.read(8192)
+    except FileNotFoundError:
+        return None
+    records: list[bytes] = re.findall(rb"<taskprogress\b[^<>]*/>", tail)
+    if not records:
+        return None
+    try:
+        tag: ElementTree.Element = ElementTree.fromstring(records[-1])
+        task: str = tag.attrib["task"]
+        percent: float = float(tag.attrib["percent"])
+        timestamp: int = int(tag.attrib["time"])
+        remaining: int | None = None
+        if "remaining" in tag.attrib:
+            remaining = int(tag.attrib["remaining"])
+        elif "etc" in tag.attrib:
+            remaining = int(tag.attrib["etc"]) - timestamp
+    except (ElementTree.ParseError, KeyError, ValueError):
+        return None
+    if not 0 <= percent <= 100 or not 0 <= timestamp <= 0xFFFFFFFF:
+        return None
+    if remaining is not None and not 0 <= remaining <= 0xFFFFFFFF - timestamp:
+        remaining = None
+    return ScanProgress(task, percent, timestamp, remaining)
+
+
+def run_nmap_with_progress(
+    command: list[str], *, timeout: int, report: Callable[[ScanProgress | None, int], None],
+    clock: Callable[[], float] = time.monotonic,
+) -> subprocess.CompletedProcess[str]:
+    """Run a timed file-output scan, preserving its complete diagnostics and hard deadline."""
+    if type(timeout) is not int or timeout <= 0:
+        raise ScanError("scan timeout must be a positive integer")
+    xml_path: Path = Path(command[command.index("-oX") + 1])
+    previous: ScanProgress | None = None
+    started: float = clock()
+    last_report: float = started
+    stdout: TextIO
+    stderr: TextIO
+    # Debug scans can emit hundreds of MB. Avoid filling pipes while waiting for status records.
+    with tempfile.TemporaryFile(mode="w+") as stdout, tempfile.TemporaryFile(mode="w+") as stderr:
+        process: subprocess.Popen[str] = subprocess.Popen(command, text=True, stdout=stdout, stderr=stderr)
+        try:
+            while True:
+                left: float = started + timeout - clock()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    code: int = process.wait(timeout=min(2.0, left))
+                    break
+                except subprocess.TimeoutExpired:
+                    current: ScanProgress | None = _latest_progress(xml_path)
+                    now: float = clock()
+                    if current is not None and current != previous:
+                        report(current, int(now - started))
+                        previous = current
+                        last_report = now
+                    elif now - last_report >= 45:
+                        report(None, int(now - started))
+                        last_report = now
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        stdout.seek(0)
+        stderr.seek(0)
+        return subprocess.CompletedProcess(command, code, stdout.read(), stderr.read())
+
+
 def _run_scan(
     ip: str, ports: str, protocol: str, *, nmap_path: str, runner: RunCommand,
     host_timeout: int, max_retries: int, clock: Callable[[], float],
-    enumerate_ports: bool = False, scan_delay_ms: int | None = None,
+    enumerate_ports: bool = False, scan_delay_ms: int | None = None, stats_interval: int | None = None,
     defeat_icmp_ratelimit: bool = True, service_detection: bool = True,
 ) -> ScanResult:
     requested: frozenset[int] = _port_set(ports)
-    limits: tuple[int, ...] = (host_timeout, max_retries) + (() if scan_delay_ms is None else (scan_delay_ms,))
-    if (any(type(value) is not int for value in limits) or host_timeout <= 0 or max_retries < 0
-            or (scan_delay_ms is not None and scan_delay_ms <= 0)):
+    limits: tuple[int, ...] = (host_timeout, *(v for v in (scan_delay_ms, stats_interval) if v is not None))
+    if (type(max_retries) is not int or max_retries < 0
+            or any(type(value) is not int or value <= 0 for value in limits)):
         raise ScanError("scan timeout and limits must be finite integers with valid ranges")
     directory: str
     with tempfile.TemporaryDirectory(prefix="ruuvi-netscan-") as directory:
@@ -304,6 +389,7 @@ def _run_scan(
             *(("-d3",) if enumerate_ports else ()),
             *(("--defeat-icmp-ratelimit",) if protocol == "udp" and defeat_icmp_ratelimit else ()),
             *(("--scan-delay", f"{scan_delay_ms}ms") if scan_delay_ms is not None else ()),
+            *(("--stats-every", f"{stats_interval}s") if stats_interval is not None else ()),
             "--max-retries", f"{max_retries:d}", "--host-timeout", f"{host_timeout}s",
             "-p", ports, "-oX", str(xml_path), ip,
         )
@@ -333,25 +419,25 @@ def _run_scan(
 def run_tcp_connect_scan(
     ip: str, ports: str, *, nmap_path: str = "nmap", runner: RunCommand = subprocess.run,
     host_timeout: int = 600, max_retries: int = 1, clock: Callable[[], float] = time.monotonic,
-    scan_delay_ms: int | None = None,
+    scan_delay_ms: int | None = None, enumerate_ports: bool = False, stats_interval: int | None = None,
 ) -> ScanResult:
     return _run_scan(ip, ports, "tcp", nmap_path=nmap_path, runner=runner,
                      host_timeout=host_timeout, max_retries=max_retries, clock=clock,
-                     scan_delay_ms=scan_delay_ms)
+                     scan_delay_ms=scan_delay_ms, enumerate_ports=enumerate_ports, stats_interval=stats_interval)
 
 
 def run_udp_scan(
     ip: str, ports: str, *, nmap_path: str = "nmap", runner: RunCommand = subprocess.run,
     host_timeout: int = 1800, max_retries: int = 1, clock: Callable[[], float] = time.monotonic,
     has_raw_privilege: bool | None = None,
-    enumerate_ports: bool = False, scan_delay_ms: int | None = None,
+    enumerate_ports: bool = False, scan_delay_ms: int | None = None, stats_interval: int | None = None,
     defeat_icmp_ratelimit: bool = True, service_detection: bool = True,
 ) -> ScanResult:
     if not (raw_socket_privilege() if has_raw_privilege is None else has_raw_privilege):
         raise ScanError("UDP scan requires root or CAP_NET_RAW")
     return _run_scan(ip, ports, "udp", nmap_path=nmap_path, runner=runner,
                      host_timeout=host_timeout, max_retries=max_retries, clock=clock,
-                     enumerate_ports=enumerate_ports, scan_delay_ms=scan_delay_ms,
+                     enumerate_ports=enumerate_ports, scan_delay_ms=scan_delay_ms, stats_interval=stats_interval,
                      defeat_icmp_ratelimit=defeat_icmp_ratelimit,
                      service_detection=service_detection)
 
