@@ -478,17 +478,50 @@ Follow the `FunctionalTest_5_6_1_2_c` dependency-injection pattern with an
 
 ## Execution and configuration
 
-Live execution (not host-side validation):
+### Linux platform requirements
+
+The live runner requires **Linux**, root privileges and an interactive terminal.
+Use Ubuntu 22.04 as a reference and follow the
+[Python 3.8 environment setup](../tests/README.md#environment-setup).
+Native macOS and Windows are unsupported. The runner uses Linux wireless controls
+to switch between the setup hotspot and monitor mode, and `SO_BINDTODEVICE` to
+route setup requests through the dedicated Wi-Fi adapter.
+
+Install NetworkManager with `nmcli`, `nmap` 7.40 or newer, `tcpdump`, `iw`, `ip`,
+`dumpcap`, `tshark`, `stdbuf` (GNU coreutils) and BusyBox with the `udhcpc` applet.
+The DHCP event hook uses `/usr/bin/python3`. Leave the interface name `wpsmon0` free
+for the runner.
+
+After [configuring the equipment and local environment](#equipment-and-local-configuration),
+run the following commands from the repository root to start the live test.
 
 ```text
 cd cra/303645/tests
 sudo .venv/bin/python test_5_6_1_2_c.py
 ```
 
-The Linux entry point takes no arguments. It checks the effective user ID before opening
+The entry point takes no arguments. It checks the effective user ID before opening
 evidence or accessing hardware. An unprivileged invocation prints the command above and exits
-with code 2. Run from the tests directory with the matching Python environment. Keep
-`wps_observation.py` beside the runner in portable copies.
+with code 2. Keep `wps_observation.py` beside the runner in portable copies.
+
+### Recommended VM setup for macOS and Windows
+
+Use a Linux guest with **bridged Ethernet** and **USB passthrough**. Install the tools,
+create the Python environment and run the test inside the guest. WSL2 has not been
+validated for this workflow.
+
+1. Bridge the VM's network adapter to the host's wired Ethernet interface. Check
+   `ip -4 addr` in the guest for its own IPv4 address on the lab LAN. The runner
+   temporarily sets `ntp_server1` to the guest's address. The gateway must be able to
+   send UDP/123 requests to that address over both Ethernet and Wi-Fi. Default NAT
+   can prevent this even when the guest can reach the gateway's web interface.
+2. Pass the spare USB Wi-Fi adapter directly to the guest and install its Linux driver
+   and firmware there. Sharing the host's Wi-Fi connection gives the guest no control
+   over the radio. Keep the guest's Ethernet connection active throughout the run.
+3. In the guest, check that `nmcli device status` shows the adapter as `wifi` and
+   `disconnected`, `iw dev` shows `type managed`, and `iw list` includes `monitor` under
+   **Supported interface modes** for that radio. The runner creates the monitor
+   interface automatically.
 
 ### Equipment and local configuration
 
@@ -498,11 +531,6 @@ password-protected 2.4 GHz test network must allow the host to reach the DUT and
 NTP requests. Use an isolated lab router, a stable channel, and a spare USB adapter that
 supports managed and monitor modes. Leave that adapter disconnected and managed by
 NetworkManager. Keep other WPS registrars and enrollees out of the test area.
-
-Install `nmap` 7.40 or newer, `tcpdump`, `iw`, `ip`, `nmcli`, `dumpcap`, `tshark`,
-`stdbuf` (GNU coreutils) and BusyBox with the `udhcpc` applet. The DHCP event hook
-uses `/usr/bin/python3`.
-The runner creates its own temporary monitor interface named `wpsmon0`.
 
 Keep the existing `gw_id`, `gw_mac` and `gw_hostname` in the local `.env`. Use the Ethernet
 hostname or IPv4 address at startup. Supply the lab SSID and password as literal values
