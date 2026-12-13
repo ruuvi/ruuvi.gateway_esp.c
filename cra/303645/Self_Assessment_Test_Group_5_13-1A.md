@@ -30,7 +30,7 @@ manipulations and processing failures (`b`).
   2. **Validation Effectiveness (Unit b):** Runtime restart timing and boot-state sampling are
      implemented for the physical button. Timed debounce and an explicit minimum boot sampling time
      remain pending under #1658 and #1657. The network-interface assessments below retain their
-     prior recorded results; this correction supplies no new fuzzing or live-DUT evidence.
+     prior recorded results. The short-press observations below provide no new fuzzing evidence.
 
 * **Verdict**: **REVIEW PENDING** (physical-button controls and evidence)
 
@@ -48,14 +48,18 @@ prevent the processing of unexpected or malicious input data (`b`).
 
 #### Test Unit A & B: Functional User Interface Audit and Fuzzing / Vulnerability Inspection
 
-**Evidence status:** The network scan and fuzzing statements below are prior recorded assessments.
-The physical-button entry is corrected from source review and the manufacturer's timing report;
-there is no new switch-chatter injection result. Functional verification of the requested debounce
-and minimum sampling time remains pending. Do not treat the corrected procedure as a new live PASS.
+The network scan and fuzzing results below come from the earlier assessment. During the
+[2026-12-13 Unit C run](Self_Assessment_Test_Group_5_6-1.md#test-case-56-1-2-functional)
+on firmware `v1.17.7`, the operator used short `CONFIGURE` presses for the WPS positive control,
+Wi-Fi setup and Ethernet recovery. The UART log shows 167, 225 and 185 ms between the
+firmware's press and release events, respectively. The runner joined the setup hotspot
+each time. These event timestamps do not measure electrical pulse widths. The run did
+not inject switch chatter, exercise a restart hold or test the boot-time sampling boundary.
+The timing and debounce checks remain pending.
 
 | User Interface ID (`IXIT 27-UserIntf`)      | Functional Fuzzing / Injection Action Executed                                                                               | Observed DUT Behavior & System Resilience                                                                                                                                                                                                                                                                                                                       | Unit Verdict       |
 |:--------------------------------------------|:-----------------------------------------------------------------------------------------------------------------------------|:----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:-------------------|
-| **`UserIntf-Physical-Configure-Button`**    | Verify deliberate short presses, restart holds, boot-time release/held states, and pulses below, at, and above 50 ms.        | Current behavior is described from source review and the reported approximately 3600 ms boot-time sample. No new live-DUT result is supplied here. Timed debounce is absent, so the former claim that chatter was filtered is withdrawn. The 3000 ms minimum and 50 ms pulse rejection require implementation and boundary-test evidence under #1657 and #1658. | **REVIEW PENDING** |
+| **`UserIntf-Physical-Configure-Button`** | Check short presses, restart holds, boot-time release and held states, and pulses around 50 ms. | Ordinary setup access succeeded in Unit C. The reported boot-time sample of approximately 3600 ms comes from the manufacturer. Timed debounce is absent. The 3000 ms minimum and 50 ms pulse rejection still require implementation and boundary tests under #1657 and #1658. | **REVIEW PENDING** |
 | **`UserIntf-Local-Hotspot-Captive-Portal`** | Web vulnerability scan and fuzzed JSON submissions (10 KB+ SSID strings, non-ASCII characters, and type-inversion payloads). | Scanners confirm the absence of injection vulnerabilities. Fuzzed JSON payloads exceeding buffer boundaries or containing invalid syntax are cleanly rejected with HTTP 400 Bad Request without causing task lockups or firmware crashes.                                                                                                                       | **PASS**           |
 | **`UserIntf-LAN-Management-WebUI`**         | Submit malformed JSON structures, omitted required fields, truncated Bearer tokens, and out-of-range network parameters.     | The HTTP application layer validates all incoming schemas, returning HTTP 400 for bad payloads and HTTP 401 for invalid credentials. Stored parameters in NVS remain uncorrupted.                                                                                                                                                                               | **PASS**           |
 
