@@ -489,8 +489,10 @@ route setup requests through the dedicated Wi-Fi adapter.
 
 Install NetworkManager with `nmcli`, `nmap` 7.40 or newer, `tcpdump`, `iw`, `ip`,
 `dumpcap`, `tshark`, `stdbuf` (GNU coreutils) and BusyBox with the `udhcpc` applet.
-The DHCP event hook uses `/usr/bin/python3`. Leave the interface name `wpsmon0` free
-for the runner.
+The DHCP event hook uses `/usr/bin/python3` and must run from the temporary directory.
+If that filesystem is mounted `noexec`, set `TMPDIR` for the privileged process to a
+private, root-owned directory on a filesystem that allows execution. Leave the
+interface name `wpsmon0` free for the runner.
 
 After [configuring the equipment and local environment](#equipment-and-local-configuration),
 run the following commands from the repository root to start the live test.
@@ -503,6 +505,26 @@ sudo .venv/bin/python test_5_6_1_2_c.py
 The entry point takes no arguments. It checks the effective user ID before opening
 evidence or accessing hardware. An unprivileged invocation prints the command above and exits
 with code 2. Keep `wps_observation.py` beside the runner in portable copies.
+
+### Ubuntu preflight
+
+After loading `.env`, the runner checks the tools available under `sudo`, including
+the BusyBox `udhcpc` applet and the DHCP hook interpreter. It lists missing tools
+together and prints a single `sudo apt install` command for the corresponding Ubuntu
+packages. Review the proposed package changes before installing. A working BusyBox
+with `udhcpc` can stay in place. Install Python dependencies in the virtual environment
+as your regular user.
+
+Before contacting the gateway, the runner checks Nmap's version and privileges,
+NetworkManager, Wi-Fi radio status, the IPv4 route to the DUT and the available
+Wi-Fi adapters. It also checks that `wpsmon0` is free. A failed check prints
+corrective instructions and exits with code 2. The preflight leaves packages,
+connections and system settings unchanged. Correct the reported problem and rerun
+the same command. Keep the spare adapter disconnected until the runner takes it over.
+
+A route through another gateway triggers a warning. The route alone cannot establish
+whether the DUT can reach the test host. The live NTP capture checks that return path
+on each transport.
 
 ### Recommended VM setup for macOS and Windows
 
@@ -773,9 +795,10 @@ described above.
 
 1. Create the evidence log; record test id/unit and UTC start.
 2. Load/validate `.env`.
-3. Resolve `gw_hostname` to a LAN IP (ERROR on failure, mDNS precondition).
-4. Preflight `nmap` presence/version/privilege (ERROR on failure). Authenticate and validate DUT
-   identity and relevant factory-default fields, including disabled custom telemetry, before scans.
+3. Run the [Ubuntu preflight](#ubuntu-preflight), including resolution of `gw_hostname` to a
+   LAN IPv4 address. Stop with ERROR if a required check fails.
+4. Authenticate and validate DUT identity and relevant factory-default fields, including
+   disabled custom telemetry, before scans.
 5. Collect and verify a fresh positive control. Perform steps 5–10 on each verified initialized
    transport. Run the full TCP connect scan, re-confirm any unexpected open port, check for
    SSH/Telnet/diagnostic listeners and perform the passive WPS observation.
@@ -792,6 +815,10 @@ described above.
     configuration. After both passes restore Ethernet, aggregate results and print the overall verdict.
 
 ## Host-side implementation tests
+
+Check missing Ubuntu packages, the DHCP applet, Nmap version, NetworkManager and
+radio state, adapter eligibility and Ethernet route guidance with offline fixtures.
+Verify that a failed host preflight leaves LAN and WPS untested and makes no DUT requests.
 
 Exercise automatic and interactive selection, cancellation, fresh controls, verified hotspot
 closure after an empty configuration POST, association across a channel change,

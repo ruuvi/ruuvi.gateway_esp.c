@@ -1148,7 +1148,7 @@ class TcpdumpCaptureTests(unittest.TestCase):
         self.process.communicate.side_effect = [
             subprocess.TimeoutExpired("tcpdump", 25), subprocess.TimeoutExpired("tcpdump", 3), ("", ""),
         ]
-        with self.assertRaisesRegex(target.ScanError, "before timeout"):
+        with self.assertRaisesRegex(target.ScanError, "before timeout.*192.0.2.20 on UDP/123.*bridged Ethernet"):
             self.capture.collect(25)
         self.capture.stop()
         self.process.terminate.assert_called_once_with()
@@ -1569,6 +1569,13 @@ class BenchWorkflowTests(unittest.TestCase):
         self.nmap: FakeNmap = FakeNmap()
         self.nmap.udp_ambiguous[62922] = "closed|filtered"
         self.commands: list[str] = []
+        self.missing: set[str] = set()
+        self.temp_flags: int = 0
+        self.networking: str = "enabled"
+        self.radio_state: str = "enabled"
+        self.route: str = "192.0.2.10 dev eth0 src 192.0.2.20 uid 0\n    cache\n"
+        self.mode: str = "managed"
+        self.modes: str = "Supported interface modes:\n\t * monitor\n"
         self.stations: str = "test0:wifi:disconnected\neth0:ethernet:connected\nwlan0:wifi:connected"
         self.phy_bands: str = ("\t\t* 2412 MHz [1] (20.0 dBm)\n\t\t* 2422 MHz [3] (20.0 dBm)\n"
                                "\t\t* 2467 MHz [12] (20.0 dBm) (no IR)\n\t\t* 2484 MHz [14] (disabled)\n"
@@ -1614,12 +1621,18 @@ class BenchWorkflowTests(unittest.TestCase):
             raise subprocess.CalledProcessError(1, args, stderr="temporary failure")
         if cmd == "busybox --list":
             result = "sh" if self.no_dhcp else "sh\nudhcpc\n"
+        elif cmd == "nmcli networking":
+            result = self.networking + "\n"
+        elif cmd == "nmcli radio wifi":
+            result = self.radio_state + "\n"
+        elif cmd == "ip -4 route get 192.0.2.10":
+            result = self.route
         elif "DEVICE,TYPE,STATE" in cmd:
             result = self.stations
         elif "FREQ,BSSID,SIGNAL,SSID" in cmd:
             result = self.aps
         elif cmd.startswith("iw phy "):
-            result = "Supported interface modes:\n\t * monitor\n" + self.phy_bands
+            result = self.modes + self.phy_bands
         elif cmd.startswith("iw dev wpsmon0 set freq "):
             self.tune = int(args[-1])
         elif cmd == "iw dev wpsmon0 info":
@@ -1629,7 +1642,7 @@ class BenchWorkflowTests(unittest.TestCase):
                 mhz = 2437
             result = f"type monitor\nchannel 3 ({mhz} MHz), width: 20 MHz\n"
         elif cmd.endswith(" info"):
-            result = "wiphy 1\ntype managed\n"
+            result = f"wiphy 1\ntype {self.mode}\n"
         elif "GENERAL.STATE" in cmd:
             result = "30 (disconnected)"
         elif "GENERAL.AUTOCONNECT" in cmd:
@@ -1706,7 +1719,9 @@ class BenchWorkflowTests(unittest.TestCase):
         self.control_checks.return_value = self.controls
         with patch.object(wps, "run_tool", side_effect=self.tool), \
                 patch.object(wps, "scan_events"), patch.object(wps, "wait_for_scan", self.wait_for_scan), \
-                patch.object(wps.shutil, "which", return_value="/fake/bin"), \
+                patch.object(wps.shutil, "which", side_effect=lambda name: None if name in self.missing else name), \
+                patch.object(wps, "MONITOR_PATH", self.root / "wpsmon0"), \
+                patch.object(wps.os, "statvfs", return_value=MagicMock(f_flag=self.temp_flags)), \
                 patch.object(wps.socket, "socket"), patch.object(wps.time, "sleep", side_effect=self.sleeps.append), \
                 patch.object(sys, "stdin", self.terminal), \
                 patch.object(wps, "inspect_frames", self.control_checks), \
@@ -1795,6 +1810,114 @@ class BenchWorkflowTests(unittest.TestCase):
             self.assertEqual(2, target.main())
         self.assertIn("sudo .venv/bin/python test_5_6_1_2_c.py", str(output.call_args))
 
+    def test_non_linux_prints_guest_requirements(self) -> None:
+        output: MagicMock
+        with patch.object(sys, "platform", "darwin"), patch("builtins.print") as output:
+            self.assertEqual(2, target.main())
+        self.assertIn("bridged Ethernet and USB Wi-Fi passthrough", str(output.call_args))
+
+    def assert_host_error(self, hint: str) -> None:
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual(("NOT RUN", "NOT RUN"), (result.outcomes["LAN"], result.outcomes["WPS"]))
+        self.assertFalse(self.gateway.calls)
+        self.assertFalse(self.gateway.hotspot_calls)
+        self.terminal.readline.assert_not_called()
+        self.assertFalse(any("managed no" in cmd or "link set" in cmd or "apt " in cmd for cmd in self.commands))
+        self.assertFalse(any("-p" in cmd for cmd in self.nmap.calls))
+        output: str = "\n".join(self.lines)
+        self.assertIn(hint, output)
+        self.assertNotIn("test_SECRET", output)
+        self.assertNotIn("PRESS CONFIGURE", output)
+        log: str = next((self.root / "logs").glob("*.log")).read_text(encoding="utf-8")
+        self.assertIn(hint, log)
+
+    def test_all_missing_tools_print_one_ubuntu_install_command(self) -> None:
+        self.missing = {"busybox", "nmcli", "ip", "iw", "nmap", "tcpdump", "tshark", "dumpcap", "stdbuf",
+                        "/usr/bin/python3"}
+        self.assert_host_error("sudo apt install busybox-static coreutils iproute2 iw network-manager nmap "
+                               "python3-minimal tcpdump tshark wireshark-common")
+        output: str = "\n".join(self.lines)
+        self.assertEqual(1, output.count("sudo apt install"))
+        self.assertIn("sudo apt update", output)
+        tool: str
+        for tool in self.missing:
+            self.assertIn(tool, output.split("On Ubuntu")[0])
+        self.assertFalse(self.commands)
+        self.assertFalse(self.nmap.calls)
+
+    def test_incomplete_busybox_and_missing_tool_reported_together(self) -> None:
+        self.no_dhcp = True
+        self.missing = {"dumpcap"}
+        self.assert_host_error("sudo apt install busybox-static wireshark-common")
+        self.assertIn("udhcpc", "\n".join(self.lines))
+
+    def test_broken_busybox_reports_install_command(self) -> None:
+        self.errors = ["busybox --list"]
+        self.assert_host_error("sudo apt install busybox-static")
+
+    def test_dhcp_hook_requires_executable_temp_directory(self) -> None:
+        self.temp_flags = os.ST_NOEXEC
+        self.assert_host_error("Set TMPDIR for the sudo invocation")
+
+    def test_reserved_monitor_must_be_free(self) -> None:
+        (self.root / "wpsmon0").mkdir()
+        self.assert_host_error("wpsmon0 already exists. Check iw dev")
+
+    def test_old_nmap_reports_upgrade_before_gateway_access(self) -> None:
+        self.nmap.version = "Nmap version 7.39"
+        self.assert_host_error("sudo apt install nmap")
+        self.assertIn("older than required 7.40", "\n".join(self.lines))
+
+    def test_network_manager_unreachable(self) -> None:
+        self.errors = ["nmcli networking"]
+        self.assert_host_error("sudo systemctl start NetworkManager")
+
+    def test_networking_disabled(self) -> None:
+        self.networking = "disabled"
+        self.assert_host_error("sudo nmcli networking on")
+
+    def test_radio_disabled(self) -> None:
+        self.radio_state = "disabled"
+        self.assert_host_error("sudo nmcli radio wifi on")
+
+    def test_dut_route_missing(self) -> None:
+        self.errors = ["ip -4 route get"]
+        self.assert_host_error("bridge the guest adapter to wired Ethernet")
+
+    def test_dut_route_uses_wifi(self) -> None:
+        self.route = "192.0.2.10 dev wlan0 src 192.0.2.20"
+        self.assert_host_error("Expected a wired IPv4 route")
+
+    def test_ethernet_route_has_no_carrier(self) -> None:
+        self.route = "192.0.2.10 dev eth0 src 192.0.2.20 linkdown"
+        self.assert_host_error("Connect Ethernet to the lab LAN")
+
+    def test_gateway_route_warns_without_assuming_nat(self) -> None:
+        self.route = "192.0.2.10 via 192.0.2.1 dev eth0 src 192.0.2.20"
+        self.assertEqual(0, self.execute().exit_code, self.lines)
+        self.assertIn("send NTP to 192.0.2.20 on UDP/123", "\n".join(self.lines))
+
+    def test_unmanaged_adapter(self) -> None:
+        self.stations = "test0:wifi:unmanaged"
+        self.assert_host_error("sudo nmcli device set test0 managed yes")
+
+    def test_no_usb_wifi_adapter(self) -> None:
+        self.stations = "eth0:ethernet:connected"
+        self.assert_host_error("USB passthrough")
+
+    def test_wrong_station_mode(self) -> None:
+        self.mode = "monitor"
+        self.assert_host_error("return test0 to managed station mode")
+
+    def test_no_monitor_support(self) -> None:
+        self.modes = "Supported interface modes:\n\t * managed\n"
+        self.assert_host_error("test0 lacks monitor mode")
+
+    def test_failed_driver_query(self) -> None:
+        self.errors = ["iw dev test0 info"]
+        self.assert_host_error("Check its Linux driver and firmware")
+
     def test_required_setup_fails_before_radio_activity(self) -> None:
         self.env = self.env.split("wifi_ssid=")[0]
         self.assertEqual(2, self.execute().exit_code)
@@ -1804,7 +1927,11 @@ class BenchWorkflowTests(unittest.TestCase):
     def test_unrelated_saved_network_is_preserved(self) -> None:
         self.gateway.fields["wifi_sta_config"] = {"ssid": "other"}
         self.assertEqual(2, self.execute().exit_code)
-        self.assertFalse(self.commands)
+        self.assertEqual(["busybox --list", "nmcli networking", "nmcli radio wifi",
+                          "nmcli -t -e no -f DEVICE,TYPE,STATE device status", "ip -4 route get 192.0.2.10",
+                          "iw dev test0 info", "iw phy phy1 info"], self.commands)
+        self.assertEqual("other", self.gateway.fields["wifi_sta_config"]["ssid"])
+        self.assertFalse(self.gateway.hotspot_calls)
 
     def test_saved_wifi_profile_still_requires_fresh_control(self) -> None:
         self.gateway.fields["wifi_sta_config"] = {"ssid": "Test:AP"}
@@ -1835,6 +1962,13 @@ class BenchWorkflowTests(unittest.TestCase):
         self.aps = f"2422 MHz:{ROUTER}:90:Other\n5200 MHz:02:00:00:00:00:bc:70:Test:AP"
         self.assertEqual(2, self.execute().exit_code)
         self.assertIn("No visible 2.4 GHz", "\n".join(self.lines))
+        self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_failed_access_point_query_preserves_adapter_state(self) -> None:
+        self.errors = ["FREQ,BSSID,SIGNAL,SSID"]
+        self.assertEqual(2, self.execute().exit_code)
+        self.assertIn("Cannot list access points on test0", "\n".join(self.lines))
+        self.assertFalse(any("managed no" in cmd for cmd in self.commands))
         self.assertFalse(self.gateway.hotspot_calls)
 
     def test_multiple_eligible_adapters_require_terminal(self) -> None:

@@ -24,9 +24,18 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, Callable, Iterator, Protocol, TextIO, cast
 
-import requests
-from Crypto.PublicKey import ECC
-from requests.adapters import HTTPAdapter
+try:
+    import requests
+    from Crypto.PublicKey import ECC
+    from requests.adapters import HTTPAdapter
+except ImportError as dependency_error:
+    dependency_error: ImportError
+    if __name__ != "__main__":
+        raise
+    print(f"Python dependency error: {dependency_error}. From cra/303645/tests, run as your regular user:\n"
+          "  .venv/bin/python -m pip install --requirement requirements.txt\n"
+          "Then run sudo .venv/bin/python test_5_6_1_2_c.py")
+    raise SystemExit(2) from dependency_error
 
 import wps_observation
 from lib.config import (
@@ -317,7 +326,8 @@ class TcpdumpNtpCapture:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as error:
             error: subprocess.TimeoutExpired
-            raise ScanError("no NTP client request reached the test host before timeout") from error
+            raise ScanError(f"No NTP client request reached the test host before timeout. Check that the DUT "
+                            f"can reach {self.host_ip} on UDP/123. In a VM use bridged Ethernet.") from error
         if process.returncode != 0:
             raise ScanError(f"tcpdump exited {process.returncode}: {stderr.strip()}")
         port: int = parse_ntp_source_port(stdout, self.dut_ip, self.host_ip)
@@ -1129,10 +1139,24 @@ class InitializedBench:
     def preflight(self) -> str:
         if not self.config.wifi_ssid or not self.config.wifi_password:
             raise InvalidSetup("Set wifi_ssid and wifi_password in .env for the dedicated 2.4 GHz lab network.")
+        self.radio.check_tools()
         scan: FunctionalTest_5_6_1_2_c = self.make_scan(self.config)
+        try:
+            info: NmapInfo = check_nmap(
+                NMAP_MIN_VERSION, runner=scan.logged_runner, find_executable=scan.find_executable,
+                **({"privilege": scan.privilege} if scan.privilege is not None else {}),
+            )
+        except ScanError as error:
+            error: ScanError
+            raise InvalidSetup(f"{error}. On Ubuntu, run sudo apt update and sudo apt install nmap. "
+                               "Check which version is on sudo's PATH with sudo nmap --version.") from error
+        if not info.has_raw_privilege:
+            raise InvalidSetup(f"{RAW_PRIVILEGE_HELP} If already running as root, check whether the Linux "
+                               "environment permits raw sockets.")
         resolved: ResolvedHost = resolve_host(self.config.gw_hostname, resolver=scan.resolver)
         self.log.write("INITIAL ETHERNET RESOLUTION", resolved)
         address: str = resolved.ip
+        stations: list[wps_observation.Station] = self.radio.check_host_network(address)
         self.baseline = self.ethernet(address)
         sta: Any = self.baseline.get(GatewayCfgDesc.WIFI_STA_CONFIG)
         if not isinstance(sta, dict) or sta.get(GatewayCfgDesc.SSID) not in ("", self.config.wifi_ssid):
@@ -1147,15 +1171,9 @@ class InitializedBench:
             self.report("First Wi-Fi connection will save the lab credentials on this gateway. "
                         "They remain saved after Ethernet is restored. Use a dedicated DUT only.")
         self.progress.step("Discovering the dedicated adapter and the lab router")
-        self.radio.discover()
+        self.radio.discover(stations)
         if not sys.stdin.isatty():
             raise InvalidSetup("Run in an interactive terminal to confirm each CONFIGURE press with Enter.")
-        info: NmapInfo = check_nmap(
-            NMAP_MIN_VERSION, runner=scan.logged_runner, find_executable=scan.find_executable,
-            **({"privilege": scan.privilege} if scan.privilege is not None else {}),
-        )
-        if not info.has_raw_privilege:
-            raise InvalidSetup(RAW_PRIVILEGE_HELP)
         return address
 
     def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1469,7 +1487,7 @@ class InitializedBench:
     def run(self) -> RunResult:
         failed: bool = False
         try:
-            self.progress.step("Verifying the initialized Ethernet DUT and its public configuration")
+            self.progress.step("Checking Linux tools, networking and the initialized Ethernet DUT")
             self.ethernet_address = self.preflight()
             self.progress.step("Collecting a fresh gateway WPS positive control")
             self.results["WPS positive control"] = "ERROR"
@@ -1595,6 +1613,9 @@ def interrupt_bench(_signum: int, _frame: FrameType | None) -> None:
 
 
 def main() -> int:
+    if sys.platform != "linux":
+        print("This live test requires Linux. Use an Ubuntu VM with bridged Ethernet and USB Wi-Fi passthrough.")
+        return 2
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
         print("The dedicated Wi-Fi adapter, packet capture and UDP checks require root on Linux. "
               "Run: sudo .venv/bin/python test_5_6_1_2_c.py")

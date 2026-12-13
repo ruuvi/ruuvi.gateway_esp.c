@@ -255,8 +255,21 @@ def _observe_window(station: str, reference: str, interface: str, frequency: int
 
 
 MONITOR: str = "wpsmon0"
+MONITOR_PATH: Path = Path("/sys/class/net", MONITOR)
 HOTSPOT_IP: str = "10.10.0.1"
 FREQUENCIES: tuple[int, ...] = (*range(2412, 2473, 5), 2484)
+UBUNTU_PACKAGES: dict[str, str] = {
+    "nmcli": "network-manager", "iw": "iw", "ip": "iproute2", "stdbuf": "coreutils",
+    "busybox": "busybox-static", "/usr/bin/python3": "python3-minimal",
+    "dumpcap": "wireshark-common", "tshark": "tshark", "nmap": "nmap", "tcpdump": "tcpdump",
+}
+
+
+@dataclass(frozen=True)
+class Station:
+    name: str
+    description: str
+    frequencies: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -414,39 +427,114 @@ class BenchRadio:
                     return index - 1
             self.report("Enter one of the listed numbers.")
 
-    def discover(self, stream: TextIO | None = None) -> None:
+    def check_tools(self) -> None:
+        """Check the executables visible to the runner, including the DHCP hook interpreter."""
+        missing: dict[str, str] = {tool: package for tool, package in UBUNTU_PACKAGES.items()
+                                   if not shutil.which(tool)}
+        if "busybox" not in missing:
+            try:
+                if "udhcpc" not in self.command("busybox", "--list").splitlines():
+                    missing["BusyBox udhcpc applet"] = UBUNTU_PACKAGES["busybox"]
+            except (OSError, subprocess.SubprocessError):
+                missing["working BusyBox with udhcpc"] = UBUNTU_PACKAGES["busybox"]
+        if missing:
+            packages: str = " ".join(sorted(set(missing.values())))
+            raise InvalidSetup(
+                f"Missing or unusable tools: {', '.join(missing)}. On Ubuntu, review and run:\n"
+                f"  sudo apt update\n  sudo apt install {packages}\n"
+                "Then rerun the test. Check sudo's PATH if a tool is already installed."
+            )
+        if MONITOR_PATH.exists():
+            raise InvalidSetup(f"{MONITOR} already exists. Check iw dev and stop the session that owns it. "
+                               "Leave the monitor interface creation to this runner.")
+        # udhcpc executes the temporary lease hook directly, using its shebang.
+        if os.statvfs(tempfile.gettempdir()).f_flag & os.ST_NOEXEC:
+            raise InvalidSetup("The temporary directory is mounted noexec. Set TMPDIR for the sudo invocation "
+                               "to a private, root-owned directory on a filesystem that permits the DHCP hook to run.")
+
+    def check_host_network(self, address: str) -> list[Station]:
+        """Inspect the current network without altering routes, connections or radio settings."""
+        try:
+            if self.command("nmcli", "networking").strip() != "enabled":
+                raise InvalidSetup("NetworkManager networking is off. Run sudo nmcli networking on.")
+            if self.command("nmcli", "radio", "wifi").strip() != "enabled":
+                raise InvalidSetup("Wi-Fi is disabled. Check the hardware radio switch and run sudo nmcli radio wifi on.")
+            devices: str = self.command("nmcli", "-t", "-e", "no", "-f", "DEVICE,TYPE,STATE", "device", "status")
+        except (OSError, subprocess.SubprocessError) as error:
+            error: OSError | subprocess.SubprocessError
+            raise InvalidSetup("Cannot query NetworkManager. Check systemctl status NetworkManager and "
+                               "run sudo systemctl start NetworkManager if it is stopped.") from error
+        stations: dict[str, str] = dict(re.findall(r"(?m)^([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}):wifi:(.*)$", devices))
+        advice: str = ("Connect Ethernet to the lab LAN and check ip -4 addr and gw_hostname. "
+                       "In a VM, bridge the guest adapter to wired Ethernet.")
+        try:
+            route: str = self.command("ip", "-4", "route", "get", address)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise InvalidSetup(f"Cannot find an IPv4 route to {address}. {advice}") from error
+        device: re.Match[str] | None = re.search(r"\bdev (\S+)", route)
+        source: re.Match[str] | None = re.search(r"\bsrc (\S+)", route)
+        if not device or not source or device[1] == "lo" or device[1] in stations or "linkdown" in route.split():
+            raise InvalidSetup(f"Expected a wired IPv4 route to {address}. {advice}")
+        self.evidence.write("HOST LAN ROUTE", {"interface": device[1], "source": source[1], "dut": address})
+        if " via " in route:
+            self.report(f"Route to {address} uses a gateway. Verify the DUT can send NTP to {source[1]} "
+                        "on UDP/123. In a VM use bridged Ethernet.")
+        return self.available_stations(stations)
+
+    def available_stations(self, stations: dict[str, str]) -> list[Station]:
+        candidates: list[Station] = []
+        reasons: list[str] = []
+        name: str
+        state: str
+        for name, state in stations.items():
+            if state != "disconnected":
+                if state == "unmanaged":
+                    reasons.append(f"{name} is unmanaged. For the dedicated adapter, run sudo nmcli device set "
+                                   f"{name} managed yes.")
+                elif state.startswith("connected"):
+                    reasons.append(f"{name} is connected. Disconnect only the spare adapter in NetworkManager.")
+                else:
+                    reasons.append(f"{name} is {state}. Check the driver, firmware and hardware radio switch.")
+                continue
+            try:
+                info: str = self.command("iw", "dev", name, "info")
+                phy: re.Match[str] | None = re.search(r"(?m)^\s*wiphy (\d+)$", info)
+                if not phy or not re.search(r"(?m)^\s*type managed$", info):
+                    reasons.append(f"Check iw dev and return {name} to managed station mode.")
+                    continue
+                modes: str = self.command("iw", "phy", "phy" + phy[1], "info")
+            except (OSError, subprocess.SubprocessError):
+                reasons.append(f"Cannot inspect {name} with iw. Check its Linux driver and firmware.")
+                continue
+            if not re.search(r"(?m)^\s*\* monitor$", modes):
+                reasons.append(f"{name} lacks monitor mode. Use a driver and adapter with monitor support in iw list.")
+                continue
+            address: re.Match[str] | None = re.search(r"(?m)^\s*addr ([0-9a-fA-F:]{17})$", info)
+            label: str = f"{name}  phy{phy[1]}" + (f"  {address[1]}" if address else "")
+            candidates.append(Station(name, label, passive_frequencies(modes)))
+        if not candidates:
+            if not stations:
+                reasons.append("Connect a spare USB adapter, use USB passthrough in a VM and verify the Linux "
+                               "driver and firmware with iw dev.")
+            raise InvalidSetup("No suitable Wi-Fi adapter. Check nmcli device status for wifi disconnected. "
+                               + " ".join(reasons))
+        return candidates
+
+    def discover(self, candidates: list[Station], stream: TextIO | None = None) -> None:
         if stream is None:
             stream = sys.stdin
-        tool: str
-        for tool in ("nmcli", "iw", "ip", "stdbuf", "busybox", "dumpcap", "tshark", "nmap", "tcpdump"):
-            if not shutil.which(tool):
-                raise InvalidSetup(f"Missing required tool: {tool}")
-        if "udhcpc" not in self.command("busybox", "--list").splitlines():
-            raise InvalidSetup("BusyBox must include udhcpc")
-        if Path("/sys/class/net", MONITOR).exists():
-            raise InvalidSetup(f"{MONITOR} already exists. Release it before starting.")
-        devices: str = self.command("nmcli", "-t", "-e", "no", "-f", "DEVICE,TYPE,STATE", "device", "status")
-        candidates: dict[str, tuple[int, ...]] = {}
-        descriptions: list[str] = []
-        name: str
-        for name in re.findall(r"(?m)^([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}):wifi:disconnected$", devices):
-            info: str = self.command("iw", "dev", name, "info")
-            phy: re.Match[str] | None = re.search(r"(?m)^\s*wiphy (\d+)$", info)
-            if not phy or not re.search(r"(?m)^\s*type managed$", info):
-                continue
-            modes: str = self.command("iw", "phy", "phy" + phy[1], "info")
-            if re.search(r"(?m)^\s*\* monitor$", modes):
-                candidates[name] = passive_frequencies(modes)
-                address: re.Match[str] | None = re.search(r"(?m)^\s*addr ([0-9a-fA-F:]{17})$", info)
-                descriptions.append(f"{name}  phy{phy[1]}" + (f"  {address[1]}" if address else ""))
-        if not candidates:
-            raise InvalidSetup("No suitable Wi-Fi adapter. Connect a dedicated monitor-capable adapter "
-                               "and leave it disconnected and managed by NetworkManager.")
-        self.interface = list(candidates)[self.choose("Wi-Fi adapter", descriptions, stream)]
+        descriptions: list[str] = [candidate.description for candidate in candidates]
+        station: Station = candidates[self.choose("Wi-Fi adapter", descriptions, stream)]
+        self.interface = station.name
         self.report(f"Using Wi-Fi adapter {self.interface}.")
         # Terse mode with escaping disabled preserves literal colons inside SSIDs.
-        rows: str = self.command("nmcli", "-t", "-e", "no", "-f", "FREQ,BSSID,SIGNAL,SSID", "device", "wifi",
-                                 "list", "ifname", self.interface, "--rescan", "yes", timeout=35)
+        try:
+            rows: str = self.command("nmcli", "-t", "-e", "no", "-f", "FREQ,BSSID,SIGNAL,SSID", "device", "wifi",
+                                     "list", "ifname", self.interface, "--rescan", "yes", timeout=35)
+        except (OSError, subprocess.SubprocessError) as error:
+            error: OSError | subprocess.SubprocessError
+            raise InvalidSetup(f"Cannot list access points on {self.interface}. Check nmcli device status, "
+                               "the adapter driver and the Wi-Fi radio switch.") from error
         signals: dict[AccessPoint, int] = {}
         row: str
         for row in rows.splitlines():
@@ -455,12 +543,13 @@ class BenchRadio:
                 point: AccessPoint = AccessPoint(mac(match[2]), int(match[1]), match[4])
                 signals[point] = int(match[3])
         if not signals:
-            raise InvalidSetup("No visible 2.4 GHz access point matches wifi_ssid. Check the lab router and .env.")
+            raise InvalidSetup("No visible 2.4 GHz access point matches wifi_ssid. Enable the lab router's "
+                               "2.4 GHz network and set wifi_ssid in .env to its exact name without quotes.")
         points: list[AccessPoint] = list(signals)
         labels: list[str] = [f"{p.bssid}  Channel {p.channel}  {p.frequency} MHz  Signal {signals[p]}%" for p in points]
         self.router = points[self.choose("reference access point", labels, stream)]
         # Fall back to the adapter's default scan if iw did not list the selected channel.
-        enabled: tuple[int, ...] = candidates[self.interface]
+        enabled: tuple[int, ...] = station.frequencies
         self.scan_frequencies = enabled if self.router.frequency in enabled else ()
         self.report(f"Using reference AP {self.router.bssid} on channel {self.router.channel} "
                     f"({self.router.frequency} MHz).")
