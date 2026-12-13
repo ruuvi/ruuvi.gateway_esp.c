@@ -43,30 +43,36 @@ partition.
 
 #### Description
 
-An on-demand Wi-Fi Protected Setup (WPS) client helper sub-service embedded within the internal
-wireless stack. The service is accessible via a network interface but is **not** accessible in the
-standard initialized operational state, requiring explicit user initiation within the setup wizard
-context.
+The ESP32 station acts as a Wi-Fi Protected Setup (WPS) push-button enrollee. It discovers
+and enrols with a local access point over `PhyIntf-WiFi`. During discovery, its 802.11 probe
+requests may include WPS device attributes. See `LogIntf-WiFi-WPS-Client` in
+[IXIT 28](ixit_28-LogIntf.md#id-logintf-wifi-wps-client).
 
 #### Status
 
-Active on-demand (Transient task restricted entirely to the hotspot configuration lifecycle).
+Transient during provisioning. Firmware `v1.17.7` starts WPS automatically at network
+startup when the gateway configuration is empty. The configurator can also request WPS
+during setup.
+
+The Wi-Fi manager disables WPS after successful enrolment and restarts it on failure or
+timeout. A timeout alone does not establish inactivity. While the gateway is waiting for
+automatic WPS setup, it also requests that WPS stop when a station joins the setup hotspot
+or when configuration mode ends.
 
 #### Justification
 
-Provides an alternative, human-error-resistant onboarding option allowing deployment teams to
-quickly pair the gateway with local infrastructure routers without manually inputting complex
-credentials.
+Allows the gateway to join a Wi-Fi network without manual entry of the network passphrase.
 
 #### Allows Configuration (Yes/No)
 
-Yes. Upon a successful push-button pairing cycle, the service automatically captures and writes the
-target station network credentials to the device parameters file.
+Yes. Successful enrolment supplies the network credentials for the gateway's Wi-Fi station
+profile. Discovery alone does not provision the profile.
 
 #### Authentication Mechanism
 
-None. Enforced via out-of-band physical proximity access constraints on the target wireless Access
-Point.
+No inbound gateway login applies to this client. Enrolment requires an access point
+accepting WPS push-button pairing. The gateway can send discovery probes while pairing
+is inactive on the access point.
 
 ---
 
@@ -418,7 +424,7 @@ N/A (Outbound client service loop; downloaded images are verified by RSA-3072-PS
 | Service ID                                | Directionality | Initial Status | Accessible via Network? | Allows Security Config? | Inbound Authentication Hook Reference   |
 |:------------------------------------------|:--------------:|:--------------:|:-----------------------:|:-----------------------:|:----------------------------------------|
 | `SoftServ-Hotspot-Orchestration`          |    Inbound     |   Transient    | Yes (Wireless Local AP) |           Yes           | `AuthMech-Hotspot-Provisioning`         |
-| `SoftServ-WiFi-WPS-Onboarding`            |    Inbound     |   Transient    | Yes (Wireless Local AP) |           Yes           | None (Out-of-Band Physical Proximity)   |
+| `SoftServ-WiFi-WPS-Onboarding`            |    Outbound    |   Transient    | No (local 802.11 only)  |           Yes           | N/A (WPS push-button enrollee)          |
 | `SoftServ-Local-Management-WebUI`         |    Inbound     |    Enabled     |    Yes (LAN Port 80)    |           Yes           | `SecComMech-WebUI-Session`              |
 | `SoftServ-Local-Programmatic-API`         |    Inbound     |    Enabled     |    Yes (LAN Port 80)    |           Yes           | `SecComMech-LAN-Bearer-Authentication`  |
 | `SoftServ-Local-mDNS-Discovery`           |    Inbound     |    Enabled     |   Yes (LAN UDP 5353)    |           No            | None (Discovery Only)                   |
