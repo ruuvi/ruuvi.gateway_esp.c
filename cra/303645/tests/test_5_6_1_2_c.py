@@ -737,12 +737,19 @@ class FunctionalTest_5_6_1_2_c:
         http: PortObservation | None = next(
             (item for item in result.observations if item.port == 80 and item.state == "open"), None,
         )
-        http_ok: bool = 80 in declared and http is not None and http.service == "http"
-        self.outcomes["documented HTTP listener"] = (
-            "PASS" if http_ok else "FAIL" if http is not None or 80 in result.closed_ports else "ERROR"
-        )
-        self.evidence.write("ASSERTION", AssertionEvidence("80/tcp is open and HTTP-fingerprinted",
-                            self.outcomes["documented HTTP listener"], http))
+        outcome: str
+        if http is None:
+            outcome = "FAIL" if 80 in result.closed_ports else "ERROR"
+        elif http.service_method != "probed":
+            outcome = "ERROR"
+            self.coverage_details["documented HTTP listener"] = (
+                f"TCP/80 is open but HTTP is unverified (method={http.service_method or 'missing'}, expected probed)."
+            )
+        else:
+            outcome = "PASS" if 80 in declared and http.service == "http" else "FAIL"
+        self.outcomes["documented HTTP listener"] = outcome
+        self.evidence.write("ASSERTION", AssertionEvidence("80/tcp is open and identified as HTTP by a probe",
+                                                            outcome, http))
 
     def _compare_tcp(self, ip: str, info: NmapInfo, result: ScanResult) -> None:
         declared: frozenset[int] = frozenset(

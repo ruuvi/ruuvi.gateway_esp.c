@@ -106,6 +106,7 @@ class FakeNmap:
         self.incomplete_udp: bool = False
         self.version: str = "Nmap version 7.95 ( https://nmap.org )"
         self.http_service: str = "http"
+        self.http_methods: dict[str, str | None] = {}
         self.unstable_tcp: bool = False
         self.failed_confirmation: tuple[str, int] | None = None
         self.udp_xml_layout: str = "compact_closed"
@@ -157,9 +158,13 @@ class FakeNmap:
             elif state != "closed":
                 ambiguous[port] = state
         remaining: set[int] = ports - open_ports - ambiguous.keys()
+        method: str | None = self.http_methods.get(command[-1], "probed")
+        attribute: str = f' method="{method}"' if method is not None else ""
+        http: str = f'<service name="{self.http_service}"{attribute}/>'
+        unknown: str = '<service name="unknown"/>'
         explicit: str = "".join(
             f'<port protocol="{protocol}" portid="{port}"><state state="open" reason="response"/>'
-            f'<service name="{self.http_service if protocol == "tcp" and port == 80 else "unknown"}"/></port>'
+            f'{http if protocol == "tcp" and port == 80 else unknown}</port>'
             for port in sorted(open_ports)
         )
         explicit += "".join(
@@ -905,6 +910,27 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
         self.assertIn('"result": "FAIL"', self.evidence())
         self.assertEqual("PASS", result.outcomes["NTP configuration restoration"])
         self.assertEqual("time.google.com", self.gateway.fields["ntp_server1"])
+
+    def test_table_only_http_name_is_unverified(self) -> None:
+        self.nmap.http_methods["192.0.2.10"] = "table"
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual("ERROR", result.outcomes["documented HTTP listener"])
+        self.assertEqual("PASS", result.outcomes["TCP coverage"])
+        self.assertIn("method=table", "\n".join(self.lines))
+
+    def test_http_name_without_method_is_unverified(self) -> None:
+        self.nmap.http_methods["192.0.2.10"] = None
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual("ERROR", result.outcomes["documented HTTP listener"])
+        self.assertIn("method=missing", self.evidence())
+
+    def test_probed_non_http_service_fails(self) -> None:
+        self.nmap.http_service = "ssh"
+        result: RunResult = self.execute()
+        self.assertEqual(("FAIL", 1), (result.verdict, result.exit_code))
+        self.assertEqual("FAIL", result.outcomes["documented HTTP listener"])
 
     def test_filtered_http_is_error_without_missing_listener_failure(self) -> None:
         self.nmap.http_filtered = True
@@ -2612,6 +2638,16 @@ class BenchWorkflowTests(unittest.TestCase):
         self.assertIn("62922/udp is listed as closed|filtered", output)
         self.assertNotIn("undocumented listener FAIL", output)
         self.assertTrue(all(not states for states in self.nmap.port_history.values()))
+
+    def test_wifi_recheck_table_guess_cannot_confirm_http(self) -> None:
+        self.nmap.port_history["192.0.2.12", "tcp", 80] = ["filtered", "open"]
+        self.nmap.http_methods["192.0.2.12"] = "table"
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual("PASS", result.outcomes["Ethernet documented HTTP listener"])
+        self.assertEqual("PASS", result.outcomes["Wi-Fi TCP coverage"])
+        self.assertEqual("ERROR", result.outcomes["Wi-Fi documented HTTP listener"])
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
 
     def test_wifi_recheck_requires_http_fingerprint_and_confirms_new_listeners(self) -> None:
         self.nmap.port_history = {

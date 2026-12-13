@@ -409,7 +409,8 @@ earlier confirmed findings and still requires NTP and Ethernet recovery.
 
 Build the expected model from IXIT 28 (with IXIT 15 as physical context) in code, then compare:
 
-1. **TCP open set == `{80}`**, HTTP-fingerprinted → PASS contribution.
+1. **TCP open set == `{80}`** and Nmap identifies HTTP with `name="http" method="probed"`
+   → PASS contribution. Apply the same rule to Wi-Fi rechecks.
 2. **No undeclared confirmed-open TCP port** (explicitly assert no SSH/Telnet/diagnostic) → else
    FAIL finding.
 3. **No undeclared confirmed-open UDP port** among scanned ports → else FAIL finding.
@@ -848,7 +849,8 @@ clock. No real `nmap`/DNS/mDNS calls. Cover at least:
 - an mDNS responder confirmed on 5353 (declared) → PASS contribution;
 - mDNS absent with 5353/udp explicitly closed → FAIL/exit 1; indeterminate or contradictory evidence
   without a direct answer → ERROR/exit 2;
-- absence of port 80 → FAIL/exit 1;
+- closed TCP/80 or a probe identifying a different service → FAIL/exit 1;
+- an HTTP port-table guess or missing service method, including on a Wi-Fi recheck → ERROR/exit 2;
 - missing/old `nmap`, missing UDP privilege → ERROR/exit 2;
 - unresolvable hostname → ERROR/exit 2;
 - UDP host-timeout/incomplete → ERROR/exit 2 (not PASS);
@@ -930,9 +932,10 @@ backups, manifests, and coverage output out of commits.
 
 ### Reporting failures and indeterminate HTTP observations
 
-An indeterminate (for example, filtered) TCP/80 observation is ERROR for the documented HTTP
-listener, rather than an assertion that it is missing. Confirmed closed TCP/80 or an open port
-without an HTTP fingerprint remains FAIL.
+A filtered TCP/80 or an open port without a probe-confirmed service is **ERROR** for
+the documented HTTP listener. A port-table guess can label TCP/80 as HTTP solely
+because of its port number. A confirmed closed port or a probe identifying a
+non-HTTP service is **FAIL**.
 
 A failed progress callback or evidence write aborts ordinary acquisition and makes the overall
 result ERROR. Mandatory NTP restoration still authenticates, sends the scoped restoration POST,
