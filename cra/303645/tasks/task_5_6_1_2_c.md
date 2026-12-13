@@ -8,12 +8,12 @@ and an on-link ARP/neighbor entry or equivalent trusted context; do not filter f
 
 ## Current implementation contract
 
-Read the [automation assessment](../Functional_Test_Automation_Assessment.md),
+Read the [automation definitions](../Functional_Test_Automation_Assessment.md#status-vocabulary-and-legend),
 [test README](../tests/README.md), [CRA test rules](../tests/AGENTS.md), and
-[shared-library API](../tests/lib/README.md) before implementing this task. The assessment
-classifies this unit as AUTO; that is feasibility, not an implemented test or a recorded live
-verdict. The runner and paired implementation suite named below are implemented; their offline
-tests verify automation behavior, while live execution remains necessary for functional evidence.
+[shared-library API](../tests/lib/README.md) before implementing this task. Unit c uses a
+**HYBRID** workflow. The operator opens the setup hotspot when prompted, and the runner
+collects evidence and determines the verdicts. Offline tests verify the runner's behavior.
+Functional evidence requires a live DUT.
 
 - Use Python 3.8 and explicit, accurate annotations for every variable, parameter, return value,
   constant, attribute, fixture, and local binding. Follow the rules for loop, unpacking, context,
@@ -182,11 +182,12 @@ case 5.6-1-2, **Test Unit c** (line 72) calls for comprehensive port scanning
 TCP/80 (`LogIntf-HTTP-Server`) and UDP/5353 (`LogIntf-mDNS-Responder`); no SSH, Telnet, or
 diagnostic listener is expected.
 
-The [automation-feasibility assessment](../Functional_Test_Automation_Assessment.md) classifies this
-unit **AUTO**: full-range scanning and comparison to IXIT 28 are scriptable, with outbound traffic
-correlation needed to identify the dynamic SNTP source port. Implement it as an objective
-scan and comparison. The operator selects equipment when several candidates match and
-confirms each CONFIGURE press with Enter. The observations determine the verdicts.
+Unit c is **HYBRID** because the WPS positive control, Wi-Fi setup and Ethernet recovery
+require operator assistance. At each [setup prompt](#operator-sequence-and-recovery),
+the operator briefly presses **CONFIGURE** if the hotspot is closed, then confirms with
+**Enter**. The operator also selects equipment if several candidates match. The runner
+compares the full-range scans with IXIT 28, identifies the dynamic SNTP source port from
+outbound traffic and evaluates WPS separately from the LAN checks.
 
 ### Expected network-surface model (initialized, non-hotspot state)
 
@@ -819,13 +820,12 @@ clock. No real `nmap`/DNS/mDNS calls. Cover at least:
   radios).
 - Firmware: [`docs/http_api.md`](../../../docs/http_api.md);
   [`main/main_loop.c` `start_mdns()`](../../../main/main_loop.c#L485) (mDNS responder on UDP 5353).
-- Automation classification:
-  [`Functional_Test_Automation_Assessment.md`](../Functional_Test_Automation_Assessment.md) (5.6-1-2
-  c — AUTO).
+- The [automation assessment for 5.6-1-2 c][unit-c-automation] classifies the unit as **HYBRID**.
 - Contract & patterns: [`task_5_5_5_2_b.md`](task_5_5_5_2_b.md) (shared helper),
   [`task_5_1_5_2_b.md`][brute-force-task], [`task_5_1_1_2_b.md`][password-task],
   [`cra/303645/tests/lib`](../tests/lib/README.md).
 
+[unit-c-automation]: https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/1076365dbbbe775a1e3b4315eaa98c006611fcb7/cra/303645/Functional_Test_Automation_Assessment.md#L457
 [brute-force-task]: https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/20ce697172eaac80f0457b42d2b381cde6a8de60/cra/303645/tasks/task_5_1_5_2_b.md
 [password-task]: https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/75125cdec60fb5106a625a50a7eaab5a0e15e167/cra/303645/tasks/task_5_1_1_2_b.md
 
