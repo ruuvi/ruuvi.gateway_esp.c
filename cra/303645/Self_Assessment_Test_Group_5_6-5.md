@@ -33,8 +33,13 @@ description and justification (`a`).
 | **`SoftServ-Centralized-Remote-Config`**      |  **Disabled**  | Outbound periodic polling for remote enterprise configuration manifests.                                                    | **Minimized Surface.** Optional enterprise feature; disabled by default until explicitly enabled by user.                                         |   **PASS**   |
 | **`SoftServ-Telemetry-Relay-CustomHTTP`**     |  **Disabled**  | Outbound HTTP/HTTPS data posting to custom third-party URLs.                                                                | **Minimized Surface.** Optional data routing path; disabled by default until explicitly configured.                                               |   **PASS**   |
 | **`SoftServ-Telemetry-Relay-MQTT`**           |  **Disabled**  | Long-lived MQTT/MQTTS/WS/WSS telemetry streaming to custom brokers.                                                         | **Minimized Surface.** Optional streaming protocol; disabled by default until explicitly configured.                                              |   **PASS**   |
-| **`SoftServ-Hotspot-Orchestration`**          | **Transient**  | Local AP, DNS redirection, and DHCP server for setup captive portal.                                                        | **Minimized Surface.** Active strictly during unconfigured initial setup; shuts down after setup or timeout.                                      |   **PASS**   |
-| **`SoftServ-WiFi-WPS-Onboarding`**            | **Transient**  | Wi-Fi Protected Setup (WPS) client helper sub-service.                                                                      | **Minimized Surface.** Active strictly during user-initiated push-button pairing windows.                                                         |   **PASS**   |
+| **`SoftServ-Hotspot-Orchestration`** | **Transient** | Local AP, DNS redirection and DHCP for the setup portal. | **Minimized Surface.** Available during initial setup or when CONFIGURE reopens setup. The hotspot closes after setup or timeout. | **PASS** |
+| **`SoftServ-WiFi-WPS-Onboarding`** | **Transient** | Wi-Fi Protected Setup (WPS) enrollee for provisioning. | **Minimized Surface.** Firmware `v1.17.7` can start WPS automatically with an empty configuration or on request during setup. | **PASS** |
+
+The [5.6-1-2 Unit C observations](Self_Assessment_Test_Group_5_6-1.md#wps-observation-and-scope)
+illustrate the distinction between setup and initialized operation. The monitor detected
+gateway enrollee probes during the positive control and none during the two initialized
+windows on 2422 MHz. This conceptual assessment retains its original scope.
 
 **Assessment Justification**: Every software service enabled by default in `IXIT 13-SoftServ` is
 directly required for primary device operation, local management, core network infrastructure, or

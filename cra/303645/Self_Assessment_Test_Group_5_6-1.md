@@ -2,9 +2,9 @@
 
 Provision 5.6-1 — Status: **M F (p)**. Related IXIT: `IXIT 15-PhyIntf`, `IXIT 28-LogIntf`.
 
-**Evidence status**: All 12 checks in the 2026-12-11 Unit C run passed on the tested IPv4
-Ethernet LAN. WPS inactivity remains unverified because the scan could not observe 802.11
-management frames. The prior physical-interface results are carried forward.
+**Evidence status**: Unit C passed on 2026-12-13 over IPv4 on Ethernet and Wi-Fi. A separate
+802.11 capture verified the absence of gateway WPS enrollee probes during both initialized
+observations on channel 3. The earlier interface-status and physical-inspection results still apply.
 
 ---
 
@@ -50,8 +50,9 @@ has a valid operational justification for being enabled.
 | **`LogIntf-Time-NTP-Client`**            | WAN / server UDP Port 123; dynamic local source 49152-65535 | Enabled                         | **Valid Justification.** Required to synchronize system wall-clock time for valid TLS certificate validation. The local source port may change after reboot or SNTP restart.                         |   **PASS**   |
 | **`LogIntf-Network-DHCP-Client`**        | Local LAN / UDP Ports 67, 68                                | Enabled                         | **Valid Justification.** Essential network client to dynamically obtain IP address assignments from local gateways.                                                                                  |   **PASS**   |
 | **`LogIntf-Network-DNS-Client`**         | Local LAN / UDP Port 53                                     | Enabled                         | **Valid Justification.** Essential network client to resolve domain names for telemetry endpoints and update servers.                                                                                |   **PASS**   |
-| **`LogIntf-Hotspot-DHCP-Server`**        | Local Wireless AP / UDP Ports 67, 68                        | Transient (On-Demand)           | **Valid Justification.** Transient setup AP DHCP server; automatically terminates upon connection or 1-hour timeout.                                                                                 |   **PASS**   |
+| **`LogIntf-Hotspot-DHCP-Server`**        | Local Wireless AP / UDP Ports 67, 68                        | Transient (On-Demand)           | **Valid Justification.** Assigns addresses to setup clients while the hotspot is active.                                                                                                          |   **PASS**   |
 | **`LogIntf-Hotspot-DNS-Server`**         | Local Wireless AP / UDP Port 53                             | Transient (On-Demand)           | **Valid Justification.** Transient setup AP DNS server for captive portal redirection; automatically terminates upon setup completion.                                                               |   **PASS**   |
+| **`LogIntf-WiFi-WPS-Client`** | Local 802.11 management frames | Transient during provisioning | **Valid Justification.** The ESP32 enrollee supports Wi-Fi setup. It can start automatically with an empty configuration or on request during setup. | **PASS** |
 | **`LogIntf-Custom-HTTP-Telemetry`**      | Network Path                                                | Disabled                        | **Minimized Attack Surface.** Disabled by default; active strictly when configured by administrator.                                                                                                 |   **PASS**   |
 | **`LogIntf-Custom-Stream-Telemetry`**    | Network Path                                                | Disabled                        | **Minimized Attack Surface.** Disabled by default; active strictly when custom MQTT/WS profiles are provisioned.                                                                                     |   **PASS**   |
 
@@ -70,39 +71,68 @@ DUT.
 
 ### Test Units Functional Assessment Matrix
 
-On 2026-12-11 from 17:48 to 18:03 UTC, the
-[Unit C runner at `87c3c092`](https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/87c3c0925248dc59cb6a6001237914dd9208bb62/cra/303645/tests/test_5_6_1_2_c.py)
-checked the [IXIT 28 inventory](ixit_28-LogIntf.md) on a Ruuvi Gateway running firmware
-`v1.17.7` (nRF52 `v2.0.0`). The DUT used Ethernet with factory-default LAN authentication
-and the provisioning hotspot inactive. The scans covered IPv4 ports 1–65535 for TCP and UDP.
+The [Unit C runner at `13d49fb7`](https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/13d49fb7e590c7c6273c16787ed75a3da6411ef7/cra/303645/tests/test_5_6_1_2_c.py)
+checked a Ruuvi Gateway running firmware `v1.17.7` (nRF52 `v2.0.0`) on 2026-12-13 from
+15:49 to 16:46 UTC. All 28 steps completed in 57 min 39 s and all 32 recorded outcomes
+passed. The runner checked the [IXIT 28 inventory](https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/7138d16ea231b81c17885fa2cc5b06fe97f0ba96/cra/303645/ixit_28-LogIntf.md)
+with factory-default LAN authentication and the setup hotspot closed in both initialized states.
 
-* **TCP and mDNS.** Only TCP/80 (HTTP) and UDP/5353 (mDNS) responded. A direct DNS-SD query
-  returned a PTR record for `_http._tcp.local`. No undocumented listener responded.
-* **SNTP.** UDP/55298 was the sole port classified as `closed|filtered`. A captured outbound
-  request from that port to server UDP/123 identified the gateway's SNTP client. This agrees
-  with the separate [5.5-5 Unit B run](Self_Assessment_Test_Group_5_5-5.md), which observed
-  the same listeners and a different SNTP source port (UDP/55296).
-* **Configuration.** The hotspot DHCP/DNS server and disabled custom-telemetry checks passed.
-  After restoring the original NTP settings, the runner verified the full configuration
-  against its pre-test baseline.
-* **WPS coverage.** The runner recorded `LogIntf-WiFi-WPS-Client` as **NOT OBSERVED / OUT OF
-  SCOPE**. The Ethernet TCP/UDP scan could not observe transient 802.11 management frames.
-  WPS inactivity remains unverified, including while the hotspot was inactive.
+#### IPv4 listener checks
 
-All 12 final checks returned **PASS**. The local evidence log is
-`test_5_6_1_2_c_20261211T174855.568410Z.log`
+On each transport the runner checked TCP and UDP ports 1–65535. Only HTTP on TCP/80 and
+mDNS on UDP/5353 responded as listeners. A direct DNS-SD query confirmed `_http._tcp.local`.
+The first Wi-Fi TCP recheck resolved all 125 initially indeterminate ports. On each transport
+a captured outbound request to UDP/123 identified the remaining `closed|filtered` port as
+the SNTP client source. The separate [5.5-5 Unit B run](Self_Assessment_Test_Group_5_5-5.md)
+observed another source port, UDP/55296.
+
+| Initialized state | SNTP source | LAN | WPS enrollee probes | Reference beacons | Longest beacon gap | WPS |
+|:------------------|:------------|:---:|--------------------:|------------------:|-------------------:|:---:|
+| Ethernet | UDP/55345 | **PASS** | 0 | 1,105 | 0.871 s | **PASS** |
+| Wi-Fi station | UDP/55348 | **PASS** | 0 | 1,001 | 1.973 s | **PASS** |
+
+The hotspot DHCP/DNS and disabled custom-telemetry checks passed. The runner restored and
+verified the original NTP settings after each transport, then verified authenticated Ethernet
+access and the original public configuration. The lab Wi-Fi profile was already saved.
+Returning to Ethernet retains the station profile.
+
+#### WPS observation and scope
+
+During setup the runner requested WPS on the gateway while router WPS stayed inactive.
+In six seconds the monitor captured 9 enrollee probes from the gateway station and 42
+reference beacons. This positive control demonstrated that the monitor could detect the
+gateway's WPS discovery traffic.
+
+Both 120-second observations on channel 3 (2422 MHz) passed on the first attempt. The
+monitor reported zero drops and no ambiguous frames. The maximum reference beacon gap
+stayed below the 3 s limit in both windows, including their boundaries. These results cover
+the two initialized intervals on that channel. They do not establish inactivity on other
+channels, during provisioning or outside those intervals.
+
+The [runner PR](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1685) summarizes the private
+run log `test_5_6_1_2_c_20261213T154900.760704Z.log`. The log records these SHA-256
+digests for the initialized captures.
+
+| Capture | SHA-256 |
+|:--------|:--------|
+| Ethernet | `1c3262ed4a1e4fd1648cbac7c8b9289e8019e6eb1a01fd0d5ed24fce295ae28d` |
+| Wi-Fi station | `d6b23bd75914b8968d08ed7bde073e465ef2c5bcb44132a5f8f1fdcbf11072e5` |
+
+The earlier [Ethernet-only run at `87c3c092`](https://github.com/ruuvi/ruuvi.gateway_esp.c/blob/87c3c0925248dc59cb6a6001237914dd9208bb62/cra/303645/tests/test_5_6_1_2_c.py)
+on 2026-12-11 passed its 12 checks and identified UDP/55298 as the SNTP source. It supplied
+no radio evidence. Its local log is `test_5_6_1_2_c_20261211T174855.568410Z.log`
 (SHA-256 `313e08c8ea6f39947a956e0174fee1d90b81b886e1fc0aea045ef9ed5f92e276`).
-The [runner PR](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1685) also records the result.
+
+#### Functional results by unit
 
 | Test Unit / Verification Focus               | Assessment Methodology & Evidence Basis                                                            | Retained Observations / Live-DUT Results                                                                                                                                                                  | Unit Verdict |
 |:---------------------------------------------|:---------------------------------------------------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:------------:|
 | **Unit a: Interface Status Matching**        | Protocol testing and network interface state checks during startup, setup, and operational phases. | Interface statuses match IXIT declarations. ESP32 BLE emits no advertisements; nRF52 SWD pins do not respond to debug probes post-boot.                                                                              |   **PASS**   |
 | **Unit b: Undocumented Physical Interfaces** | Hardware disassembly, PCB trace inspection, and RF spectrum analyzer sweeps (2.4 GHz).             | Physical inspection confirms mainboard trace mapping matches `IXIT 15-PhyIntf`. RF sweeps detect only expected Wi-Fi and passive BLE signals.                                                                        |   **PASS**   |
-| **Unit c: Undocumented Logical Interfaces** | Full-range IPv4 TCP/UDP scans, direct DNS-SD query, and outbound SNTP capture on Ethernet. | HTTP and mDNS matched IXIT 28. The capture identified the SNTP client port. WPS management traffic was outside the scan. | **PASS** (tested LAN) |
+| **Unit c: Undocumented Logical Interfaces** | IPv4 TCP/UDP checks, DNS-SD, SNTP correlation and separate 802.11 captures. | Only documented listeners responded on Ethernet and Wi-Fi. Neither initialized window contained a gateway WPS enrollee probe. | **PASS** |
 
-**Functional verdict**: Units a and b retain their prior PASS results. Unit c passed for
-the tested IPv4 Ethernet LAN. A verdict covering all logical interfaces remains **PENDING**
-until independent 802.11 evidence establishes the WPS client's state.
+**Functional verdict**: **PASS**. Units a and b retain their prior results. Unit c passed
+on both tested transports within the radio observation scope above.
 
 ---
 
@@ -113,7 +143,7 @@ until independent 802.11 evidence establishes the WPS client's state.
 | **5.6-1-1 Unit a**    | Justification of Physical Interfaces   | All enabled physical/air interfaces have valid functional justifications; unused macros are disabled.                            |   **PASS**   |
 | **5.6-1-1 Unit b**    | Justification of Logical Interfaces    | HTTP management, mDNS discovery, transient setup services, and outbound clients have source-derived operational justifications.  |   **PASS**   |
 | **5.6-1-2 Units a-b** | Interface Status / Physical Inspection | Prior interface-status and physical-inspection results retained; no new mDNS/SNTP functional coverage asserted.                  |   **PASS**   |
-| **5.6-1-2 Unit c** | Logical Interface Scanning | The observed HTTP and mDNS listeners and outbound SNTP client matched IXIT 28. WPS inactivity remains unverified. | **PASS** (tested LAN) |
+| **5.6-1-2 Unit c** | Logical interface checks | HTTP, mDNS and the outbound SNTP client matched IXIT 28 on both transports. Both WPS observations passed on 2422 MHz. | **PASS** |
 
 ---
 
@@ -124,8 +154,8 @@ The conceptual assessment supports the operational justifications required by Ma
 physical interfaces (`PhyIntf-Ethernet`, `PhyIntf-WiFi`, `PhyIntf-BLE-nRF52`, `PhyIntf-USB`) and
 logical interfaces (`IXIT 28-LogIntf`) have valid functional justifications. Unnecessary
 interfaces—such as the ESP32 BLE radio macro and post-boot SWD debug pads—are completely disabled.
-The earlier physical-interface findings still apply. The new scan confirms the documented
-listeners for the tested IPv4 Ethernet configuration.
+The 2026-12-13 run confirmed the documented listeners and transient WPS behavior in the
+tested Ethernet and Wi-Fi configurations.
 
-**Group Verdict**: **PENDING** for complete logical-interface coverage. The Ethernet checks
-passed. Verification of WPS inactivity requires separate evidence from 802.11 management traffic.
+**Group Verdict**: **PASS** based on the conceptual assessment, the retained results for
+functional Units a and b, and the scoped LAN and WPS evidence for Unit c.
