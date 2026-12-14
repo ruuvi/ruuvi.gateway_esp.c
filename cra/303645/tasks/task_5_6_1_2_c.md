@@ -378,16 +378,20 @@ On Wi-Fi the runner requests individual port results for TCP as well as UDP. If 
 reports only a count for some filtered ports, those ports remain unresolved. The runner
 never guesses their numbers from mixed groups of omitted ports.
 
-During the Wi-Fi pass the runner automatically rechecks up to 512 identified ambiguous
-ports per protocol in a batch. It skips larger batches to avoid repeating a broad scan.
-The first round covers filtered TCP ports and UDP ports marked `filtered`, `open|filtered`
-or `closed|filtered`. It excludes the captured SNTP source and any mDNS port already
-resolved by a direct answer. A second round covers only ports still unresolved after
-the first. Each round uses the same Wi-Fi delay, a 120 s host timeout, one Nmap retry
-and a 30 s allowance for subprocess completion. UDP rechecks omit service detection
-and use normal ICMP rate-limit handling. These rounds need no operator input.
+On both Ethernet and Wi-Fi, the runner automatically rechecks identified filtered
+TCP ports on the verified gateway. Only Wi-Fi also rechecks UDP ports marked
+`filtered`, `open|filtered` or `closed|filtered`, excluding the captured SNTP source
+and any mDNS port already resolved by a direct answer.
+
+The runner skips batches larger than 512 ports per protocol. A second round covers
+only ports still unresolved after the first. Each round uses the current transport's
+scan delay, a 120 s host timeout, one Nmap retry and a 30 s allowance for subprocess
+completion. UDP rechecks omit service detection and use normal ICMP rate-limit
+handling. These rounds need no operator input.
 
 Keep the full scan, each recheck, remaining port numbers and final counts in the log.
+The console shows up to eight known port numbers for each recheck and any unresolved
+TCP coverage error. A count without individual port numbers remains an error.
 Only a definite closed or open observation resolves an ambiguous result. An unexpected
 open port still requires independent confirmation before FAIL, including when a recheck
 first detects it. TCP/80 still requires HTTP identification, and mDNS still requires
@@ -410,7 +414,7 @@ earlier confirmed findings and still requires NTP and Ethernet recovery.
 Build the expected model from IXIT 28 (with IXIT 15 as physical context) in code, then compare:
 
 1. **TCP open set == `{80}`** and Nmap identifies HTTP with `name="http" method="probed"`
-   → PASS contribution. Apply the same rule to Wi-Fi rechecks.
+   → PASS contribution. Apply the same rule to TCP rechecks on both transports.
 2. **No undeclared confirmed-open TCP port** (explicitly assert no SSH/Telnet/diagnostic) → else
    FAIL finding.
 3. **No undeclared confirmed-open UDP port** among scanned ports → else FAIL finding.
@@ -750,6 +754,9 @@ without a retry.
   not bypass the LAN acquisition or NTP restoration for that transport.
 - The log records separate Ethernet and Wi-Fi LAN and WPS results. A missing required check
   prevents overall PASS. Errors take precedence over failures and preserve earlier findings.
+- If Ethernet LAN ends in ERROR, the runner skips the Wi-Fi transition. The Ethernet
+  WPS result stands on its own. The combined WPS verdict is ERROR because the required
+  Wi-Fi observation is missing.
 - If a completed scan leaves coverage uncertain, the console reports the filtered TCP count
   or the unresolved UDP counts after rechecks and whether the captured SNTP source appears in the
   `closed|filtered` list. These results indicate incomplete evidence. Only a confirmed
@@ -810,7 +817,7 @@ described above.
 8. Deterministic mDNS probe (UDP 5353) and transient hotspot-server disablement probes; record
    results.
 9. Compare the results with IXIT 28 and IXIT 15, including transient interface disablement.
-   Apply the [Wi-Fi rechecks](#retries-and-stability) within each protocol's comparison.
+   Apply the [bounded rechecks](#retries-and-stability) within each protocol's comparison.
    Require the captured source port to be the only unresolved UDP port.
 10. Restore the original `ntp_server1` even after failed capture or scan; verify the full final
     configuration. After both passes restore Ethernet, aggregate results and print the overall verdict.
@@ -838,7 +845,8 @@ clock. No real `nmap`/DNS/mDNS calls. Cover at least:
 
 - production constants (port ranges, `--host-timeout`, `--max-retries`, min `nmap` version);
 - per-phase progress and ETA on both transports, including delayed estimates and log mirroring;
-- Wi-Fi pacing, batch membership, shrinking second rounds, unlisted and excessive ambiguity,
+- Ethernet and Wi-Fi TCP rechecks, Wi-Fi UDP rechecks, batch membership, shrinking second rounds,
+  transport-specific pacing, unlisted and excessive ambiguity,
   persistent loss, newly confirmed listeners and recovery after a recheck timeout;
 - clean PASS: TCP open == `{80}` HTTP, direct mDNS answer on 5353, no undeclared confirmed-open UDP,
   and transient/disabled interfaces inactive → PASS/exit 0;

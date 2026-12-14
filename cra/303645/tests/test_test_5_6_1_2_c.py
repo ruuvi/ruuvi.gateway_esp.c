@@ -938,7 +938,7 @@ class NetworkInterfaceRunnerTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 2)
         self.assertEqual(result.outcomes["documented HTTP listener"], "ERROR")
         self.assertEqual(result.outcomes["TCP coverage"], "ERROR")
-        self.assertIn("1 filtered TCP port.", "\n".join(self.lines))
+        self.assertIn("1 filtered TCP port (80).", "\n".join(self.lines))
         self.assertNotIn('"result": "FAIL"', self.evidence())
 
     def assert_restored_after_reporting_error(self, result: RunResult, baseline: dict[str, Any]) -> None:
@@ -2584,6 +2584,74 @@ class BenchWorkflowTests(unittest.TestCase):
         self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
         self.assertTrue(self.gateway.fields["use_eth"])
 
+    def test_ethernet_single_filtered_port_resolves_before_wifi(self) -> None:
+        self.nmap.port_history["192.0.2.10", "tcp", 12345] = ["filtered", "closed"]
+        result: RunResult = self.execute()
+        self.assertEqual(("PASS", 0), (result.verdict, result.exit_code), self.lines)
+        self.assertEqual("PASS", result.outcomes["Ethernet TCP coverage"])
+        self.assertEqual("PASS", result.outcomes["Wi-Fi LAN"])
+        self.assertEqual("PASS", result.outcomes["WPS"])
+        self.assertEqual(28, sum(line.startswith("[Step ") for line in self.lines))
+        targeted: list[tuple[str, ...]] = [cmd for cmd in self.nmap.calls if "-p" in cmd and "1-65535" not in cmd]
+        self.assertEqual(1, len(targeted))
+        retry: tuple[str, ...] = targeted[0]
+        self.assertEqual("192.0.2.10", retry[-1])
+        self.assertIn("-sT", retry)
+        self.assertEqual("12345", retry[retry.index("-p") + 1])
+        self.assertEqual("5ms", retry[retry.index("--scan-delay") + 1])
+        self.assertEqual("120s", retry[retry.index("--host-timeout") + 1])
+        self.assertIn("Ethernet TCP recheck 1/2 for 1 unresolved port (12345).", self.lines)
+        evidence: str = next((self.root / "logs").glob("*.log")).read_text(encoding="utf-8")
+        self.assertIn("Ethernet TCP recheck 1/2 REMAINING: []", evidence)
+        self.assertIn('"independently_resolved": [12345]', evidence)
+
+    def test_persistent_ethernet_filter_reports_port_and_skips_wifi(self) -> None:
+        self.nmap.port_history["192.0.2.10", "tcp", 12345] = ["filtered"] * 3
+        self.nmap.port_history["192.0.2.10", "tcp", 12346] = ["filtered", "closed"]
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual(["1-65535", "12345,12346", "12345", "1-65535"],
+                         [cmd[cmd.index("-p") + 1] for cmd in self.nmap.calls if "-p" in cmd])
+        self.assertEqual("ERROR", result.outcomes["Ethernet TCP coverage"])
+        self.assertEqual("PASS", result.outcomes["Ethernet WPS"])
+        self.assertEqual("PASS", result.outcomes["Ethernet NTP configuration restoration"])
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+        self.assertEqual("NOT RUN", result.outcomes["Wi-Fi LAN"])
+        self.assertEqual("NOT RUN", result.outcomes["Wi-Fi WPS"])
+        self.assertEqual("ERROR", result.outcomes["WPS"])
+        self.assertEqual(1, self.terminal.readline.call_count)
+        output: str = "\n".join(self.lines)
+        self.assertIn("1 filtered TCP port (12345).", output)
+        self.assertIn("Skipping Wi-Fi", output)
+        self.assertNotIn("undocumented listener FAIL", output)
+        evidence: str = next((self.root / "logs").glob("*.log")).read_text(encoding="utf-8")
+        self.assertIn('"unresolved_filtered": [12345]', evidence)
+
+    def test_ethernet_recheck_requires_probed_http(self) -> None:
+        self.nmap.port_history["192.0.2.10", "tcp", 80] = ["filtered", "open"]
+        self.nmap.http_methods["192.0.2.10"] = "table"
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual("PASS", result.outcomes["Ethernet TCP coverage"])
+        self.assertEqual("ERROR", result.outcomes["Ethernet documented HTTP listener"])
+        self.assertIn("method=table", "\n".join(self.lines))
+
+    def test_ethernet_recheck_confirms_new_listener_before_failure(self) -> None:
+        self.nmap.port_history["192.0.2.10", "tcp", 12345] = ["filtered", "open", "open"]
+        result: RunResult = self.execute()
+        self.assertEqual(("FAIL", 1), (result.verdict, result.exit_code))
+        self.assertFalse(self.nmap.port_history["192.0.2.10", "tcp", 12345])
+        self.assertEqual("FAIL", result.outcomes["Ethernet TCP undocumented listeners"])
+        self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
+
+    def test_ethernet_count_only_filter_is_never_guessed(self) -> None:
+        self.nmap.tcp_filtered_count = 1
+        result: RunResult = self.execute()
+        self.assertEqual(("ERROR", 2), (result.verdict, result.exit_code))
+        self.assertEqual("ERROR", result.outcomes["Ethernet TCP coverage"])
+        self.assertIn("omitted individual port numbers", "\n".join(self.lines))
+        self.assertEqual(["1-65535"] * 2, [cmd[cmd.index("-p") + 1] for cmd in self.nmap.calls if "-p" in cmd])
+
     def test_wifi_rechecks_only_unresolved_ports_and_keeps_original_sntp_evidence(self) -> None:
         wifi: str = "192.0.2.12"
         tcp: list[int] = list(range(1000, 1084))
@@ -2634,6 +2702,7 @@ class BenchWorkflowTests(unittest.TestCase):
         self.assertEqual("PASS", result.outcomes["Ethernet recovery"])
         output: str = "\n".join(self.lines)
         self.assertIn("84 filtered TCP ports", output)
+        self.assertIn("1006, 1007, … see log", output)
         self.assertIn("22 unresolved closed|filtered", output)
         self.assertIn("62922/udp is listed as closed|filtered", output)
         self.assertNotIn("undocumented listener FAIL", output)

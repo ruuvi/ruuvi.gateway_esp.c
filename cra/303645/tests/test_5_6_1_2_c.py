@@ -93,9 +93,9 @@ WIFI_SCAN_DELAY_MS: int = math.ceil(WIFI_MIN_DELAY_MS)
 WIFI_TCP_HOST_TIMEOUT: int = 2700
 WIFI_UDP_HOST_TIMEOUT: int = 3600
 SCAN_STATS_INTERVAL: int = 30
-WIFI_RECHECK_ROUNDS: int = 2
-WIFI_RECHECK_TIMEOUT: int = 120
-WIFI_RECHECK_LIMIT: int = 512
+RECHECK_ROUNDS: int = 2
+RECHECK_TIMEOUT: int = 120
+RECHECK_LIMIT: int = 512
 MDNS_TIMEOUT: float = 3.0
 TCPDUMP_START_TIMEOUT: float = 10.0
 NTP_REQUEST_TIMEOUT: float = 25.0
@@ -418,6 +418,15 @@ def duration_text(seconds: int) -> str:
     return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
 
 
+def port_preview(ports: list[int]) -> str:
+    """Keep long port lists in the evidence log."""
+    if not ports:
+        return ""
+    limit: int = 8
+    suffix: str = ", … see log" if len(ports) > limit else ""
+    return f" ({', '.join(map(str, ports[:limit]))}{suffix})"
+
+
 class FunctionalTest_5_6_1_2_c:
     def __init__(
         self, config: DutConfig, evidence: EvidenceLog,
@@ -681,24 +690,27 @@ class FunctionalTest_5_6_1_2_c:
         self._record_scan(f"{protocol.upper()} CONFIRMATION {port}", result)
         return result
 
-    def _wifi_rechecks(self, ip: str, info: NmapInfo, protocol: str,
-                       pending: frozenset[int]) -> Iterator[ScanResult]:
-        """Revisit only identified ambiguous ports on the verified Wi-Fi endpoint."""
-        if self.transport != "Wi-Fi" or not pending:
+    def _rechecks(self, ip: str, info: NmapInfo, protocol: str,
+                  pending: frozenset[int]) -> Iterator[ScanResult]:
+        """Recheck identified TCP ambiguities on either verified transport and UDP only on Wi-Fi."""
+        if not pending or (self.transport, protocol) not in {("Ethernet", "tcp"), ("Wi-Fi", "tcp"), ("Wi-Fi", "udp")}:
             return
-        if len(pending) > WIFI_RECHECK_LIMIT:
-            self._say(f"Wi-Fi {protocol.upper()} recheck skipped. {len(pending)} unresolved ports exceed "
-                      f"the limit of {WIFI_RECHECK_LIMIT}. Coverage remains incomplete.")
+        prefix: str = f"{self.transport} {protocol.upper()} recheck"
+        if len(pending) > RECHECK_LIMIT:
+            self._say(f"{prefix} skipped. {len(pending)} unresolved ports exceed "
+                      f"the limit of {RECHECK_LIMIT}. Coverage remains incomplete.")
             return
         attempt: int
-        for attempt in range(1, WIFI_RECHECK_ROUNDS + 1):
-            label: str = f"Wi-Fi {protocol.upper()} recheck {attempt}/{WIFI_RECHECK_ROUNDS}"
+        for attempt in range(1, RECHECK_ROUNDS + 1):
+            label: str = f"{prefix} {attempt}/{RECHECK_ROUNDS}"
             noun: str = "port" if len(pending) == 1 else "ports"
-            self._say(f"{label} for {len(pending)} unresolved {noun}.")
-            ports: str = ",".join(map(str, sorted(pending)))
+            batch: list[int] = sorted(pending)
+            ports: str = ",".join(map(str, batch))
+            self._say(f"{label} for {len(batch)} unresolved {noun}{port_preview(batch)}.")
             kwargs: dict[str, Any] = {
                 "nmap_path": info.path, "runner": self.logged_runner, "enumerate_ports": True,
-                "scan_delay_ms": WIFI_SCAN_DELAY_MS, "host_timeout": WIFI_RECHECK_TIMEOUT,
+                "scan_delay_ms": WIFI_SCAN_DELAY_MS if self.transport == "Wi-Fi" else FULL_SCAN_DELAY_MS,
+                "host_timeout": RECHECK_TIMEOUT,
                 "stats_interval": SCAN_STATS_INTERVAL,
                 "max_retries": MAX_RETRIES,
             }
@@ -762,22 +774,25 @@ class FunctionalTest_5_6_1_2_c:
         self._confirm_extra(ip, info, "tcp", extra)
         resolved: set[int] = set()
         retry: ScanResult
-        for retry in self._wifi_rechecks(ip, info, "tcp", result.filtered_ports):
+        for retry in self._rechecks(ip, info, "tcp", result.filtered_ports):
             if 80 in retry.closed_ports or 80 in retry.open_ports:
                 self._compare_http(retry, declared)
             self._confirm_extra(ip, info, "tcp", retry.open_ports - declared, initial="filtered")
             extra |= retry.open_ports - declared
             resolved.update(retry.closed_ports, retry.open_ports)
         remaining: int = result.filtered_count - len(resolved)
+        unresolved: list[int] = sorted(result.filtered_ports - resolved)
         self.evidence.write("TCP COVERAGE COMPARISON", {
             "filtered_count": result.filtered_count, "independently_resolved": sorted(resolved),
-            "unresolved_filtered_count": remaining,
+            "unresolved_filtered_count": remaining, "unresolved_filtered": unresolved,
         })
         self.outcomes["TCP undocumented listeners"] = "FAIL" if extra else "PASS"
         self.outcomes["TCP coverage"] = "ERROR" if remaining else "PASS"
         if remaining:
             noun: str = "port" if remaining == 1 else "ports"
-            self.coverage_details["TCP coverage"] = f"Could not resolve {remaining} filtered TCP {noun}."
+            self.coverage_details["TCP coverage"] = (
+                f"Could not resolve {remaining} filtered TCP {noun}{port_preview(unresolved)}."
+            )
             if len(result.filtered_ports) < result.filtered_count:
                 self.coverage_details["TCP coverage"] += " Nmap omitted individual port numbers."
         self.outcomes["custom telemetry disabled"] = "FAIL" if extra else "PASS"
@@ -798,7 +813,7 @@ class FunctionalTest_5_6_1_2_c:
         ambiguous: frozenset[int] = result.filtered_ports | result.open_filtered | result.closed_filtered
         pending: frozenset[int] = ambiguous - independently_resolved - {ntp_source_port}
         retry: ScanResult
-        for retry in self._wifi_rechecks(ip, info, "udp", pending):
+        for retry in self._rechecks(ip, info, "udp", pending):
             # A successful direct mDNS answer already excluded 5353 from this batch.
             if 5353 in retry.closed_ports:
                 self.outcomes["documented mDNS responder"] = "FAIL"
@@ -1505,6 +1520,9 @@ class InitializedBench:
                     self.results["WPS positive control"] = "PASS"
                     if self.scan("Ethernet", self.ethernet_address, self.baseline):
                         self.run_wifi()
+                    else:
+                        self.report("Skipping Wi-Fi because the Ethernet LAN checks or evidence recording "
+                                    "were incomplete. The combined WPS verdict requires both transports.")
                 finally:
                     self.log.recovering = True
         except (Exception, KeyboardInterrupt) as error:
