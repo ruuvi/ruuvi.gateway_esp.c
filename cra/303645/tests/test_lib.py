@@ -1341,6 +1341,11 @@ class GatewayClientTestCase(unittest.TestCase):
         self.assertEqual(client_private.public_key().export_key(format="SEC1"), result.ecdh.client_public_key)
         self.assertEqual(server_raw, result.ecdh.gateway_public_key)
         self.assertEqual(result.aes_key, result.ecdh.aes_key)
+        # A hotspot key exchange has no LAN challenge or session cookie.
+        hotspot: FakeResponse = FakeResponse(200, {}, {
+            HttpHeader.RUUVI_ECDH_PUBLIC_KEY: base64.b64encode(server_raw).decode("ascii"),
+        })
+        self.assertEqual(result.ecdh, self.client.derive_ecdh(request, hotspot))
 
     def test_parse_challenge_response_reports_auth_mode_and_invalid_key(self) -> None:
         private_key: EccKey = ECC.construct(curve="P-256", d=1)
@@ -1824,15 +1829,15 @@ class NetScanTests(unittest.TestCase):
         )
 
     def test_resolve_prefers_ipv4_and_rejects_failure_or_ipv6_only(self) -> None:
-        records: list[tuple[int, int, int, str, tuple[str, int]]] = [
-            (socket.AF_INET6, 0, 0, "", ("::1", 0)),
+        records: netscan.ResolveRecords = [
+            (socket.AF_INET6, 0, 0, "", ("::1", 0, 0, 0)),
             (socket.AF_INET, 0, 0, "", ("192.0.2.1", 0)),
         ]
         resolved: netscan.ResolvedHost = netscan.resolve_host("gateway.local", resolver=lambda *a, **k: records)
         self.assertEqual(("192.0.2.1", ("::1", "192.0.2.1")), (resolved.ip, resolved.addresses))
         with self.assertRaisesRegex(netscan.ScanError, "no IPv4"):
             netscan.resolve_host("gateway.local", resolver=lambda *a, **k: records[:1])
-        def unavailable(*_args: Any, **_kwargs: Any) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        def unavailable(*_args: Any, **_kwargs: Any) -> netscan.ResolveRecords:
             raise OSError("no mDNS")
         with self.assertRaisesRegex(netscan.ScanError, "enable host mDNS"):
             netscan.resolve_host("gateway.local", resolver=unavailable)
@@ -1995,24 +2000,31 @@ class NetScanTests(unittest.TestCase):
         )
         self.assertEqual(frozenset({80}), tcp.open_ports)
         self.assertIn("-sT", commands[0])
+        self.assertNotIn("-d3", commands[0])
+        self.assertNotIn("--stats-every", commands[0])
         paced_tcp: netscan.ScanResult = netscan.run_tcp_connect_scan(
-            "192.0.2.1", "80", runner=run, host_timeout=60, scan_delay_ms=5,
+            "192.0.2.1", "80", runner=run, host_timeout=60, scan_delay_ms=5, enumerate_ports=True,
+            stats_interval=30,
         )
         self.assertEqual(frozenset({80}), paced_tcp.open_ports)
+        self.assertIn("-d3", commands[-1])
         self.assertEqual("5ms", commands[-1][commands[-1].index("--scan-delay") + 1])
+        self.assertEqual("30s", paced_tcp.command[paced_tcp.command.index("--stats-every") + 1])
         udp: netscan.ScanResult = netscan.run_udp_scan(
             "192.0.2.1", "80", runner=run, host_timeout=60, has_raw_privilege=True,
         )
         self.assertEqual(frozenset({80}), udp.open_ports)
         self.assertEqual(("--privileged", "-sU"), commands[2][1:3])
         self.assertIn("--defeat-icmp-ratelimit", commands[2])
+        self.assertNotIn("--stats-every", commands[2])
         retried: netscan.ScanResult = netscan.run_udp_scan(
             "192.0.2.1", "80", runner=run, host_timeout=60, max_retries=0,
-            has_raw_privilege=True, enumerate_ports=True, scan_delay_ms=25,
+            has_raw_privilege=True, enumerate_ports=True, scan_delay_ms=25, stats_interval=15,
             defeat_icmp_ratelimit=False, service_detection=False,
         )
         self.assertEqual(frozenset({80}), retried.open_ports)
         self.assertIn("-d3", commands[3])
+        self.assertEqual("15s", retried.command[retried.command.index("--stats-every") + 1])
         self.assertEqual("25ms", commands[3][commands[3].index("--scan-delay") + 1])
         self.assertNotIn("--defeat-icmp-ratelimit", commands[3])
         self.assertNotIn("-sV", commands[3])
@@ -2069,7 +2081,7 @@ class NetScanTests(unittest.TestCase):
         parameter: str
         value: float
         for scan in (netscan.run_tcp_connect_scan, netscan.run_udp_scan):
-            for parameter in ("host_timeout", "max_retries", "scan_delay_ms"):
+            for parameter in ("host_timeout", "max_retries", "scan_delay_ms", "stats_interval"):
                 for value in (float("nan"), float("inf"), float("-inf"), -1, 1.5, True):
                     with self.subTest(scan=scan.__name__, parameter=parameter, value=value):
                         # Dynamic kwargs deliberately exercise malformed public API inputs.
@@ -2083,6 +2095,85 @@ class NetScanTests(unittest.TestCase):
                             scan("192.0.2.1", "80", runner=runner, **kwargs)
                         runner.assert_not_called()
                         directory.assert_not_called()
+
+    def test_progress_reads_only_complete_task_records(self) -> None:
+        directory: str
+        with tempfile.TemporaryDirectory() as directory:
+            path: Path = Path(directory) / "scan.xml"
+            self.assertIsNone(netscan._latest_progress(path))
+            partial: str = '<taskprogress task="UDP Scan" time="135" percent="50.2"'
+            path.write_text(" " * 10000 + partial)
+            self.assertIsNone(netscan._latest_progress(path))
+            path.write_text(partial + ' etc="180"/>\n<taskprogress task="Service scan"')
+            self.assertEqual(netscan.ScanProgress("UDP Scan", 50.2, 135, 45), netscan._latest_progress(path))
+            path.write_text(partial + "/>")
+            self.assertEqual(netscan.ScanProgress("UDP Scan", 50.2, 135, None), netscan._latest_progress(path))
+            path.write_text(partial + ' remaining="-1"/>')
+            self.assertEqual(netscan.ScanProgress("UDP Scan", 50.2, 135, None), netscan._latest_progress(path))
+            percent: str
+            for percent in ("NaN", "-1", "101", "unavailable"):
+                path.write_text(partial.replace("50.2", percent) + "/>")
+                self.assertIsNone(netscan._latest_progress(path))
+
+    def test_progress_live_updates_preserve_process_output_and_suppress_duplicates(self) -> None:
+        directory: str
+        with tempfile.TemporaryDirectory() as directory:
+            path: Path = Path(directory) / "scan.xml"
+            cmd: list[str] = ["fake", "-oX", str(path)]
+            process: mock.Mock = mock.Mock()
+            process.poll.return_value = 0
+            elapsed: int = 0
+            report: mock.Mock = mock.Mock()
+
+            def wait(timeout: float) -> int:
+                nonlocal elapsed
+                self.assertEqual(2, timeout)
+                elapsed += 2
+                if elapsed == 30:
+                    path.write_text('<taskprogress task="Connect Scan" time="130" percent="25.52" remaining="88"/>')
+                if elapsed == 82:
+                    path.write_text('<taskprogress task="Service scan" time="182" percent="5"/>')
+                if elapsed == 84:
+                    return 0
+                raise subprocess.TimeoutExpired(cmd, timeout)
+
+            process.wait.side_effect = wait
+            def spawn(command: list[str], **kwargs: Any) -> mock.Mock:
+                self.assertEqual(cmd, command)
+                kwargs["stdout"].write("debug output")
+                kwargs["stderr"].write("diagnostic")
+                return process
+
+            with mock.patch("lib.netscan.subprocess.Popen", side_effect=spawn):
+                completed: subprocess.CompletedProcess[str] = netscan.run_nmap_with_progress(
+                    cmd, timeout=100, report=report, clock=lambda: float(elapsed),
+                )
+            self.assertEqual([
+                mock.call(netscan.ScanProgress("Connect Scan", 25.52, 130, 88), 30),
+                mock.call(None, 76),
+                mock.call(netscan.ScanProgress("Service scan", 5, 182, None), 82),
+            ], report.call_args_list)
+            self.assertEqual((0, "debug output", "diagnostic"),
+                             (completed.returncode, completed.stdout, completed.stderr))
+            process.kill.assert_not_called()
+
+    def test_progress_timeout_and_reporting_failure_reap_process(self) -> None:
+        cmd: list[str] = ["fake", "-oX", "unused.xml"]
+        with self.assertRaisesRegex(netscan.ScanError, "positive integer"):
+            netscan.run_nmap_with_progress(cmd, timeout=0, report=mock.Mock())
+        reporting_error: bool
+        for reporting_error in (False, True):
+            process: mock.Mock = mock.Mock()
+            process.poll.return_value = None
+            process.wait.side_effect = [subprocess.TimeoutExpired(cmd, 1), -9]
+            report: mock.Mock = mock.Mock(side_effect=BrokenPipeError)
+            status: netscan.ScanProgress | None = netscan.ScanProgress("UDP Scan", 10, 100, 90) if reporting_error else None
+            with mock.patch("lib.netscan.subprocess.Popen", return_value=process), \
+                    mock.patch("lib.netscan._latest_progress", return_value=status), \
+                    self.assertRaises(BrokenPipeError if reporting_error else subprocess.TimeoutExpired):
+                netscan.run_nmap_with_progress(cmd, timeout=1, report=report, clock=mock.Mock(side_effect=[0, 0, 1, 1]))
+            process.kill.assert_called_once_with()
+            self.assertEqual([mock.call(timeout=1), mock.call()], process.wait.call_args_list)
 
     def test_mdns_rejects_invalid_timeout_before_opening_socket(self) -> None:
         timeout: Any

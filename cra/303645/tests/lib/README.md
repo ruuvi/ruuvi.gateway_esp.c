@@ -131,6 +131,9 @@ bodies. Store and share them with the same care as DUT credentials.
   key derivation. Gateway ECDH public keys at the point at infinity are rejected with
   `GatewayProtocolError` before deriving shared key material.
 
+- `derive_ecdh(request, response)` checks the gateway public key and returns the P-256 exchange
+  and derived AES key without logging secrets or requiring a LAN challenge. Hotspot clients
+  can use it after checking the HTTP response and DUT identity.
 - `build_encrypted_json(aes_key, payload, iv_generate=secrets.token_bytes)` returns an immutable
   `EncryptedJsonEnvelope` containing the exact UTF-8 plaintext and the Base64 `encrypted`, `iv`,
   and `hash` fields. It uses compact JSON, AES-256-CBC/PKCS7 and SHA-256 of the plaintext, matching
@@ -239,10 +242,28 @@ A service name alone may come from a port-table guess; callers requiring active 
 must check `service_method == "probed"` before assigning their own verdict. Nmap can compress multiple closed, filtered,
 `open|filtered`, or `closed|filtered` groups without listing their individual port IDs. In that case, the corresponding
 port sets contain only explicitly listed ports; counts still cover the full requested range.
-The optional `enumerate_ports=True` mode adds Nmap `-d3` so indeterminate port IDs remain available
-for coverage evidence; it rejects a result that still compresses an indeterminate group. Optional
+Both helpers accept `enumerate_ports=True` to request individual port IDs with Nmap `-d3`.
+The default is off. The UDP helper rejects compressed `open|filtered` or `closed|filtered`
+groups in this mode. Always compare `filtered_count` with the size of `filtered_ports`
+before relying on the list alone. A wrapper may still return counts without port IDs. Optional
 `defeat_icmp_ratelimit` and `service_detection` settings let callers choose scan behavior without
 changing the default scan command.
+
+Both scan helpers accept an optional positive integer `stats_interval` in seconds.
+This requests periodic Nmap timing records with `--stats-every`. The default command
+and injected runner interface are unchanged. For live reporting, a runner can pass the
+file-output command and its existing subprocess timeout to
+`run_nmap_with_progress(command, timeout=..., report=...)`. Its callback receives
+`(ScanProgress, elapsed_seconds)` for each fresh XML task update or
+`(None, elapsed_seconds)` after 45 seconds without one. The task name, percentage,
+Unix timestamp and optional remaining seconds describe the current phase. These
+records are informational. The completed XML still determines scan coverage.
+
+The progress helper uses a monotonic deadline and private temporary files for stdout
+and stderr so verbose output cannot block the child. It returns a `CompletedProcess`
+with both streams and stops and reaps a running child on timeout, interruption or
+callback failure.
+
 With `--defeat-icmp-ratelimit`, Nmap labels nonresponsive UDP ports `closed|filtered`; this is as
 indeterminate for listener absence as `open|filtered` and never a confirmed closed port. Incomplete
 port coverage, timeout, malformed XML, and missing UDP
