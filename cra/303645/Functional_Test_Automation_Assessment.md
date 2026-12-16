@@ -383,13 +383,13 @@ purpose.
 - Explicit functional test units enumerated: **117** (one row each).
 - Functional test cases with no explicit test units (fallback `—` rows): **0**.
 - Final table data rows: **117**.
-- Class counts: **AUTO 18**, **HYBRID 66**, **MANUAL 22**, **N/A 9**, **BLOCKED 2**.
+- Class counts: **AUTO 17**, **HYBRID 67**, **MANUAL 22**, **N/A 9**, **BLOCKED 2**.
 
 These totals count the current table, correcting the prior stale 58-case/119-unit summary.
 The 5.5-2-2-A follow-up changes no row classifications and does not constitute a new completeness
-audit against all source test units. The 5.11-1-2-A review moves one unit from AUTO to HYBRID
-because its supported workflow requires hotspot and reset interactions; this changes feasibility
-counts, not the source document's recorded compliance verdicts.
+audit against all source test units. Units 5.6-1-2 c and 5.11-1-2 A are HYBRID because
+both require an operator to open setup. Only 5.11-1-2 A requires a factory reset.
+These classifications describe operator involvement independently of the compliance verdicts.
 
 ## Functional test automation feasibility
 
@@ -454,7 +454,7 @@ its endpoint-specific disclosure behavior is itself under test.
 | 5.5-7-2 | A | Functional Network Sniffing & Cryptographic Verification | [5.5-7](Self_Assessment_Test_Group_5_5-7.md#test-case-55-7-2-functional) | Remote-interface critical parameters encrypted in transit | HYBRID | Capture-and-scan is scriptable, but monitor-mode capture across interfaces needs lab setup; the LAN bearer-token row is declared N/A. |
 | 5.6-1-2 | a | Interface Status Matching | [5.6-1](Self_Assessment_Test_Group_5_6-1.md#test-case-56-1-2-functional) | Interface enabled/disabled states match IXIT 15/28 | HYBRID | State checks are partly scriptable, but confirming ESP32 BLE emits nothing and SWD is unresponsive needs a BLE sniffer and a debug probe. |
 | 5.6-1-2 | b | Undocumented Physical Interfaces | [5.6-1](Self_Assessment_Test_Group_5_6-1.md#test-case-56-1-2-functional) | No undocumented physical interfaces (teardown + RF) | MANUAL | Requires hardware disassembly, PCB-trace inspection and 2.4 GHz RF spectrum sweeps. |
-| 5.6-1-2 | c | Undocumented Logical Interfaces | [5.6-1](Self_Assessment_Test_Group_5_6-1.md#test-case-56-1-2-functional) | Documented TCP/80 and UDP/5353 exposed; no hidden logical interfaces | AUTO | Full-range nmap comparison to IXIT 28 is scriptable; an indeterminate UDP port can be the boot-randomized SNTP client source, so identifying it requires outbound NTP traffic correlation rather than a fixed-port assumption. |
+| 5.6-1-2 | c | Undocumented Logical Interfaces | [5.6-1](Self_Assessment_Test_Group_5_6-1.md#test-case-56-1-2-functional) | Only documented listeners on Ethernet and Wi-Fi, with no WPS enrollee probes in the initialized observation windows | HYBRID | The operator briefly presses `CONFIGURE` and confirms with Enter for the WPS control, Wi-Fi setup and Ethernet recovery. Router WPS stays inactive. The runner compares IPv4 TCP/UDP results with IXIT 28, identifies the SNTP source from outbound traffic and checks WPS separately with a dedicated monitor adapter. |
 | 5.6-2-2 | A | Functional Assessment of Unauthenticated Disclosed Information | [5.6-2](Self_Assessment_Test_Group_5_6-2.md#test-case-56-2-2-functional) | Unauthenticated endpoints expose no sensitive data | AUTO | HTTP assertions are scriptable; a full PASS also requires a boot-time DUT DHCP frame captured after a controlled CH340 reset. Missing serial or L2 visibility yields ERROR. |
 | 5.6-3-2 | a | Exposed Interface Documentation Completeness | [5.6-3](Self_Assessment_Test_Group_5_6-3.md#test-case-56-3-2-functional) | Exposed physical interfaces limited to documented set | MANUAL | Requires physical teardown and visual inspection of the external enclosure. |
 | 5.6-3-2 | b | Casing Protection Audit | [5.6-3](Self_Assessment_Test_Group_5_6-3.md#test-case-56-3-2-functional) | Non-exposed SWD pads protected inside sealed casing | MANUAL | Requires enclosure disassembly and visual inspection. |
