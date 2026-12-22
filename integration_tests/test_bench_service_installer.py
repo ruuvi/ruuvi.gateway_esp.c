@@ -46,22 +46,32 @@ case ${0##*/} in
         case $1 in
             list-units) if [[ -f busy ]]; then echo active-session; fi ;;
             is-active) [[ -f active ]] ;;
-            start) touch active ;;
+            start)
+                if [[ -f fail-start ]]; then rm fail-start; exit 8; fi
+                if [[ -f check-record ]]; then
+                    cp var/lib/ruuvi-bench-install/adapter.json record-at-start
+                fi
+                touch active ;;
             stop) rm active ;;
             daemon-reload) ;;
             enable)
-                [[ $* == 'enable --now ruuvi-bench.socket' ]]
+                [[ $* == 'enable ruuvi-bench.socket' || $* == 'enable --now ruuvi-bench.socket' ]]
                 unit="$PWD/etc/systemd/system/ruuvi-bench.socket"
                 link="$PWD/etc/systemd/system/sockets.target.wants/ruuvi-bench.socket"
                 mkdir -p "${link%/*}"
                 if [[ ! -L $link ]]; then ln -s "$unit" "$link"; fi
-                touch active
+                if [[ $2 == --now ]]; then touch active; fi
                 if [[ -f fail-enable ]]; then exit 9; fi ;;
             *) exit 1 ;;
         esac ;;
     setpriv)
         [[ $* == "--reuid 1001 --regid 1001 --init-groups --no-new-privs -- /usr/bin/python3 "* ]]
         shift 7
+        if [[ $7 == save && -f edit-settings ]]; then
+            # An operator edits the file while another client tries to connect.
+            if [[ -f active ]]; then touch busy; fi
+            cat edit-settings > "$6/.test_results/secrets.json"
+        fi
         exec "$@" ;;
     nmcli)
         case $* in
@@ -223,7 +233,7 @@ class InstallerTests(unittest.TestCase):
         for name in HELPERS:
             self.assertEqual((self.source / name).read_bytes(), (self.library / name).read_bytes())
         self.assertIn("up to date", self.invoke("install"))
-        self.assertEqual(1, (self.root / "systemctl.log").read_text().count("enable --now"))
+        self.assertEqual(1, (self.root / "systemctl.log").read_text().count("enable ruuvi-bench.socket"))
         self.secrets.unlink()
         self.stations.unlink()
         self.invoke("uninstall")
@@ -262,7 +272,7 @@ class InstallerTests(unittest.TestCase):
         output = self.invoke("install", answer="1\n")
         self.assertIn("Select an adapter", output)
         self.assertIn("up to date", output)
-        self.assertEqual(1, (self.root / "systemctl.log").read_text().count("enable --now"))
+        self.assertEqual(1, (self.root / "systemctl.log").read_text().count("enable ruuvi-bench.socket"))
         saved = json.loads(self.secrets.read_text())
         self.assertEqual(["gw_mac", "wifi_password", "wifi_adapter", "other"], list(saved))
         self.assertEqual("wlan1", saved["wifi_adapter"])
@@ -405,6 +415,57 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual("wlan1 AB0C\n", self.policy.read_text())
         self.assertTrue((self.root / "active").exists())
         self.invoke("uninstall")
+        self.assert_clean()
+
+    def test_settings_conflict_cannot_admit_a_session_during_rollback(self):
+        edit = self.root / "edit-settings"
+        edit.write_text(json.dumps({"gw_mac": MAC, "operator_edit": 1}))
+        self.assertIn("changed during installation", self.invoke("install", ok=False))
+        self.assertFalse((self.root / "busy").exists())
+        self.assertEqual(edit.read_bytes(), self.secrets.read_bytes())
+        self.assert_clean()
+
+        edit.unlink()
+        self.invoke("install")
+        previous = (self.state / "adapter.json").read_bytes()
+        self.secrets.write_text(json.dumps({"gw_mac": "11:22:33:44:55:66"}))
+        edit.write_text(json.dumps({"gw_mac": MAC, "operator_edit": 2}))
+        self.assertIn("changed during installation", self.invoke("install", ok=False))
+        self.assertFalse((self.root / "busy").exists())
+        self.assertEqual(edit.read_bytes(), self.secrets.read_bytes())
+        self.assertEqual(previous, (self.state / "adapter.json").read_bytes())
+        self.assertEqual("wlan1 AB0C\n", self.policy.read_text())
+        self.assertTrue((self.root / "active").exists())
+        self.invoke("uninstall")
+        self.assert_clean()
+
+    def test_socket_starts_only_after_the_install_record_is_published(self):
+        (self.root / "check-record").touch()
+        self.invoke("install")
+        self.assertEqual((self.state / "adapter.json").read_bytes(), (self.root / "record-at-start").read_bytes())
+        self.assertEqual("wlan1", json.loads(self.secrets.read_text())["wifi_adapter"])
+
+    def test_start_failure_restores_previous_selection_and_install_record(self):
+        original = json.loads(self.secrets.read_text())
+        fault = self.root / "fail-start"
+        fault.touch()
+        self.invoke("install", ok=False)
+        self.assertEqual(original, json.loads(self.secrets.read_text()))
+        self.assert_clean()
+
+        self.invoke("install")
+        saved = json.loads(self.secrets.read_text())
+        record = (self.state / "adapter.json").read_bytes()
+        (self.root / "sys/class/net/wlan1").rename(self.root / "sys/class/net/unplugged")
+        self.stations.write_text("wlan2:wifi:disconnected\n")
+        fault.touch()
+        self.invoke("install", ok=False)
+        self.assertEqual(saved, json.loads(self.secrets.read_text()))
+        self.assertEqual(record, (self.state / "adapter.json").read_bytes())
+        self.assertEqual("wlan1 AB0C\n", self.policy.read_text())
+        self.assertTrue((self.root / "active").exists())
+        self.invoke("uninstall")
+        self.assertEqual(original, json.loads(self.secrets.read_text()))
         self.assert_clean()
 
     def test_rejects_symlink_and_busy_sessions(self):

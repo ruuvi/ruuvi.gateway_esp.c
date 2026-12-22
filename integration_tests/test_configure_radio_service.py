@@ -659,11 +659,22 @@ class Clock:
     def monotonic(self):
         return self.elapsed
 
-    def time(self):
-        return 1700000000.0 + self.elapsed
-
     def sleep(self, seconds):
         self.elapsed += seconds
+
+
+def netlink_attribute(kind, data):
+    return struct.pack("=HH", len(data) + 4, kind) + data + b"\0" * (-len(data) % 4)
+
+
+def netlink_reply(family, command, fields, *, sender=0, flags=0):
+    header = struct.pack("=IHHIIBBH", 20 + len(fields), family, 0, 0, 0, command, 1, 0)
+    return header + fields, [], flags, (sender, 0)
+
+
+def scan_event(command, *, phy=1, interface=7, **options):
+    fields = netlink_attribute(1, struct.pack("=I", phy)) + netlink_attribute(3, struct.pack("=I", interface))
+    return netlink_reply(42, command, fields, **options)
 
 
 class LinuxRadioTests(unittest.TestCase):
@@ -690,13 +701,26 @@ class LinuxRadioTests(unittest.TestCase):
         return patcher.start()
 
     def simulate_scan_events(self):
-        self.listener = self.replace(subprocess, "Popen").return_value
-        self.listener.poll.return_value = None
-        self.ready = ([self.listener.stdout], [], [])
-        self.waiting = self.replace(radio.select, "select", return_value=self.ready)
-        self.started = b"1700000020.0: wlan7 (phy #1): scan started\n"
-        self.finished = b"1700000022.0: wlan7 (phy #1): scan finished: 2412, nearby-name\n"
-        self.read_events = self.replace(radio.os, "read", return_value=self.started + self.finished)
+        # The group ID is deliberately above 32, and unrelated groups precede it.
+        groups = b""
+        for index, name in enumerate((b"config\0", b"scan\0"), 1):
+            group = netlink_attribute(1, name) + netlink_attribute(2, struct.pack("=I", 50 + index))
+            groups += netlink_attribute(index, group)
+        fields = netlink_attribute(1, struct.pack("=H", 42)) + netlink_attribute(2, b"nl80211\0")
+        self.family_reply = netlink_reply(16, 1, fields + netlink_attribute(0x8007, groups))
+        self.started = scan_event(33)
+        self.finished = scan_event(34)
+        self.notifications = [self.started, self.finished]
+        self.event_socket = self.replace(socket, "socket").return_value
+        self.listener = self.event_socket.__enter__.return_value
+
+        def request(packet, address):
+            self.assertEqual((0, 0), address)
+            self.assertEqual(struct.pack("=IHHIIBBHHH8s", 32, 16, 1, 1, 0, 3, 1, 0, 12, 2, b"nl80211"), packet)
+            self.listener.recvmsg.side_effect = [self.family_reply, *self.notifications]
+            return len(packet)
+
+        self.listener.sendto.side_effect = request
 
     def reserve_radio(self):
         self.station.check_wifi()
@@ -756,48 +780,85 @@ class LinuxRadioTests(unittest.TestCase):
         with self.assertRaisesRegex(Missing, "reference AP"):
             radio.find_reference_ap("", CFG.ssid)
 
+    def test_scan_trigger_follows_subscription_and_respects_the_original_deadline(self):
+        self.reserve_radio()
+        self.listener.setsockopt.side_effect = lambda *_: self.clock.sleep(1)
+
+        def checked_command(*args, **kwargs):
+            if "trigger" in args:
+                self.listener.setsockopt.assert_called_once_with(270, 1, 52)
+                self.assertEqual(5, kwargs["timeout"])
+            return self.shell(*args, **kwargs)
+
+        self.replace(radio, "command", side_effect=checked_command)
+        self.assertEqual(SETUP, self.station.scan(6))
+        self.assertEqual(1, sum("trigger" in args for args in self.commands))
+        self.event_socket.__exit__.assert_called_once()
+
+    def test_subscription_failure_never_triggers_or_cycles_the_station(self):
+        self.reserve_radio()
+        self.listener.setsockopt.side_effect = OSError(PRIVATE)
+        with self.assertRaisesRegex(radio.ScanFailure, "subscribe") as failure:
+            self.station.scan(55)
+        self.assertNotIn(PRIVATE, str(failure.exception))
+        self.assertFalse(any("trigger" in args or "dump" in args for args in self.commands))
+        self.assertFalse(self.station.cycle_between_scans)
+        self.event_socket.__exit__.assert_called_once()
+
+    def test_listener_rejects_late_incomplete_or_non_kernel_discovery(self):
+        self.reserve_radio()
+        for reply in (socket.timeout(), netlink_reply(16, 1, b""),
+                      netlink_reply(16, 1, b"", sender=123), netlink_reply(2, 0, b"")):
+            with self.subTest(reply=reply):
+                self.family_reply = reply
+                with self.assertRaises(radio.ScanFailure):
+                    self.station.scan(0.5)
+                self.listener.settimeout.assert_called_with(0.5)
+        self.listener.setsockopt.assert_not_called()
+        self.assertFalse(any("trigger" in args or "dump" in args for args in self.commands))
+        self.assertFalse(self.station.cycle_between_scans)
+        self.assertEqual(4, self.event_socket.__exit__.call_count)
+
     def test_missing_completion_cycles_only_the_reserved_link_on_retry(self):
         self.reserve_radio()
-        self.waiting.side_effect = [self.ready, ([], [], []), self.ready]
-        self.read_events.side_effect = [self.started, self.started + self.finished]
+        self.notifications = [self.started, socket.timeout()]
         with self.assertRaisesRegex(radio.ScanFailure, "scan completion event"):
             self.station.scan(55)
+        self.notifications = [self.started, self.finished]
         self.assertEqual(SETUP, self.station.scan(55))
         links = [args[4:] for args in self.commands if args[:3] == ("ip", "link", "set")]
         self.assertEqual([(CFG.adapter, "up"), (CFG.adapter, "down"), (CFG.adapter, "up")], links)
         self.assertEqual(1, self.commands.count(("iw", "dev", CFG.adapter, "scan", "dump")))
-        self.assertEqual(2, self.listener.terminate.call_count)
+        self.assertEqual(2, self.event_socket.__exit__.call_count)
 
-    def test_fragmented_scan_events_ignore_stale_and_unrelated_records(self):
+    def test_scan_events_ignore_other_interfaces_and_unrelated_notifications(self):
         self.reserve_radio()
-        old = b"1699999999.0: wlan7 (phy #1): scan aborted\n"
-        other = self.finished.replace(b"wlan7", b"wlan6")
-        self.read_events.side_effect = [old + self.started[:21], self.started[21:] + other + self.finished]
+        self.notifications = [scan_event(35, interface=6), self.started, scan_event(77),
+                              scan_event(34, interface=8), self.finished]
         self.assertEqual(SETUP, self.station.scan(55))
+        self.assertEqual(6, self.listener.recvmsg.call_count)
         self.assertEqual(1, self.commands.count(("iw", "dev", CFG.adapter, "scan", "dump")))
-        self.assertNotIn("nearby-name", str(self.log.call_args_list))
 
     def test_no_scan_dump_without_an_unambiguous_event_pair(self):
         self.reserve_radio()
-        for packet in (self.finished, self.started * 2, self.started + self.finished.replace(b"#1", b"#3"),
-                       self.started + self.finished.replace(b"finished", b"aborted"),
-                       self.started + self.finished.rstrip(), self.started + b"x" * 65537):
-            with self.subTest(packet=packet[:50]):
-                self.read_events.side_effect = [packet, b""]
+        for pair in ([self.finished], [self.started, self.started], [self.started, scan_event(34, phy=3)],
+                     [self.started, scan_event(35)], [self.started, scan_event(34, sender=123)],
+                     [self.started, scan_event(34, flags=socket.MSG_TRUNC)],
+                     [self.started, netlink_reply(42, 34, b"\0" * 4)]):
+            with self.subTest(pair=pair):
+                self.notifications = pair
                 with self.assertRaises(radio.ScanFailure):
                     self.station.scan(55)
         self.assertNotIn(("iw", "dev", CFG.adapter, "scan", "dump"), self.commands)
-        self.assertEqual(6, self.listener.stdout.close.call_count)
+        self.assertEqual(7, self.event_socket.__exit__.call_count)
 
-    def test_missing_scan_start_kills_unresponsive_listener_without_using_cache(self):
+    def test_missing_scan_start_closes_listener_without_using_cache(self):
         self.reserve_radio()
-        self.waiting.return_value = ([], [], [])
-        self.listener.wait.side_effect = [subprocess.TimeoutExpired("iw", 2), -9]
+        self.notifications = [socket.timeout()]
         with self.assertRaisesRegex(radio.ScanFailure, "scan start event"):
             self.station.scan(6)
-        self.assertEqual(6, self.waiting.call_args.args[3])
-        self.listener.kill.assert_called_once()
-        self.assertEqual(2, self.listener.wait.call_count)
+        self.listener.settimeout.assert_called_with(6)
+        self.event_socket.__exit__.assert_called_once()
         self.assertNotIn(("iw", "dev", CFG.adapter, "scan", "dump"), self.commands)
 
     def test_slow_dump_is_read_twice_but_only_one_scan_is_triggered(self):
@@ -870,8 +931,7 @@ class LinuxRadioTests(unittest.TestCase):
         self.assertIn(("iw", "dev", CFG.adapter, "scan", "trigger", "freq", "2412", "flush", "passive"),
                       self.commands)
         self.assertIn(("iw", "dev", CFG.adapter, "scan", "dump"), self.commands)
-        self.listener.terminate.assert_called_once()
-        self.listener.stdout.close.assert_called_once()
+        self.event_socket.__exit__.assert_called_once()
         self.assertNotIn("nearby-name", str(self.log.call_args_list))
         client = self.replace(subprocess, "Popen").return_value
         client.poll.return_value = None

@@ -8,6 +8,7 @@ import re
 import select
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -17,7 +18,6 @@ from dataclasses import dataclass
 from functools import partial
 from ipaddress import IPv4Network
 from pathlib import Path
-from typing import IO
 
 from configure_evidence import INTERFACE, MAC, Missing, require
 
@@ -48,60 +48,109 @@ class ScanFailure(Missing):
     """A failed radio observation can be retried, but cannot establish hotspot absence."""
 
 
-@contextmanager
-def scan_events() -> Iterator[IO[bytes]]:
-    """Listen before triggering the scan, as in the CRA passive radio checks."""
-    listener = subprocess.Popen(
-        ["stdbuf", "-oL", "iw", "event", "-t"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"}, start_new_session=True,
-    )
+# Linux UAPI from netlink.h, genetlink.h and nl80211.h. The kernel assigns
+# the nl80211 family and scan multicast group IDs dynamically.
+NETLINK_GENERIC = 16
+SOL_NETLINK = 270
+NETLINK_ADD_MEMBERSHIP = 1
+GENL_ID_CTRL = 16
+CTRL_CMD_GETFAMILY = 3
+CTRL_ATTR_FAMILY_ID = 1
+CTRL_ATTR_FAMILY_NAME = 2
+CTRL_ATTR_MCAST_GROUPS = 7
+CTRL_ATTR_MCAST_GRP_NAME = 1
+CTRL_ATTR_MCAST_GRP_ID = 2
+NL80211_CMD_TRIGGER_SCAN = 33
+NL80211_CMD_NEW_SCAN_RESULTS = 34
+NL80211_CMD_SCAN_ABORTED = 35
+NL80211_ATTR_WIPHY = 1
+NL80211_ATTR_IFINDEX = 3
+
+
+def _attributes(data: bytes) -> dict[int, bytes]:
+    """Decode 4-byte-aligned Netlink attributes, stripping the type flag bits."""
+    fields = {}
+    while data:
+        if len(data) < 4:
+            raise ScanFailure("incomplete scan notification")
+        size, kind = struct.unpack_from("=HH", data)
+        if size < 4 or size > len(data):
+            raise ScanFailure("invalid scan notification")
+        fields[kind & 0x3fff] = data[4:size]
+        data = data[(size + 3) & ~3:]
+    return fields
+
+
+def _notification(events: socket.socket, deadline: float, stage: str) -> tuple[int, int, dict[int, bytes]]:
+    """Receive one Generic Netlink controller reply or kernel multicast notification."""
     try:
-        if listener.stdout is None:
-            raise ScanFailure("no output from iw event")
-        yield listener.stdout
-    finally:
-        if listener.stdout is not None:
-            listener.stdout.close()
-        if listener.poll() is None:
-            listener.terminate()
-        try:
-            listener.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            listener.kill()
-            listener.wait(timeout=2)
-
-
-def wait_for_scan(stream: IO[bytes], wifi: str, issued: float, deadline: float) -> None:
-    """Accept a fresh start and finish on the reserved station and the same radio."""
-    pattern = re.compile(rf"^(\d+\.\d+): {re.escape(wifi)} \(phy #(\d+)\): scan (started|finished|aborted)(?:$|:)")
-    pending = b""
-    started = None
-    phy = None
-    while True:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
-            stage = "start" if started is None else "completion"
-            raise ScanFailure(f"timed out waiting for the scan {stage} event")
-        chunk = os.read(stream.fileno(), 8192)
-        if not chunk:
-            raise ScanFailure("iw event stopped before scan completion")
-        records = (pending + chunk).split(b"\n")
-        pending = records.pop()
-        if len(pending) > 65536:
-            raise ScanFailure("oversized iw event record")
-        for record in records:
-            match = pattern.match(record.decode("utf-8", "replace"))
-            if not match or float(match[1]) < issued:
-                continue
-            timestamp, radio, state = float(match[1]), match[2], match[3]
-            if state == "aborted":
-                raise ScanFailure("kernel aborted the passive scan")
-            if state == "started" and started is None:
-                started, phy = timestamp, radio
-            elif state == "finished" and started is not None and timestamp >= started and radio == phy:
-                return
+        if remaining <= 0:
+            raise socket.timeout
+        events.settimeout(remaining)
+        data, _, flags, (sender, _) = events.recvmsg(65536)
+    except socket.timeout as error:
+        raise ScanFailure(f"timed out waiting for the scan {stage}") from error
+    except OSError as error:
+        raise ScanFailure(f"could not receive the scan {stage}") from error
+    # Both messages have a 16-byte nlmsghdr followed by a 4-byte genlmsghdr.
+    if sender != 0 or flags & socket.MSG_TRUNC or len(data) < 20:
+        raise ScanFailure("invalid scan notification")
+    length, family = struct.unpack_from("=IH", data)
+    if length != len(data) or family < GENL_ID_CTRL:
+        raise ScanFailure("unexpected Netlink reply from the scan listener")
+    return family, data[16], _attributes(data[20:])
+
+
+@contextmanager
+def scan_events(deadline: float) -> Iterator[tuple[socket.socket, int]]:
+    """Subscribe synchronously on a fresh socket so no earlier scan can be queued."""
+    with ExitStack() as stack:
+        try:
+            events = stack.enter_context(socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC))
+            # Request only the nl80211 family on this private, as yet unsubscribed socket.
+            name = b"nl80211\0"
+            query = struct.pack("=BBHHH", CTRL_CMD_GETFAMILY, 1, 0, 4 + len(name), CTRL_ATTR_FAMILY_NAME) + name
+            header = struct.pack("=IHHII", 16 + len(query), GENL_ID_CTRL, 1, 1, 0)
+            events.sendto(header + query, (0, 0))
+            kind, _, fields = _notification(events, min(deadline, time.monotonic() + 2), "listener")
+            if kind != GENL_ID_CTRL or fields[CTRL_ATTR_FAMILY_NAME] != name:
+                raise ScanFailure("unexpected scan listener family")
+            family, = struct.unpack("=H", fields[CTRL_ATTR_FAMILY_ID])
+            for entry in _attributes(fields[CTRL_ATTR_MCAST_GROUPS]).values():
+                group = _attributes(entry)
+                if group[CTRL_ATTR_MCAST_GRP_NAME] == b"scan\0":
+                    group_id, = struct.unpack("=I", group[CTRL_ATTR_MCAST_GRP_ID])
+                    events.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, group_id)
+                    break
             else:
-                raise ScanFailure("ambiguous or incomplete scan events")
+                raise ScanFailure("nl80211 scan multicast group unavailable")
+        except (OSError, KeyError, struct.error, OverflowError) as error:
+            raise ScanFailure("could not subscribe to nl80211 scan events") from error
+        yield events, family
+
+
+def wait_for_scan(events: socket.socket, family: int, ifindex: int, deadline: float) -> None:
+    """Require start and completion on the reserved station and the same radio."""
+    started = None
+    while True:
+        stage = "start event" if started is None else "completion event"
+        kind, command_id, fields = _notification(events, deadline, stage)
+        if kind != family or fields.get(NL80211_ATTR_IFINDEX) != struct.pack("=I", ifindex):
+            continue
+        phy = fields.get(NL80211_ATTR_WIPHY)
+        if command_id == NL80211_CMD_SCAN_ABORTED:
+            raise ScanFailure("kernel aborted the passive scan")
+        if command_id not in (NL80211_CMD_TRIGGER_SCAN, NL80211_CMD_NEW_SCAN_RESULTS):
+            continue
+        if phy is None or len(phy) != 4:
+            raise ScanFailure("missing radio in scan notification")
+        if command_id == NL80211_CMD_TRIGGER_SCAN and started is None:
+            started = phy
+        elif command_id == NL80211_CMD_NEW_SCAN_RESULTS and started == phy:
+            return
+        else:
+            raise ScanFailure("ambiguous or incomplete scan events")
 
 
 def adapter_exists(name: str) -> bool:
@@ -296,7 +345,7 @@ class Radio(Resources):
 
     @staticmethod
     def check_tools() -> None:
-        missing = [name for name in ("iw", "ip", "nmcli", "busybox", "stdbuf") if not shutil.which(name)]
+        missing = [name for name in ("iw", "ip", "nmcli", "busybox") if not shutil.which(name)]
         require(not missing, "missing Linux tools - " + ", ".join(missing))
         require("udhcpc" in command("busybox", "--list").splitlines(), "BusyBox lacks udhcpc")
         require(not os.statvfs(tempfile.gettempdir()).f_flag & os.ST_NOEXEC, "DHCP hook needs executable temp storage")
@@ -342,7 +391,7 @@ class Radio(Resources):
                 "invalid recovery channel")
         frequencies = self.frequencies if channel is None else [channel]
         self.log(f"Starting passive 2.4 GHz scan on {self.wifi} (up to 18 seconds).")
-        completed = False
+        scan_pending = False
         step = "checking the reserved station"
         try:
             require(self.nm("STATE") == "10 (unmanaged)", "USB Wi-Fi station is no longer reserved")
@@ -352,21 +401,19 @@ class Radio(Resources):
                 step = "lowering the USB Wi-Fi link"
                 self.change("ip", "link", "set", "dev", self.wifi, "down")
                 time.sleep(1)
-            step = "starting the scan listener"
-            with scan_events() as events:
-                step = "bringing up the USB Wi-Fi link"
-                self.change("ip", "link", "set", "dev", self.wifi, "up")
+            step = "bringing up the USB Wi-Fi link"
+            self.change("ip", "link", "set", "dev", self.wifi, "up")
+            with scan_events(deadline) as (events, family):
                 step = "triggering the passive scan"
                 start = time.monotonic()
                 scan_deadline = min(deadline, start + (18 if channel is None else 5))
                 require(scan_deadline > start, "USB Wi-Fi scan deadline expired")
-                # iw event -t uses wall time. All timeouts and age checks use monotonic time.
-                issued = time.time()
+                scan_pending = True
                 self.change("iw", "dev", self.wifi, "scan", "trigger", "freq", *frequencies,
                             "flush", "passive", timeout=scan_deadline - start)
                 step = "waiting for scan events"
-                wait_for_scan(events, self.wifi, issued, scan_deadline)
-                completed = True
+                wait_for_scan(events, family, self.ifindex, scan_deadline)
+                scan_pending = False
             step = "reading the completed scan"
             try:
                 raw = self.read_completed_scan(deadline)
@@ -374,7 +421,7 @@ class Radio(Resources):
                 self.log("Reading the completed scan timed out. Retrying the same read once.")
                 raw = self.read_completed_scan(deadline)
         except (ScanFailure, subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
-            if not completed and not self.cycle_between_scans:
+            if scan_pending and not self.cycle_between_scans:
                 self.cycle_between_scans = True
                 self.log(f"Will bring only {self.wifi} down and back up before subsequent scans.")
             if isinstance(error, ScanFailure):

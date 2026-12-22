@@ -183,6 +183,8 @@ try:
         if original != [index, name]:
             replace_field(data, [index, name])
             record["selected"] = name
+            # A failed upgrade restores the previous selection. Uninstall goes back to the first one.
+            print(json.dumps({"path": str(path), "top": original, "selected": name}))
             print(json.dumps(record), flush=True)
             write_settings()
     elif action == "undo":
@@ -198,11 +200,17 @@ PY
 }
 
 save_selection() {
-    local dir=$1 previous='{}'
+    local dir=$1 previous='{}' record
     if [[ $mode != bench ]]; then return; fi
-    if [[ -f $dir/adapter.json ]]; then previous=$(<"$dir/adapter.json"); fi
-    operator_settings save "$adapter" "$stamp" "$previous" > "$work/adapter.json"
-    if [[ -s $work/adapter.json ]]; then
+    if [[ -f $dir/adapter.json ]]; then
+        previous=$(<"$dir/adapter.json")
+        cp -a -- "$dir/adapter.json" "$work/previous-adapter.json"
+    fi
+    operator_settings save "$adapter" "$stamp" "$previous" > "$work/selection"
+    if [[ -s $work/selection ]]; then
+        # Only use the undo record after the operator's settings write succeeds.
+        { read -r undo_selection; read -r record; } < "$work/selection"
+        printf '%s\n' "$record" > "$work/adapter.json"
         mv -- "$work/adapter.json" "$dir/adapter.json"
         echo "Saved wifi_adapter in .test_results/secrets.json."
     fi
@@ -329,11 +337,22 @@ fi
 
 work=$(mktemp -d /var/lib/.ruuvi-bench.XXXXXXXX)
 rollback=false
+undo_selection=
 finish() {
     local status=$?
     trap - EXIT
     if [[ $rollback == true ]]; then
         echo "Install failed. Restoring the previous state." >&2
+        # On a first install the snapshot may already be the published uninstall record.
+        if [[ ! -d $work/before ]]; then mv -- "$state" "$work/before"; fi
+        if [[ -n $undo_selection ]]; then
+            operator_settings undo "$undo_selection" || echo "Check the saved wifi_adapter manually." >&2
+            if [[ -f $work/previous-adapter.json ]]; then
+                mv -- "$work/previous-adapter.json" "$state/adapter.json"
+            elif [[ -d $state ]]; then
+                rm -f -- "$state/adapter.json"
+            fi
+        fi
         restore "$work/before"
     fi
     rm -r -- "$work"
@@ -376,13 +395,15 @@ for target in "${targets[@]}"; do
     cp -a --remove-destination -- "$work/${target##*/}" "$target"
 done
 systemctl daemon-reload
-systemctl enable --now "$socket"
-systemctl is-active --quiet "$socket"
+# Create the boot link now, but keep the socket closed while settings can still fail.
+systemctl enable "$socket"
 if [[ -d $state ]]; then
     save_selection "$state"
 else
     save_selection "$work/before"
     mv -- "$work/before" "$state"
 fi
+# Start synchronously as the final step. A new client must never block settings rollback.
+systemctl start "$socket"
 rollback=false
 echo "Bench service installed. Sign out and back in after group changes."
