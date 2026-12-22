@@ -20,6 +20,7 @@ from configure_evidence import MAC, Missing, require
 VERSION = 7
 LAN_VERSION = 6
 MONITOR = "wpsmon0"
+MONITOR_PATH = Path("/sys/class/net", MONITOR)
 INVALID = "invalid assessment request"
 DURATIONS = {"router": 2, "control": 6, "extend": 12, "window": 120}
 MAX_CAPTURE = 16 * 1024 * 1024
@@ -84,6 +85,7 @@ class Monitor:
                 and str(request["frequency"]) in station.frequencies and not station.lease, INVALID)
         station.check_device()
         self.station = station
+        self.created = False
         self.index = None
         self.observed = False
         self.phy = phy(station.wifi)
@@ -92,10 +94,26 @@ class Monitor:
         station.reference_mac = unicast(request["bssid"])
         station.reference_frequency = str(request["frequency"])
 
+    @staticmethod
+    def initial_index() -> int:
+        # Pin the index immediately after creation. Never wait for the name to
+        # reappear or accept a new index during retries, even on the same PHY.
+        try:
+            return int((MONITOR_PATH / "ifindex").read_text(encoding="ascii"))
+        except OSError:
+            return socket.if_nametoindex(MONITOR)
+
     def owned(self) -> str:
         self.station.check_device()
-        require(self.index is not None and socket.if_nametoindex(MONITOR) == self.index,
-                "monitor interface missing or replaced")
+        require(self.index is not None, "unknown monitor interface index")
+        for attempt in range(3):
+            try:
+                require(socket.if_nametoindex(MONITOR) == self.index, "monitor interface missing or replaced")
+                break
+            except OSError as error:
+                if attempt == 2:
+                    raise Missing("cannot verify monitor interface index") from error
+                time.sleep(0.05)
         info = radio.command("iw", "dev", MONITOR, "info")
         require(re.search(r"(?m)^\s*type monitor$", info) and re.search(rf"(?m)^\s*wiphy {self.phy}$", info),
                 "wrong monitor type or PHY")
@@ -106,19 +124,24 @@ class Monitor:
                 "monitor is off the selected channel")
 
     def remove(self) -> None:
-        if self.index is not None:
+        if self.created:
             self.owned()
             self.station.change("iw", "dev", MONITOR, "del")
-            require(not Path("/sys/class/net", MONITOR).exists(), "monitor removal unverified")
+            require(not MONITOR_PATH.exists(), "monitor removal unverified")
             self.index = None
+            self.created = False
 
     def start(self) -> None:
         require(self.observed and not self.station.lease, "monitor requires a reference scan and no lease")
-        if self.index is None:
-            require(not Path("/sys/class/net", MONITOR).exists(), "wpsmon0 is already in use")
+        if not self.created:
+            require(not MONITOR_PATH.exists(), "wpsmon0 is already in use")
             self.station.change("ip", "link", "set", "dev", self.station.wifi, "down")
             self.station.change("iw", "dev", self.station.wifi, "interface", "add", MONITOR, "type", "monitor")
-            self.index = socket.if_nametoindex(MONITOR)
+            self.created = True
+            try:
+                self.index = self.initial_index()
+            except (OSError, ValueError) as error:
+                raise Missing("cannot record monitor interface index") from error
         frequency = self.station.reference_frequency
         for attempt in range(6):
             self.owned()
@@ -264,7 +287,7 @@ def lan(channel, request: dict, policy, target, ready, send, receive, *, lan_onl
         if not version or tuple(map(int, version.groups())) < (7, 40):
             raise Missing("bench service requires Nmap 7.40 or newer")
         if not lan_only:
-            require(not Path("/sys/class/net", MONITOR).exists(), "wpsmon0 is already in use")
+            require(not MONITOR_PATH.exists(), "wpsmon0 is already in use")
         send(channel, {"ok": version[0]})
         return
     if request == {"op": "udp", "phase": "probe"}:

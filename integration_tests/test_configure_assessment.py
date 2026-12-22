@@ -56,8 +56,11 @@ class MonitorTests(unittest.TestCase):
         station = fake_radio()
         station.frequencies = ["2412", "2437"]
         station.wifi = CFG.adapter
-        station.cleanup.side_effect = lambda name, fn: fn()
+        resources = radio.Resources()
+        station.cleanup.side_effect = resources.cleanup
+        station.close.return_value = resources.cleanup_errors
         with patch.object(Path, "exists", return_value=False), \
+                patch.object(Path, "read_text", return_value="7\n"), \
                 patch("socket.if_nametoindex", return_value=7) as index, \
                 patch.object(radio, "command", return_value=INFO + "\t* monitor\n") as command:
             yield station, index, command
@@ -143,6 +146,87 @@ class MonitorTests(unittest.TestCase):
             command.return_value = "wiphy 1\n"
             with self.assertRaisesRegex(Missing, "monitor mode"):
                 assessment.Monitor(station, dict(AP, op="reference"))
+            station.change.assert_not_called()
+
+    def test_transient_monitor_index_failure_recovers_without_recreating_interface(self):
+        with self.station() as (station, index, _), patch.object(assessment.time, "sleep"):
+            monitor = assessment.Monitor(station, dict(AP, op="reference"))
+            monitor.observed = True
+            index.side_effect = [OSError("temporarily unavailable"), 7, 7, 7]
+            monitor.start()
+            monitor.remove()
+            monitor.remove()
+            add = call("iw", "dev", CFG.adapter, "interface", "add", "wpsmon0", "type", "monitor")
+            self.assertEqual(1, station.change.call_args_list.count(add))
+            self.assertEqual(1, station.change.call_args_list.count(call("iw", "dev", "wpsmon0", "del")))
+
+    def test_cleanup_can_verify_monitor_after_startup_lookups_fail(self):
+        with self.station() as (station, index, _), patch.object(assessment.time, "sleep"):
+            monitor = assessment.Monitor(station, dict(AP, op="reference"))
+            monitor.observed = True
+            index.side_effect = OSError("temporarily unavailable")
+            with self.assertRaisesRegex(Missing, "monitor interface index"):
+                monitor.start()
+            self.assertEqual(3, index.call_count)
+            station.change.reset_mock()
+            index.side_effect = None
+            monitor.remove()
+            station.change.assert_called_once_with("iw", "dev", "wpsmon0", "del")
+
+    def test_persistent_monitor_index_failure_reports_unverified_restoration(self):
+        with self.station() as (station, index, _), patch.object(assessment.time, "sleep"), \
+                connection(station, DHCP_POLICY) as (client, worker):
+            upgrade(client)
+            prepare(client)
+            client.call("reference", **AP)
+            client.call("scan", milliseconds=25000)
+            index.side_effect = OSError("index unavailable")
+            service.send(client.channel, {"op": "monitor"})
+            reply = service.receive(client.channel)
+            self.assertIn("monitor interface index", reply["error"])
+            self.assertFalse(reply["restored"])
+            self.assertFalse(worker.result(timeout=2))
+            self.assertEqual(["monitor interface"], station.close.return_value)
+            self.assertNotIn(call("iw", "dev", "wpsmon0", "del"), station.change.call_args_list)
+
+    def test_monitor_replaced_during_index_retry_is_never_configured_or_deleted(self):
+        with self.station() as (station, index, _), patch.object(assessment.time, "sleep"):
+            monitor = assessment.Monitor(station, dict(AP, op="reference"))
+            monitor.observed = True
+            index.side_effect = [OSError("temporarily unavailable"), 88, 88]
+            with self.assertRaisesRegex(Missing, "replaced"):
+                monitor.start()
+            with self.assertRaisesRegex(Missing, "replaced"):
+                monitor.remove()
+            self.assertEqual([call("ip", "link", "set", "dev", CFG.adapter, "down"),
+                              call("iw", "dev", CFG.adapter, "interface", "add", "wpsmon0", "type", "monitor")],
+                             station.change.call_args_list)
+
+    def test_monitor_uses_immediate_index_lookup_if_sysfs_read_fails(self):
+        with self.station() as (station, index, _), patch.object(Path, "read_text", side_effect=OSError):
+            monitor = assessment.Monitor(station, dict(AP, op="reference"))
+            monitor.observed = True
+            monitor.start()
+            self.assertEqual(7, monitor.index)
+            station.change.reset_mock()
+            index.return_value = 88
+            with self.assertRaisesRegex(Missing, "replaced"):
+                monitor.remove()
+            station.change.assert_not_called()
+
+    def test_unidentified_monitor_is_never_claimed_later_by_name(self):
+        with self.station() as (station, index, _), patch.object(Path, "read_text", side_effect=OSError):
+            monitor = assessment.Monitor(station, dict(AP, op="reference"))
+            monitor.observed = True
+            index.side_effect = OSError("index unavailable")
+            with self.assertRaisesRegex(Missing, "monitor interface index"):
+                monitor.start()
+            index.assert_called_once_with("wpsmon0")
+            station.change.reset_mock()
+            index.side_effect = None
+            index.return_value = 88
+            with self.assertRaises(Missing):
+                monitor.remove()
             station.change.assert_not_called()
 
     def test_session_cleanup_retries_unverified_monitor_removal(self):
