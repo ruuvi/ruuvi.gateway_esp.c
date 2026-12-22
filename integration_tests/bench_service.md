@@ -103,3 +103,8 @@ the same checkout and operator login. Keep the installation record in
 `/var/lib/ruuvi-bench-install/` until removal completes. The installer uses
 that record to restore the previous files and socket state and undo its group
 changes. Sign out and back in after a group membership change.
+
+The installer checks the numeric group ID before undoing membership changes. If
+the group was replaced, review its membership before retrying. If an older
+installation has no recorded group ID, have an administrator verify the group
+and remove the operator's membership if appropriate, then rerun uninstall.

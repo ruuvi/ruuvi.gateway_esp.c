@@ -31,7 +31,9 @@ case ${0##*/} in
         users=""
         if [[ -f member ]]; then users=operator; fi
         if [[ -f other ]]; then users=${users:+$users,}someone; fi
-        echo "ruuvi-bench:x:1234:$users" ;;
+        gid=1234
+        if [[ -s group ]]; then gid=$(<group); fi
+        echo "ruuvi-bench:x:$gid:$users" ;;
     groupadd) [[ $* == "--system ruuvi-bench" && ! -f group ]]; touch group ;;
     groupdel) [[ $1 == ruuvi-bench && ! -f member && ! -f other ]]; rm group ;;
     gpasswd)
@@ -53,7 +55,8 @@ case ${0##*/} in
                 fi
                 touch active ;;
             stop) rm active ;;
-            daemon-reload) ;;
+            daemon-reload)
+                if [[ -f replace-group-on-reload ]]; then echo 9999 > group; fi ;;
             enable)
                 [[ $* == 'enable ruuvi-bench.socket' || $* == 'enable --now ruuvi-bench.socket' ]]
                 unit="$PWD/etc/systemd/system/ruuvi-bench.socket"
@@ -365,6 +368,51 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((self.root / "member").exists() and (self.root / "group").exists())
         self.assertTrue((self.library / "other").exists())
         self.assertFalse((self.library / HELPERS[1]).exists())
+
+    def test_replaced_existing_group_blocks_uninstall_before_any_changes(self):
+        group = self.root / "group"
+        group.write_text("2345")
+        self.invoke("install")
+        self.assertIn("up to date", self.invoke("install"))
+        group.write_text("9876")
+        self.assertIn("group has been replaced", self.invoke("uninstall", ok=False))
+        self.assertTrue((self.root / "member").exists())
+        self.assertTrue((self.root / "active").exists())
+        self.assertTrue(self.policy.exists() and self.state.exists() and self.link.is_symlink())
+        self.assertEqual("9876", group.read_text())
+
+        # An update must not add the operator to the replacement group either.
+        (self.root / "member").unlink()
+        self.assertIn("group has been replaced", self.invoke("install", ok=False))
+        self.assertFalse((self.root / "member").exists())
+        self.assertTrue((self.root / "active").exists())
+
+    def test_uninstall_rechecks_group_identity_before_removing_membership(self):
+        (self.root / "group").touch()
+        self.invoke("install")
+        (self.root / "replace-group-on-reload").touch()
+        self.assertIn("group has been replaced", self.invoke("uninstall", ok=False))
+        self.assertTrue((self.root / "member").exists())
+        self.assertTrue(self.state.exists())
+
+    def test_legacy_member_marker_requires_a_known_group_id(self):
+        # Older installers stored a GID only if they also created the group.
+        self.invoke("install")
+        (self.state / "add-member").write_text("")
+        self.invoke("uninstall")
+        self.assert_clean()
+
+        group = self.root / "group"
+        group.touch()
+        self.invoke("install")
+        (self.state / "add-member").write_text("")
+        self.assertIn("no recorded group ID", self.invoke("uninstall", ok=False))
+        self.assertTrue((self.root / "member").exists())
+        self.assertTrue((self.root / "active").exists())
+        (self.root / "member").unlink()
+        self.invoke("uninstall")
+        self.assertTrue(group.exists())
+        self.assertFalse(self.state.exists())
 
     def test_group_and_other_users_survive(self):
         (self.root / "group").touch()

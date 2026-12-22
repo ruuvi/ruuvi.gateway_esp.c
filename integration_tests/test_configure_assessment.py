@@ -145,6 +145,33 @@ class MonitorTests(unittest.TestCase):
                 assessment.Monitor(station, dict(AP, op="reference"))
             station.change.assert_not_called()
 
+    def test_session_cleanup_retries_unverified_monitor_removal(self):
+        with self.station() as (station, _, _), connection(station, DHCP_POLICY) as (client, worker):
+            upgrade(client)
+            prepare(client)
+            client.call("reference", **AP)
+            client.call("scan", milliseconds=25000)
+            client.call("monitor")
+            with patch.object(Path, "exists", side_effect=[True, False]):
+                with self.assertRaisesRegex(Missing, "monitor removal unverified"):
+                    client.call("station")
+                self.assertTrue(worker.result(timeout=2))
+            self.assertEqual(2, station.change.call_args_list.count(call("iw", "dev", "wpsmon0", "del")))
+            station.close.assert_called_once()
+
+    def test_monitor_removal_retry_rechecks_interface_identity(self):
+        with self.station() as (station, index, _):
+            monitor = assessment.Monitor(station, dict(AP, op="reference"))
+            monitor.observed = True
+            monitor.start()
+            station.change.reset_mock()
+            with patch.object(Path, "exists", return_value=True), self.assertRaisesRegex(Missing, "unverified"):
+                monitor.remove()
+            index.return_value = 88
+            with self.assertRaisesRegex(Missing, "replaced"):
+                monitor.remove()
+            station.change.assert_called_once_with("iw", "dev", "wpsmon0", "del")
+
     def test_replaced_or_foreign_monitor_never_deleted(self):
         with self.station() as (station, index, command):
             monitor = assessment.Monitor(station, dict(AP, op="reference"))

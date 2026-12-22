@@ -109,8 +109,8 @@ class Monitor:
         if self.index is not None:
             self.owned()
             self.station.change("iw", "dev", MONITOR, "del")
-            self.index = None
             require(not Path("/sys/class/net", MONITOR).exists(), "monitor removal unverified")
+            self.index = None
 
     def start(self) -> None:
         require(self.observed and not self.station.lease, "monitor requires a reference scan and no lease")

@@ -222,6 +222,21 @@ member() {
     [[ " $groups " == *" $group "* ]]
 }
 
+check_group_id() {
+    local dir=$1 gid=$2 expected
+    [[ $gid =~ ^[0-9]+$ ]] || die "Cannot verify the service group ID."
+    # Older records have an empty add-member marker. Only add-group can identify that group.
+    if [[ -f $dir/add-group ]]; then
+        expected=$(<"$dir/add-group")
+    elif [[ -f $dir/add-member ]]; then
+        expected=$(<"$dir/add-member")
+    else
+        return 0
+    fi
+    [[ -n $expected ]] || die "Installation has no recorded group ID. Review membership manually before uninstalling."
+    [[ $expected == "$gid" ]] || die "The service group has been replaced. Review its membership."
+}
+
 snapshot() {
     local dir=$1 file
     mkdir -m 700 "$dir"
@@ -238,18 +253,19 @@ snapshot() {
 }
 
 restore() {
-    local dir=$1 file operator uid record gid users
+    local dir=$1 file operator uid record gid users remove_member=false
     read -r operator uid < "$dir/operator"
     if [[ -f $dir/add-link && -L $link ]]; then
         [[ $(readlink -f "$link") == "$units/$socket" ]] || die "Socket enablement link has changed."
     fi
     if record=$(getent group "$group"); then
         IFS=: read -r _ _ gid users <<< "$record"
-        if [[ -f $dir/add-group && $(<"$dir/add-group") != "$gid" ]]; then
-            die "The service group has been replaced. Review its membership."
-        fi
         if [[ -f $dir/add-member && ,$users, == *",$operator,"* ]]; then
             [[ $(id -u "$operator") == "$uid" ]] || die "The original operator account has changed."
+            remove_member=true
+        fi
+        if [[ $remove_member == true || -f $dir/add-group ]]; then
+            check_group_id "$dir" "$gid"
         fi
     fi
     stop_listener
@@ -269,17 +285,19 @@ restore() {
     systemctl daemon-reload
     if [[ -f $dir/was-active ]]; then systemctl start "$socket"; fi
 
-    if [[ -n $record ]]; then
-        if [[ -f $dir/add-member && ,$users, == *",$operator,"* ]]; then
-            gpasswd --delete "$operator" "$group"
-        fi
-        if [[ -f $dir/add-group ]]; then
-            record=$(getent group "$group")
-            if [[ -z ${record##*:} ]]; then
-                groupdel "$group"
-            else
-                printf 'Keeping %s because other users have joined it.\n' "$group"
-            fi
+    # Recheck after restoring files and reloading systemd, immediately before each change.
+    if [[ $remove_member == true ]]; then
+        check_group_id "$dir" "$(getent group "$group" | cut -d: -f3)"
+        gpasswd --delete "$operator" "$group"
+    fi
+    if [[ -n $record && -f $dir/add-group ]]; then
+        record=$(getent group "$group")
+        IFS=: read -r _ _ gid users <<< "$record"
+        check_group_id "$dir" "$gid"
+        if [[ -z $users ]]; then
+            groupdel "$group"
+        else
+            printf 'Keeping %s because other users have joined it.\n' "$group"
         fi
     fi
 }
@@ -314,6 +332,9 @@ fi
    $(id -u "$SUDO_USER") == "$SUDO_UID" ]] || die "Use sudo from a non-root operator account."
 if [[ -d $state && $(<"$state/operator") != "$SUDO_USER $SUDO_UID" ]]; then
     die "Run install from the original operator's login, or uninstall first."
+fi
+if [[ -f $state/add-group || -f $state/add-member ]]; then
+    check_group_id "$state" "$(getent group "$group" | cut -d: -f3)"
 fi
 if [[ -L $link || -e $link ]]; then
     [[ -L $link && $(readlink -f "$link") == "$units/$socket" ]] || die "Unexpected socket enablement link."
@@ -387,8 +408,11 @@ if ! getent group "$group" >/dev/null; then
     getent group "$group" | cut -d: -f3 > "$work/before/add-group"
 fi
 if ! member "$SUDO_USER"; then
+    gid=$(getent group "$group" | cut -d: -f3)
+    check_group_id "$state" "$gid"
+    check_group_id "$work/before" "$gid"
     gpasswd --add "$SUDO_USER" "$group"
-    touch "$work/before/add-member"
+    printf '%s\n' "$gid" > "$work/before/add-member"
 fi
 if [[ ! -d $library ]]; then install -d -o root -g root -m 0755 "$library"; fi
 for target in "${targets[@]}"; do
