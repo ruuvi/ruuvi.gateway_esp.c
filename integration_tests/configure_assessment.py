@@ -86,6 +86,7 @@ class Monitor:
         station.check_device()
         self.station = station
         self.created = False
+        self.add_timed_out = False
         self.index = None
         self.observed = False
         self.phy = phy(station.wifi)
@@ -124,6 +125,11 @@ class Monitor:
                 "monitor is off the selected channel")
 
     def remove(self) -> None:
+        if self.add_timed_out:
+            # The kernel may have completed the add. Without a confirmed
+            # creation we cannot claim or delete an interface by name.
+            require(not MONITOR_PATH.exists(), "monitor creation unverified")
+            self.add_timed_out = False
         if self.created:
             self.owned()
             self.station.change("iw", "dev", MONITOR, "del")
@@ -136,7 +142,11 @@ class Monitor:
         if not self.created:
             require(not MONITOR_PATH.exists(), "wpsmon0 is already in use")
             self.station.change("ip", "link", "set", "dev", self.station.wifi, "down")
-            self.station.change("iw", "dev", self.station.wifi, "interface", "add", MONITOR, "type", "monitor")
+            try:
+                self.station.change("iw", "dev", self.station.wifi, "interface", "add", MONITOR, "type", "monitor")
+            except subprocess.TimeoutExpired as error:
+                self.add_timed_out = True
+                raise Missing("monitor creation timed out") from error
             self.created = True
             try:
                 self.index = self.initial_index()

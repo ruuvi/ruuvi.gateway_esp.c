@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import NamedTuple
@@ -525,14 +526,23 @@ def serve(channel: socket.socket, policy: Policy) -> bool:
     return restored
 
 
+def install_shutdown_handler(channel: socket.socket) -> None:
+    def stop(_signum, _frame):
+        # Wake both idle reads and stalled evidence writes. Do not interrupt
+        # cleanup registration or raise if the channel has already closed.
+        with suppress(OSError):
+            channel.shutdown(socket.SHUT_RDWR)
+
+    signal.signal(signal.SIGTERM, stop)
+
+
 def run_service() -> int:
     require(sys.flags.isolated and sys.flags.no_site and os.geteuid() == 0, "use the installed systemd unit")
     os.environ.clear()
     os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C")
     with socket.socket(fileno=0) as channel:
         require(channel.family == socket.AF_UNIX and channel.type == socket.SOCK_SEQPACKET, INVALID)
-        # Wake a blocked receive on systemd stop. Let any operation finish registering its cleanup first.
-        signal.signal(signal.SIGTERM, lambda *_: channel.shutdown(socket.SHUT_RD))
+        install_shutdown_handler(channel)
         try:
             policy = read_policy()
             linux_radio.Radio.check_privileges()

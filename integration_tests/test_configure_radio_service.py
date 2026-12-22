@@ -922,6 +922,68 @@ class LinuxRadioTests(unittest.TestCase):
             self.station.scan(55)
         self.assertFalse(any(args[:3] == ("ip", "link", "set") for args in self.commands))
 
+    def simulate_restore_timeout(self, failures, *, applied=False, replaced=False):
+        self.reserve_radio()
+        restore = ("nmcli", "device", "set", CFG.adapter, "managed", "yes", "autoconnect", "no")
+        attempts = Mock()
+
+        def command(*args, **kwargs):
+            if args == restore:
+                attempts()
+                if attempts.call_count <= failures:
+                    if applied:
+                        self.shell(*args)
+                    if replaced:
+                        self.replace(socket, "if_nametoindex", return_value=8)
+                    raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return self.shell(*args, **kwargs)
+
+        self.replace(radio, "command", side_effect=command)
+        return attempts
+
+    def test_network_manager_restore_retries_transient_timeout(self):
+        attempts = self.simulate_restore_timeout(1)
+        self.assertEqual([], self.station.close())
+        self.assertEqual(2, attempts.call_count)
+        self.assertTrue(self.managed)
+        self.lock.close.assert_called_once()
+
+    def test_network_manager_restore_verifies_late_success_without_repeating_change(self):
+        attempts = self.simulate_restore_timeout(1, applied=True)
+        self.assertEqual([], self.station.close())
+        attempts.assert_called_once()
+        self.assertTrue(self.managed)
+
+    def test_network_manager_restore_retries_timed_out_state_read_without_rewriting_settings(self):
+        attempts = self.simulate_restore_timeout(0)
+        self.replace(self.station, "nm", side_effect=[subprocess.TimeoutExpired("nmcli", 5),
+                                                      "30 (disconnected)", "no"])
+        self.assertEqual([], self.station.close())
+        attempts.assert_called_once()
+        self.assertTrue(self.managed)
+
+    def test_network_manager_late_success_still_requires_original_routes(self):
+        attempts = self.simulate_restore_timeout(1, applied=True)
+        self.replace(self.station, "routing", return_value=[])
+        self.assertEqual(["NetworkManager or routing"], self.station.close())
+        attempts.assert_called_once()
+        self.assertTrue(self.managed)
+        self.lock.close.assert_called_once()
+
+    def test_network_manager_restore_timeout_never_retries_on_replacement(self):
+        attempts = self.simulate_restore_timeout(1, replaced=True)
+        self.assertEqual(["NetworkManager or routing"], self.station.close())
+        attempts.assert_called_once()
+        self.assertFalse(self.managed)
+        self.lock.close.assert_called_once()
+
+    def test_network_manager_restore_bounds_retries_and_reports_persistent_timeout(self):
+        attempts = self.simulate_restore_timeout(10)
+        self.assertEqual(["NetworkManager or routing"], self.station.close())
+        self.assertEqual(3, attempts.call_count)
+        self.assertFalse(self.managed)
+        self.lock.close.assert_called_once()
+
     def test_dedicated_station_and_scoped_dhcp_lifecycle(self):
         self.reserve_radio()
         self.assertFalse(self.managed)

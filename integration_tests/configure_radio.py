@@ -317,11 +317,28 @@ class Radio(Resources):
         self.check_device()
         return command(*args, timeout=timeout)
 
+    def management_restored(self, auto: str) -> bool:
+        self.check_device()
+        try:
+            return self.nm("STATE") == "30 (disconnected)" and self.nm("AUTOCONNECT") == auto
+        except subprocess.TimeoutExpired:
+            return False
+
     def restore(self, auto: str, up: bool, defaults: list) -> None:
-        self.change("nmcli", "device", "set", self.wifi, "managed", "yes", "autoconnect", auto)
+        for attempt in range(3):
+            try:
+                self.change("nmcli", "device", "set", self.wifi, "managed", "yes", "autoconnect", auto)
+                break
+            except subprocess.TimeoutExpired:
+                # NetworkManager may have applied the settings before nmcli timed out.
+                if self.management_restored(auto):
+                    break
+                if attempt == 2:
+                    raise
+                time.sleep(0.25)
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
-            if self.nm("STATE") == "30 (disconnected)" and self.nm("AUTOCONNECT") == auto and self.link_up() == up:
+            if self.management_restored(auto) and self.link_up() == up:
                 break
             time.sleep(0.25)
         else:

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import socket
 import subprocess
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from queue import Queue
 from unittest.mock import MagicMock, Mock, call, patch
 
 import configure_assessment as assessment
@@ -147,6 +150,27 @@ class MonitorTests(unittest.TestCase):
             with self.assertRaisesRegex(Missing, "monitor mode"):
                 assessment.Monitor(station, dict(AP, op="reference"))
             station.change.assert_not_called()
+
+    def test_timed_out_monitor_add_requires_verified_absence(self):
+        for present in (True, False):
+            with self.subTest(present=present), self.station() as (station, index, _), \
+                    connection(station, DHCP_POLICY) as (client, worker):
+                upgrade(client)
+                prepare(client)
+                client.call("reference", **AP)
+                client.call("scan", milliseconds=25000)
+                station.change.side_effect = [None, subprocess.TimeoutExpired("iw", 5)]
+                with patch.object(Path, "exists", side_effect=[False, present]):
+                    service.send(client.channel, {"op": "monitor"})
+                    reply = service.receive(client.channel)
+                    self.assertIs(not present, reply["restored"])
+                    self.assertIn("monitor creation timed out", reply["error"])
+                    self.assertIs(not present, worker.result(timeout=2))
+                index.assert_not_called()
+                self.assertEqual([call("ip", "link", "set", "dev", CFG.adapter, "down"),
+                                  call("iw", "dev", CFG.adapter, "interface", "add", "wpsmon0", "type", "monitor")],
+                                 station.change.call_args_list)
+                station.close.assert_called_once()
 
     def test_transient_monitor_index_failure_recovers_without_recreating_interface(self):
         with self.station() as (station, index, _), patch.object(assessment.time, "sleep"):
@@ -289,6 +313,41 @@ class MonitorTests(unittest.TestCase):
             with self.assertRaisesRegex(Missing, "off the selected"):
                 monitor.capture(Mock(), {"op": "capture", "purpose": "router"}, Mock())
             launch.assert_not_called()
+
+    def test_shutdown_interrupts_stalled_monitor_transfer_before_client_disconnect(self):
+        # Leave the client open without draining the evidence. The entire
+        # capture cannot fit in the server socket's send buffer.
+        sending = Queue()
+        send_file = assessment.send_file
+
+        def transfer(channel, stream, size):
+            channel.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+            sending.put(channel)
+            send_file(channel, stream, size)
+
+        def capture(_command, *, stdout, **_kwargs):
+            stdout.write(b"\0" * (1024 * 1024))
+            return finished()
+
+        with self.station() as (station, _, _), patch.object(subprocess, "Popen", side_effect=capture), \
+                patch.object(assessment, "send_file", side_effect=transfer), \
+                connection(station, DHCP_POLICY) as (client, worker):
+            upgrade(client)
+            prepare(client)
+            client.call("reference", **AP)
+            client.call("scan", milliseconds=25000)
+            client.call("monitor")
+            service.send(client.channel, {"op": "capture", "purpose": "router"})
+            self.assertEqual(1024 * 1024, service.receive(client.channel)["ok"]["size"])
+            with patch.object(signal, "signal") as register:
+                service.install_shutdown_handler(sending.get(timeout=2))
+            signum, handler = register.call_args.args
+            self.assertEqual(signal.SIGTERM, signum)
+            handler(signum, None)
+            self.assertTrue(worker.result(timeout=2))
+            station.change.assert_any_call("iw", "dev", "wpsmon0", "del")
+            station.close.assert_called_once()
+            handler(signum, None)  # A second stop after the channel closed is harmless.
 
     def test_aborted_window_kills_child_and_removes_monitor_before_restoration(self):
         process = finished()
