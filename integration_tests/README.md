@@ -2,6 +2,10 @@
 
 This directory contains description of integration tests for Ruuvi Gateway.
 
+The [Linux bench service](bench_service.md) handles privileged network operations
+for CRA and guide tests. See the guide for installation, access checks and removal.
+The `tst-XXX.sh` scripts below do not require the service.
+
 ## Preparation of the environment
 
 1. Install Ruuvi Gateway firmware on the Gateway.
