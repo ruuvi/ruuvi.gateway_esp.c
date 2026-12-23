@@ -146,12 +146,75 @@ for the last case. To repeat one case, append `--case` and its name.
 | `cancel` | The client sends itself SIGINT after takeover and the initial scan. It requests a clean close. Leave CONFIGURE alone. |
 | `monitor` | The client verifies `wpsmon0` on the reserved radio and lab AP channel, then requests an acknowledged close. |
 | `disconnect` | The client drops the socket while the monitor is active. The service must clean up on EOF. |
-| `stop` | The client holds the socket open. Within two minutes run the printed `sudo systemctl stop …` command in a second terminal. Use only the exact instance printed for this run. |
+| `stop` | Open a second terminal with sudo access. Press Enter in the validator terminal when ready, then run the newly printed command in the second terminal. |
 
-For `stop` the validator matches the PID on a fresh socket reply to the active
-systemd instance and rechecks it before stopping. If the operator already has
-permission to stop that instance without authentication, append `--systemctl-stop`
-to automate this step. The script never runs `sudo` or stops the listener.
+The readiness prompt has no timeout. Press Ctrl+C to cancel before the validator
+opens the stop session or reserves the adapter. After Enter it rechecks the host,
+creates the monitor and verifies the worker PID against the active systemd
+instance. **The two-minute window starts when the command appears.** Use only
+the command printed for that session. If you miss the window, wait for cleanup
+and retry just this case.
+
+```bash
+/usr/bin/python3 -E -S -B validate_bench_service.py --live --case stop
+```
+
+If the operator already has permission to stop that instance without authentication,
+append `--systemctl-stop` to skip the prompt and automate the stop. The script
+never runs `sudo` or stops the listener.
+
+### Private results
+
+Each operator run of `--check` or `--live` prints its new directory under
+`.test_results/bench-service/<UTC timestamp>/`. The directory is private
+(mode `0700`) and each file is owner-only (mode `0600`).
+
+| File | Contents |
+| --- | --- |
+| `validation.log` | Timestamped progress, built-in HTTP checks, restoration and the final verdict. |
+| `report.json` | Overall outcome, exit code, case durations, HTTP metadata, restoration results and failure reasons, including on Ctrl+C. |
+| `uart.log` | Raw serial bytes, only when you request UART capture. Treat this file as sensitive. |
+
+The built-in client accepts plain and gzip-compressed responses. It limits both
+the received body and the decoded body to 1 MiB each. For the wizard check,
+look for `HTTP  GET /` in the log. A non-200 status, invalid gzip and missing
+wizard text after decoding indicate different failures. The JSON `http` entries
+give the path, status, encoding and byte counts. A null `decoded_bytes` means
+decoding failed or the client skipped the response body.
+
+The diagnostic log and JSON omit HTTP bodies, cookies, credentials and serial
+content. Review the files before sharing them. A passing cleanup check confirms
+host restoration even if the case itself failed. After a failure, allow the
+hotspot to expire before repeating just that case.
+
+```bash
+/usr/bin/python3 -E -S -B validate_bench_service.py --live --case hotspot
+```
+
+### Optional UART capture
+
+Leave UART disabled for normal validation. To record serial output, connect the
+Gateway USB cable, close other serial readers and confirm the operator has
+access to the correct device. Replace `/dev/ttyUSB0` with the Gateway's port.
+
+```bash
+/usr/bin/python3 -E -S -B validate_bench_service.py --live --case hotspot --uart /dev/ttyUSB0
+```
+
+Alternatively set the top-level `uart_port` in `.test_results/secrets.json`
+and pass `--uart` without a device. An explicit port overrides that setting.
+The validator never guesses a device. Only `--live` accepts `--uart`.
+
+The validator opens the port once at 115200 baud, 8N1, and reads through host
+cleanup. It uses the Linux standard library, takes an advisory lock and releases
+DTR and RTS together to reduce the risk of resetting the ESP32. It sends no
+serial commands. A USB driver can still change control lines on open. Keep
+CONFIGURE released during the two-second startup check. If the validator detects
+a restart or configuration erase, verify Gateway recovery before retrying.
+
+A requested capture must receive data. A disconnect, an empty capture or
+exceeding the 64 MiB capture limit fails the run. The separate `uart.log` is
+unredacted and can contain credentials or device identifiers. Keep it private.
 
 ### Optional DOC-008 browser checks
 
@@ -171,7 +234,10 @@ With this option, `--check` adds a blank browser launch. In a live run the
 `hotspot` case uses the guide's `--live --uplink current --no-uart` mode.
 It assumes the default Gateway LAN access mode and writes its private report
 to `.test_results/DOC-008/` in the guide checkout. Follow its button prompt once.
-The other cases still run directly against the installed service.
+The validator records the guide verdict in its own report. See the guide
+report for browser and portal details. If you select `--uart`, only the
+validator opens the serial port. The other cases still run directly against
+the installed service.
 
 ### Evaluate the result
 
@@ -198,8 +264,8 @@ If a case fails, close any wizard, allow natural hotspot expiry and have the
 administrator verify host networking before retrying. Avoid deleting a monitor
 by name or changing adapter settings without checking ownership and the original
 state. The built-in hotspot case uses read-only HTTP requests. Only the optional
-guide exercises the browser and portal DNS. Neither path resets the Gateway,
-changes its profile or captures boot traffic.
+guide exercises the browser and portal DNS. Neither path requests a Gateway
+reset, changes the saved profile or captures boot DHCP traffic.
 
 ## Uninstall
 

@@ -12,7 +12,9 @@ The `tst-XXX.sh` scripts below do not require the service.
 To [validate the installed bench service](bench_service.md#validate-a-full-installation-on-the-bench),
 use a configured Gateway and skip the generic preparation below. Start with
 `/usr/bin/python3 -E -S -B validate_bench_service.py --check` in this directory.
-Only `--live` takes over the spare adapter.
+Only `--live` takes over the spare adapter. Both modes save a
+[private log and JSON report](bench_service.md#private-results). Live runs can also
+[capture UART output](bench_service.md#optional-uart-capture) with `--uart`.
 
 ## Preparation of the environment
 
