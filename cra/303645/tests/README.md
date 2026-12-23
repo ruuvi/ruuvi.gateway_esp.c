@@ -334,7 +334,10 @@ run `.venv/bin/python -m coverage html` and open `htmlcov/index.html`.
 ## Continuous integration
 
 [`../../../.github/workflows/cra-python-tests.yml`](../../../.github/workflows/cra-python-tests.yml)
-runs on relevant pushes and pull requests and can also be started manually. It:
+runs two independent jobs on matching pull requests and pushes to `master`.
+You can also start both jobs manually.
+
+### CRA tests
 
 1. Sets up Python 3.8 on Ubuntu 22.04.
 2. Installs `requirements.txt`, including runtime dependencies, `coverage.py`, and Ruff.
@@ -342,8 +345,14 @@ runs on relevant pushes and pull requests and can also be started manually. It:
 4. Runs the required Ruff lint check over the entire test subtree.
 5. Discovers and runs every `test_test_*.py` module.
 
-The live-DUT scripts are excluded from CI because GitHub-hosted runners do not have access to the
-dedicated gateway or its test network.
+### Offline bench service tests
+
+The second job runs the
+[bench checks](../../../integration_tests/bench_service.md#check-the-files-without-installing)
+with system Python in `integration_tests/`. It uses a separate runner and leaves the CRA coverage
+calculation unchanged. Changes to the bench service or its tests also trigger both jobs.
+
+Live-DUT scripts and installed-service checks require the dedicated bench and stay outside CI.
 
 ## Adding or changing a functional test
 

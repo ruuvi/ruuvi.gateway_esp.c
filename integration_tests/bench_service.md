@@ -29,14 +29,24 @@ From `integration_tests/`, run the following commands as an ordinary user.
 bash -n ./ruuvi-bench-service
 /usr/bin/python3 -E -S -B -c 'import configure_radio_service'
 systemd-analyze --man=no --generators=no verify ./ruuvi-bench.socket ./ruuvi-bench@.service
-/usr/bin/python3 -E -S -B -m unittest test_bench_service_installer \
-    test_configure_radio_service test_configure_assessment
+/usr/bin/python3 -E -S -B -m unittest --verbose \
+    test_bench_service_installer test_configure_radio_service \
+    test_configure_assessment test_validate_bench_service
 ```
 
 These checks validate Bash syntax, module imports and the systemd unit definitions.
 The offline tests run the installer in a temporary directory and exercise the
 service with local socket pairs, simulated radios and stub commands. They require
 no Gateway, private settings or installed service.
+
+The **Offline bench service tests** job in the
+[CRA Python tests workflow](../.github/workflows/cra-python-tests.yml) runs these
+commands with system Python on Ubuntu 22.04. Both jobs run on manual dispatch
+and on matching pull requests and pushes to `master`. The workflow watches the
+installer, units, service modules, validator and four offline test suites as well
+as the CRA test inputs. It never runs the validator's `--check` or `--live` modes.
+Use [bench validation](#validate-a-full-installation-on-the-bench) to check
+the installed service and physical adapter.
 
 ## Install or update
 
@@ -95,6 +105,101 @@ For a policy that enables DHCP, also run
 `/usr/bin/python3 -B configure_radio_service.py --check-dhcp`. This checks
 `tcpdump` with synthetic input. Neither check reserves the radio or contacts
 the Gateway.
+
+## Validate a full installation on the bench
+
+Use [validate_bench_service.py](validate_bench_service.py) from the same checkout
+that supplied the installed files. It uses system Python and runs as the operator.
+It requires the full policy with radio and LAN access. For restricted installations
+use the applicable [access checks](#socket-activation-and-access) above.
+
+1. Leave the configured Gateway running on its usual uplink with the hotspot off.
+   Use a separate LAN interface with a direct IPv4 route to the Gateway. Confirm
+   that forwarding works before starting. Allow for a brief interruption.
+2. Connect the dedicated USB Wi-Fi adapter. It must be disconnected, managed by
+   NetworkManager and support monitor mode. Keep other bench clients closed.
+   Leave `wpsmon0` unused and `10.10.0.0/24` free of existing routes.
+3. Check `.test_results/secrets.json` in this checkout. Supply `gw_hostname`,
+   `gw_mac`, `gw_id`, `ruuvi_tag`, `wifi_adapter` and `wifi_ssid`. The last two
+   fields may need adding to the example. Use a lab SSID with exactly one visible
+   2.4 GHz access point. The validator needs no passwords or UART.
+4. From `integration_tests/` run the preflight. It compares the installed modules
+   and units, checks socket activation and the systemd worker, tests synthetic
+   DHCP input, negotiates the assessment protocol and reads the idle host state.
+   It neither reserves the radio nor contacts the Gateway.
+
+```bash
+/usr/bin/python3 -E -S -B validate_bench_service.py --check
+```
+
+Run the full sequence in an interactive terminal. Have an administrator available
+for the last case. To repeat one case, append `--case` and its name.
+
+```bash
+/usr/bin/python3 -E -S -B validate_bench_service.py --live
+/usr/bin/python3 -E -S -B validate_bench_service.py --live --case disconnect
+```
+
+| Case | What to expect |
+| --- | --- |
+| `hotspot` | At the prompt, press CONFIGURE once for about one second, release it and press Enter. The client joins the setup hotspot, obtains a scoped DHCP lease, verifies both Gateway IDs and the wizard page, and disconnects. After 65 seconds of quiet it checks two scans for expiry and compares LAN access with the initial result. |
+| `cancel` | The client sends itself SIGINT after takeover and the initial scan. It requests a clean close. Leave CONFIGURE alone. |
+| `monitor` | The client verifies `wpsmon0` on the reserved radio and lab AP channel, then requests an acknowledged close. |
+| `disconnect` | The client drops the socket while the monitor is active. The service must clean up on EOF. |
+| `stop` | The client holds the socket open. Within two minutes run the printed `sudo systemctl stop …` command in a second terminal. Use only the exact instance printed for this run. |
+
+For `stop` the validator matches the PID on a fresh socket reply to the active
+systemd instance and rechecks it before stopping. If the operator already has
+permission to stop that instance without authentication, append `--systemctl-stop`
+to automate this step. The script never runs `sudo` or stops the listener.
+
+### Optional DOC-008 browser checks
+
+To include Chrome, portal DNS and redirect checks, point `--guide-dir` at the
+`integration_tests/` directory of a **trusted** checkout that contains
+`configure_hotspot.py`, its configured `.venv` and the guide's browser dependencies.
+The validator executes code from that directory as your user. Both checkouts
+must select the same Gateway, adapter, host and SSID.
+
+```bash
+guide_dir="$HOME/dev/ruuvi.gateway_esp.c/integration_tests"
+/usr/bin/python3 -E -S -B validate_bench_service.py --check --guide-dir "$guide_dir"
+/usr/bin/python3 -E -S -B validate_bench_service.py --live --guide-dir "$guide_dir"
+```
+
+With this option, `--check` adds a blank browser launch. In a live run the
+`hotspot` case uses the guide's `--live --uplink current --no-uart` mode.
+It assumes the default Gateway LAN access mode and writes its private report
+to `.test_results/DOC-008/` in the guide checkout. Follow its button prompt once.
+The other cases still run directly against the installed service.
+
+### Evaluate the result
+
+After each session, including failed sessions, the validator allows up to 60
+seconds for restoration. It checks the same managed station and interface index,
+link and autoconnect settings, absence of setup addresses and routes, unchanged
+IPv4 default routes and removal of `wpsmon0`. Each successful case must also
+allow a fresh connection to the socket. A failure stops the sequence.
+Exit codes are `0` for all selected checks passed, `1` for failure and `2` for
+operator cancellation or invalid arguments.
+
+Verify that normal forwarding resumes. Review the journal for service errors,
+sandbox denials and cleanup failures. Keep network identifiers and logs private.
+
+```bash
+sudo journalctl -b --since '15 minutes ago' -u ruuvi-bench.socket -u 'ruuvi-bench@*.service' --no-pager
+nmcli device status
+iw dev
+ip -4 address
+ip -4 route
+```
+
+If a case fails, close any wizard, allow natural hotspot expiry and have the
+administrator verify host networking before retrying. Avoid deleting a monitor
+by name or changing adapter settings without checking ownership and the original
+state. The built-in hotspot case uses read-only HTTP requests. Only the optional
+guide exercises the browser and portal DNS. Neither path resets the Gateway,
+changes its profile or captures boot traffic.
 
 ## Uninstall
 

@@ -347,9 +347,11 @@ The repository contains two independent host-side test projects:
   [`AGENTS.md`](cra/303645/tests/AGENTS.md) for contributor and AI-agent rules. Shared Python
   infrastructure is documented in [`lib/README.md`](cra/303645/tests/lib/README.md).
 
-The CRA GitHub Actions job runs the shared-library unit suite with a 95% branch-aware coverage gate
-and runs every `cra/303645/tests/test_test_*.py` module. Live-DUT scripts are run manually because
-they require a dedicated gateway and test network.
+The [CRA Python tests workflow](.github/workflows/cra-python-tests.yml) runs the shared-library
+unit suite with a 95% branch-aware coverage gate and every `cra/303645/tests/test_test_*.py` module.
+A separate job runs the
+[offline bench service checks](integration_tests/bench_service.md#check-the-files-without-installing).
+Live-DUT scripts and installed-service checks run manually on a dedicated bench.
 
 # CH340 drivers installation
 
