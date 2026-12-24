@@ -48,6 +48,11 @@ as the CRA test inputs. It never runs the validator's `--check` or `--live` mode
 Use [bench validation](#validate-a-full-installation-on-the-bench) to check
 the installed service and physical adapter.
 
+To exercise the CRA Python client itself, follow
+[Validate the CRA bench client](../cra/303645/tests/README.md#validate-the-cra-bench-client).
+That validator uses the CRA virtual environment and checks cancellation, an interface-bound
+hotspot visit and LAN recovery. The CRA job runs its offline unit tests separately.
+
 ## Install or update
 
 Use a dedicated Linux host with systemd, Bash and system Python 3.8 or newer.

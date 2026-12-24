@@ -1798,8 +1798,38 @@ class BenchServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidSetup, "during udp"):
             client.receive("udp")
 
+    def test_large_dhcp_record_is_received_intact_without_reading_the_next_packet(self) -> None:
+        size: int
+        for size in (40960, 65536):
+            with self.subTest(size=size):
+                client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+                capture: bytes = b"p" * size
+                self.channel.recv.reset_mock()
+                self.channel.recv.side_effect = [capture, b'{"ok":true}']
+                self.assertEqual(capture, client.read_block(size, 65536))
+                self.channel.recv.assert_called_once_with(size + 1)
+                self.assertIs(client.receive("next"), True)
+
+    def test_evidence_packet_limit_is_independent_of_the_declared_block_size(self) -> None:
+        client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+        self.channel.recv.return_value = b"x" * 65537
+        with self.assertRaisesRegex(InvalidSetup, "incomplete bench evidence"):
+            client.read_block(70000, 70000)
+        self.channel.recv.assert_called_once_with(65537)
+
+    def test_interrupted_evidence_read_disables_further_transfers(self) -> None:
+        client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+        self.channel.recv.side_effect = [b"part", KeyboardInterrupt(), b'{"ok":true}']
+        with self.assertRaises(KeyboardInterrupt):
+            client.read_block(8, 8)
+        with self.assertRaisesRegex(InvalidSetup, "already ended"):
+            client.receive("close")
+        with self.assertRaisesRegex(InvalidSetup, "already ended"):
+            client.read_block(4, 8)
+        self.assertEqual(2, self.channel.recv.call_count)
+
     def test_block_transfer_rejects_a_missing_or_oversized_final_packet(self) -> None:
-        first: bytes = b"a" * 32768
+        first: bytes = b"a" * 65536
         final: bytes | OSError
         for final in (b"", b"bc", TimeoutError("interrupted")):
             with self.subTest(final=final):
@@ -1807,9 +1837,9 @@ class BenchServiceTests(unittest.TestCase):
                 self.channel.recv.side_effect = [first, final]
                 client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
                 with self.assertRaises(InvalidSetup):
-                    client.read_block(len(first) + 1, 65536)
+                    client.read_block(len(first) + 1, 65537)
                 # One extra byte on each read makes oversized sequenced packets detectable.
-                self.assertEqual([mock.call(32769), mock.call(2)], self.channel.recv.call_args_list)
+                self.assertEqual([mock.call(65537), mock.call(2)], self.channel.recv.call_args_list)
 
     def test_hotspot_session_rejects_other_destinations_before_any_io(self) -> None:
         radio: bench_service.BenchRadio = bench_service.BenchRadio(bench_service.BenchClient(self.channel), self.adapter)
@@ -1825,6 +1855,112 @@ class BenchServiceTests(unittest.TestCase):
                     session.get(url, allow_redirects=False)
             send.assert_not_called()
         self.channel.send.assert_not_called()
+
+    def test_hotspot_rejects_a_next_hop_even_on_the_reserved_station(self) -> None:
+        client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+        radio: bench_service.BenchRadio = bench_service.BenchRadio(client, self.adapter)
+        self.channel.recv.return_value = b'{"ok":"10.10.0.3"}'
+        self.routes.return_value.stdout = b'[{"dev":"wlx1122","prefsrc":"10.10.0.3","gateway":"10.10.0.2"}]'
+        with self.assertRaisesRegex(InvalidSetup, "Unscoped hotspot route"):
+            radio.join()
+        self.assertIsNone(radio.lease)
+
+    def test_hotspot_rejects_direct_https_before_lease_or_transport_io(self) -> None:
+        client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+        radio: bench_service.BenchRadio = bench_service.BenchRadio(client, self.adapter)
+        radio.lease = self.lease
+        session: requests.Session
+        send: mock.MagicMock
+        with requests.Session() as session, mock.patch.object(HTTPAdapter, "send", return_value=FakeResponse()) as send:
+            session.trust_env = False
+            radio.bind(session)
+            with self.assertRaisesRegex(InvalidSetup, "destination"):
+                session.get("https://10.10.0.1/", allow_redirects=False)
+            send.assert_not_called()
+        self.channel.send.assert_not_called()
+
+    def test_hotspot_rejects_https_redirect_before_second_request(self) -> None:
+        client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+        radio: bench_service.BenchRadio = bench_service.BenchRadio(client, self.adapter)
+        radio.lease = self.lease
+        self.channel.recv.return_value = b'{"ok":"10.10.0.3"}'
+        redirect: FakeResponse = FakeResponse(302, headers={"Location": "https://example.invalid/setup"})
+        redirect.url = "http://10.10.0.1/"
+        session: requests.Session
+        send: mock.MagicMock
+        with requests.Session() as session, mock.patch.object(HTTPAdapter, "send") as send:
+            session.trust_env = False
+            radio.bind(session)
+            send.side_effect = [redirect, FakeResponse()]
+            with self.assertRaisesRegex(InvalidSetup, "destination"):
+                session.get("http://10.10.0.1/", allow_redirects=True)
+            send.assert_called_once()
+            self.assertEqual(redirect.url, send.call_args.args[0].url)
+        self.channel.send.assert_called_once()
+        self.assertEqual({"op": "lease"}, json.loads(self.channel.send.call_args.args[0]))
+
+    def test_interrupted_take_send_cannot_acknowledge_cleanup(self) -> None:
+        interrupt: KeyboardInterrupt = KeyboardInterrupt()
+
+        def send(packet: bytes) -> int:
+            if json.loads(packet)["op"] == "take":
+                raise interrupt
+            return len(packet)
+
+        self.channel.send.side_effect = send
+        # The last reply may belong to take. It must not be read as a close acknowledgement.
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}']
+        caught: unittest.case._AssertRaisesContext
+        with self.assertRaisesRegex(bench_service.RadioCleanupError, "Unverified restoration") as caught, \
+                bench_service.open_radio(self.settings, self.config, self.lan):
+            self.fail("interrupted takeover exposed a station")
+        self.assertIs(caught.exception.__cause__, interrupt)
+        self.assertEqual(["hello", "reserve", "take"],
+                         [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+        self.assertEqual(2, self.channel.recv.call_count)
+        self.assertEqual(2, self.routes.call_count)
+        self.bench.__exit__.assert_called_once()
+
+    def test_interrupted_leave_receive_does_not_consume_pending_acknowledgement(self) -> None:
+        interrupt: KeyboardInterrupt = KeyboardInterrupt()
+        self.channel.recv.side_effect = [
+            b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}',
+            b'{"ok":["02:03:04:05:06:07","2437"]}', b'{"ok":"10.10.0.3"}', interrupt, b'{"ok":true}',
+        ]
+        self.routes.side_effect = [mock.Mock(stdout=data) for data in
+                                   (self.route, b'[{"dev":"wlx1122","prefsrc":"10.10.0.3"}]', self.route)]
+        radio: bench_service.BenchRadio
+        cancelled: unittest.case._AssertRaisesContext
+        with self.assertRaisesRegex(bench_service.RadioCleanupError, "Unverified restoration"), \
+                bench_service.open_radio(self.settings, self.config, self.lan) as radio:
+            self.assertEqual("02:03:04:05:06:07", radio.scan(5))
+            radio.join()
+            with self.assertRaises(KeyboardInterrupt) as cancelled:
+                radio.leave()
+            self.assertIs(cancelled.exception, interrupt)
+            self.assertIsNone(radio.client.radio_restored)
+            with self.assertRaisesRegex(InvalidSetup, "already ended"):
+                radio.client.confirm("take")
+        self.assertEqual(["hello", "reserve", "take", "scan", "join", "leave"],
+                         [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+        self.assertEqual(6, self.channel.recv.call_count)
+        self.assertEqual(3, self.routes.call_count)
+        self.bench.__exit__.assert_called_once()
+
+    def test_interrupted_close_still_reports_changed_route_and_preserves_cancellation(self) -> None:
+        interrupt: KeyboardInterrupt = KeyboardInterrupt()
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', interrupt]
+        self.routes.side_effect = [
+            mock.Mock(stdout=self.route), mock.Mock(stdout=b'[{"dev":"eth1","prefsrc":"192.0.2.5"}]'),
+        ]
+        caught: unittest.case._AssertRaisesContext
+        expected: str = "Unverified restoration.*route changed"
+        with self.assertRaisesRegex(bench_service.RadioCleanupError, expected) as caught, \
+                bench_service.open_radio(self.settings, self.config, self.lan):
+            pass
+        self.assertIs(caught.exception.__cause__, interrupt)
+        self.assertEqual(2, self.routes.call_count)
+        self.bench.__exit__.assert_called_once()
 
     def test_operator_cancellation_closes_the_reservation_and_rechecks_lan(self) -> None:
         self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":true}']
@@ -1887,6 +2023,75 @@ class BenchServiceTests(unittest.TestCase):
         self.probe.__enter__.return_value.setsockopt.assert_called_once_with(
             socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"wlx1122\0",
         )
+
+    def test_changed_next_hop_or_table_fails_cleanup_even_with_same_interface_and_source(self) -> None:
+        baseline: bytes = b'[{"dev":"eth0","prefsrc":"192.0.2.5","gateway":"192.0.2.254","table":100}]'
+        changed: bytes
+        for changed in (baseline.replace(b".254", b".253"), baseline.replace(b"100", b"101"), self.route):
+            with self.subTest(changed=changed):
+                self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":true}']
+                self.routes.side_effect = [mock.Mock(stdout=baseline), mock.Mock(stdout=changed)]
+                with self.assertRaisesRegex(bench_service.RadioCleanupError, "route changed"), \
+                        bench_service.open_radio(self.settings, self.config, self.lan):
+                    pass
+
+    def test_routed_lan_can_be_reused_only_with_original_next_hop_and_table(self) -> None:
+        route: bytes = b'[{"dev":"eth0","prefsrc":"192.0.2.5","gateway":"192.0.2.254","table":"lab"}]'
+        self.routes.return_value.stdout = route
+        visit: list[bytes] = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":true}']
+        self.channel.recv.side_effect = visit * 2
+        first: bench_service.BenchRadio
+        with bench_service.open_radio(self.settings, self.config, self.lan) as first:
+            target: bench_service.RadioTarget | None = first.target
+        self.assertIsNotNone(target)
+        with bench_service.open_radio(self.settings, self.config, self.lan, target=target):
+            pass
+        changed: bytes
+        for changed in (route.replace(b".254", b".253"), route.replace(b"lab", b"other")):
+            with self.subTest(changed=changed):
+                self.channel.send.reset_mock()
+                self.channel.recv.side_effect = visit
+                self.routes.return_value.stdout = changed
+                with self.assertRaisesRegex(InvalidSetup, "changed between"), \
+                        bench_service.open_radio(self.settings, self.config, self.lan, target=target):
+                    self.fail("changed path accepted")
+                self.channel.send.assert_called_once()
+                self.assertEqual({"op": "hello"}, json.loads(self.channel.send.call_args.args[0]))
+
+    def test_invalid_or_ambiguous_route_metadata_prevents_reservation(self) -> None:
+        fields: dict[str, Any]
+        for fields in ({"gateway": True}, {"gateway": "invalid"}, {"table": []}, {"table": False},
+                       {"via": {"host": "192.0.2.2"}}, {"nexthops": [{"gateway": "192.0.2.2"}]}):
+            with self.subTest(fields=fields):
+                self.channel.send.reset_mock()
+                self.channel.recv.return_value = b'{"ok":3}'
+                self.routes.return_value.stdout = json.dumps([{"dev": "eth0", "prefsrc": self.lan, **fields}]).encode()
+                with self.assertRaisesRegex(InvalidSetup, "route"), \
+                        bench_service.open_radio(self.settings, self.config, self.lan):
+                    self.fail("ambiguous route accepted")
+                self.channel.send.assert_called_once()
+                self.assertEqual({"op": "hello"}, json.loads(self.channel.send.call_args.args[0]))
+
+    def test_radio_target_pins_lan_without_opening_a_bench_session(self) -> None:
+        target: bench_service.RadioTarget = bench_service.radio_target(self.settings, self.config)
+        self.assertEqual(bench_service.RadioTarget(
+            self.adapter, "192.0.2.1", bench_service.Route("eth0", self.lan),
+        ), target)
+        self.resolve.side_effect = OSError("offline")
+        self.assertEqual(target, bench_service.radio_target(self.settings, self.config, previous=target))
+        self.resolve.assert_called_once()
+        self.channel.connect.assert_not_called()
+        self.channel.send.assert_not_called()
+
+    def test_radio_target_rejects_unusable_gateway_addresses_before_route_lookup(self) -> None:
+        address: str
+        for address in ("10.10.0.1", "127.0.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255"):
+            with self.subTest(address=address):
+                self.resolve.return_value = [(2, 1, 6, "", (address, 0))]
+                with self.assertRaisesRegex(InvalidSetup, "unicast"):
+                    bench_service.radio_target(self.settings, self.config)
+        self.routes.assert_not_called()
+        self.channel.connect.assert_not_called()
 
     def test_fresh_reservation_rechecks_pinned_route_without_lan_dns(self) -> None:
         visit: list[bytes] = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":true}']
@@ -2411,11 +2616,12 @@ class SerialDutTests(unittest.TestCase):
                 preflight_fn=lambda: serial_dut.SerialVersions("4.8.1", "3.5"),
             )
             context: unittest.case._AssertRaisesContext
-            with self.subTest(error=error), self.assertRaisesRegex(InvalidSetup, "read_mac/reset failed") as context:
-                transport.capture(self.port, self.evidence)
-            self.assertIs(error, context.exception.__cause__)
-            self.assertIn(("ESPTOOL RESET RESULT", expected), self.evidence.entries)
-            opener.assert_not_called()
+            with self.subTest(error=error):
+                with self.assertRaisesRegex(InvalidSetup, "read_mac/reset failed") as context:
+                    transport.capture(self.port, self.evidence)
+                self.assertIs(error, context.exception.__cause__)
+                self.assertIn(("ESPTOOL RESET RESULT", expected), self.evidence.entries)
+                opener.assert_not_called()
         command.side_effect = None
         command.return_value = subprocess.CompletedProcess([], 2, stdout="download mode", stderr="connection failed")
         with self.assertRaisesRegex(InvalidSetup, "exited with status 2"):

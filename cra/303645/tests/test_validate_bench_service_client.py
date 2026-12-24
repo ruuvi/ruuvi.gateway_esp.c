@@ -1,0 +1,517 @@
+"""Offline checks of the operator workflow through the real CRA and Requests clients."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import socket
+import struct
+import subprocess
+import tempfile
+import unittest
+from contextlib import ExitStack, redirect_stderr
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+from unittest import mock
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.response import HTTPResponse
+
+import validate_bench_service_client as validator
+from lib import bench_service
+from test_support.fake_gateway import FakeResponse
+
+MAC: str = "aa:bb:cc:dd:ee:ff"
+DEVICE: str = "00:11:22:33:44:55:66:77"
+CONFIG: str = f"gw_hostname=gateway.local\ngw_mac={MAC}\ngw_id={DEVICE}\nwifi_ssid=Lab\nwifi_password=never-share\n"
+LAN: str = "http://192.0.2.1/auth"
+INFO: str = "http://10.10.0.1/info.json"
+WIZARD: str = "http://10.10.0.1/"
+MATCH: list[str] = ["02:03:04:05:06:07", "2437"]
+
+
+@dataclass(frozen=True)
+class Request:
+    method: str
+    url: str
+    body: bytes | str | None
+    source: tuple[str, int] | None
+    interface: bytes | None
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.elapsed: float = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.elapsed
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.elapsed += seconds
+
+
+class ClientValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        stack: ExitStack = ExitStack()
+        self.addCleanup(stack.close)
+        root: Path = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.directory: Path = root / "cra" / "303645" / "tests"
+        self.directory.mkdir(parents=True)
+        self.settings: Path = root / "integration_tests" / ".test_results" / "secrets.json"
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text('{"wifi_adapter":"wlx1122","wifi_password":"private-settings"}')
+        self.env: Path = self.directory / ".env"
+        self.env.write_text(CONFIG)
+        self.clock: Clock = Clock()
+        self.output: list[str] = []
+        self.prompt: mock.Mock = mock.Mock(return_value="")
+        self.channels: list[mock.MagicMock] = []
+        self.packets: list[dict[str, Any]] = []
+        self.requests: list[Request] = []
+        self.scans: list[Any] = [None, MATCH, None, None]
+        self.responses: dict[str, Any] = {
+            "hello": 3, "dhcp_check": True, "close": True, "assessment": 7, "lan_assessment": 6,
+            "target": "02:aa:bb:cc:dd:ee", "reserve": "wlx1122", "take": True,
+            "join": "10.10.0.3", "lease": "10.10.0.3", "leave": True,
+        }
+        self.lan_route: dict[str, Any] = {"dev": "eth0", "prefsrc": "192.0.2.5"}
+        self.info: FakeResponse = FakeResponse(payload={"DEVICE_ID": DEVICE, "DEVICE_ADDR": MAC.upper()})
+        self.final_lease: str = "10.10.0.3"
+        self.wizard_status: int = 200
+        self.wizard: bytes = b"<title>Ruuvi Gateway Setup Wizard</title>"
+        self.lan_status: int = 401
+        self.lan_errors: int = 0
+        self.uid: mock.Mock = stack.enter_context(mock.patch.object(validator.os, "geteuid", return_value=1000))
+        self.terminal: mock.Mock = stack.enter_context(mock.patch.object(validator.sys, "stdin"))
+        self.terminal.isatty.return_value = True
+        stack.enter_context(mock.patch.object(validator, "time", self.clock))
+        stack.enter_context(mock.patch.object(socket, "socket", side_effect=self.make_socket))
+        self.resolve: mock.Mock = stack.enter_context(mock.patch.object(bench_service, "system_resolver"))
+        self.resolve.return_value = [(2, 1, 6, "", ("192.0.2.1", 0))]
+        self.routes: mock.Mock = stack.enter_context(mock.patch.object(subprocess, "run", side_effect=self.route))
+        stack.enter_context(mock.patch.object(HTTPAdapter, "send", autospec=True, side_effect=self.http))
+
+    def make_socket(self, family: int, kind: int) -> mock.MagicMock:
+        channel: mock.MagicMock = mock.MagicMock()
+        channel.__enter__.return_value = channel
+        if family == socket.AF_UNIX and kind == socket.SOCK_SEQPACKET:
+            self.channels.append(channel)
+            channel.getsockopt.return_value = struct.pack("iII", 101, 0, 0)
+            channel.send.side_effect = self.send
+            channel.recv.side_effect = self.receive
+        elif (family, kind) != (socket.AF_INET, socket.SOCK_STREAM):
+            raise AssertionError("unexpected socket type")
+        return channel
+
+    def send(self, packet: bytes) -> int:
+        self.packets.append(json.loads(packet))
+        return len(packet)
+
+    def receive(self, _count: int) -> bytes:
+        operation: str = self.packets[-1]["op"]
+        result: Any = self.scans.pop(0) if operation == "scan" else self.responses[operation]
+        if isinstance(result, BaseException):
+            raise result
+        if isinstance(result, dict):
+            return json.dumps(result).encode()
+        return json.dumps({"ok": result}).encode()
+
+    def route(self, command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        self.assertEqual(["ip", "-j", "-4", "route", "get"], command[:-1])
+        row: dict[str, Any] = ({"dev": "wlx1122", "prefsrc": "10.10.0.3"} if command[-1] == "10.10.0.1"
+                               else self.lan_route)
+        return subprocess.CompletedProcess(command, 0, json.dumps([row]).encode())
+
+    def http(self, adapter: HTTPAdapter, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        pool: dict[str, Any] = adapter.poolmanager.connection_pool_kw
+        options: list[tuple[int, int, bytes]] = pool.get("socket_options", [])
+        interface: bytes | None = next((value for level, key, value in options
+                                       if level == socket.SOL_SOCKET and key == socket.SO_BINDTODEVICE), None)
+        self.requests.append(Request(request.method, request.url, request.body, pool.get("source_address"), interface))
+        self.assertNotIn("Authorization", request.headers)
+        self.assertNotIn("Cookie", request.headers)
+        self.assertFalse(kwargs.get("proxies"))
+        self.assertIsNotNone(kwargs.get("timeout"))
+        if request.url == LAN:
+            if self.lan_errors:
+                self.lan_errors -= 1
+                raise requests.ConnectionError("unavailable")
+            return FakeResponse(self.lan_status)
+        if request.url == INFO:
+            return self.info
+        self.assertEqual(WIZARD, request.url)
+        page: requests.Response = requests.Response()
+        self.responses["lease"] = self.final_lease
+        page.status_code = self.wizard_status
+        page.headers["Content-Encoding"] = "gzip"
+        page.raw = HTTPResponse(
+            body=io.BytesIO(gzip.compress(self.wizard)), headers=page.headers, preload_content=False,
+        )
+        return page
+
+    def execute(self, *args: str) -> int:
+        return validator.main(list(args), directory=self.directory, prompt=self.prompt, output=self.output.append)
+
+    def operations(self) -> list[str]:
+        return [packet["op"] for packet in self.packets]
+
+    def evidence(self) -> str:
+        path: Path = next((self.directory / "logs").glob("validate_bench_service_client_*.log"))
+        self.assertEqual(0o600, path.stat().st_mode & 0o777)
+        return path.read_text()
+
+    def test_requires_explicit_mode_and_rejects_case_in_check(self) -> None:
+        args: list[str]
+        for args in ([], ["--check", "--live"], ["--check", "--case", "cancel"], ["--liv"]):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.execute(*args)
+        self.assertFalse(self.channels)
+        self.assertFalse(self.requests)
+
+    def test_root_and_noninteractive_hotspot_are_rejected_before_contact(self) -> None:
+        self.uid.return_value = 0
+        self.assertEqual(2, self.execute("--check"))
+        self.uid.return_value = 1000
+        self.terminal.isatty.return_value = False
+        self.assertEqual(2, self.execute("--live"))
+        self.assertFalse(self.channels)
+        self.assertFalse(self.requests)
+        self.assertFalse((self.directory / "logs").exists())
+
+    def test_log_creation_failure_stops_before_the_socket(self) -> None:
+        with mock.patch.object(validator.EvidenceLog, "create", side_effect=PermissionError("private details")):
+            self.assertEqual(2, self.execute("--check"))
+        self.assertFalse(self.channels)
+        self.assertIn("PermissionError", self.output[-1])
+        self.assertNotIn("private details", self.output[-1])
+
+    def test_check_reports_service_failure_without_hardware_advice(self) -> None:
+        self.responses["hello"] = 2
+        self.assertEqual(2, self.execute("--check"))
+        self.assertEqual(["hello"], self.operations())
+        self.assertNotIn("Check the station", "\n".join(self.output))
+        self.assertIn("OVERALL VERDICT: ERROR", self.evidence())
+
+    def test_check_needs_no_settings_radio_or_gateway(self) -> None:
+        self.env.unlink()
+        self.settings.unlink()
+        self.assertEqual(0, self.execute("--check"))
+        self.assertEqual(["hello", "close", "hello", "dhcp_check"], self.operations())
+        self.assertEqual(2, len(self.channels))
+        self.resolve.assert_not_called()
+        self.routes.assert_not_called()
+        self.prompt.assert_not_called()
+        self.assertFalse(self.requests)
+        self.assertIn("OVERALL VERDICT: PASS", self.evidence())
+
+    def test_failed_check_blocks_live_work_without_leaking_service_details(self) -> None:
+        self.responses["dhcp_check"] = {"error": "private diagnostic"}
+        self.assertEqual(2, self.execute("--live"))
+        self.assertNotIn("private diagnostic", "\n".join(self.output))
+        self.assertNotIn("Check the station", "\n".join(self.output))
+        self.assertIn("OVERALL VERDICT: ERROR", self.evidence())
+        self.assertFalse(self.requests)
+        self.resolve.assert_not_called()
+
+    def test_missing_config_blocks_hardware(self) -> None:
+        self.env.unlink()
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn("InvalidConfig", self.evidence())
+        self.assertIn(f"Missing {self.env}", self.output[-1])
+        self.assertIn("this worktree", self.output[-1])
+        self.assertNotIn("Check the station", "\n".join(self.output))
+        self.assertEqual(["hello", "close", "hello", "dhcp_check"], self.operations())
+        self.resolve.assert_not_called()
+        self.prompt.assert_not_called()
+        self.assertFalse(self.requests)
+
+    def test_unreadable_env_is_distinct_from_missing_settings(self) -> None:
+        self.env.unlink()
+        self.env.mkdir()
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn(f"Cannot read {self.env}", self.output[-1])
+        self.assertNotIn("assessment", self.operations())
+        self.assertFalse(self.requests)
+
+    def test_invalid_env_does_not_echo_untrusted_content_or_suggest_recovery(self) -> None:
+        self.env.write_text(CONFIG + "private-key-text=private-value\n")
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn(f"Invalid {self.env}", self.output[-1])
+        self.assertNotIn("private-key-text", "\n".join(self.output))
+        self.assertNotIn("private-value", "\n".join(self.output))
+        self.assertNotIn("Check the station", "\n".join(self.output))
+        self.assertNotIn("assessment", self.operations())
+        self.assertFalse(self.requests)
+
+    def test_unset_gateway_identity_prevents_live_access(self) -> None:
+        self.env.write_text(CONFIG.replace(DEVICE, "00:00:00:00:00:00:00:00"))
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn("nonzero Gateway", self.evidence())
+        self.assertNotIn("assessment", self.operations())
+        self.assertFalse(self.requests)
+
+    def test_missing_reference_or_wrong_service_identity_blocks_radio(self) -> None:
+        self.env.write_text(CONFIG.split("wifi_ssid")[0])
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn("wifi_ssid", "\n".join(self.output))
+        self.env.write_text(CONFIG)
+        self.responses["assessment"] = {"error": "wrong gateway"}
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn({"op": "assessment", "gw_mac": MAC.upper()}, self.packets)
+        self.assertFalse(self.requests)
+        self.assertNotIn("reserve", self.operations())
+
+    def test_routed_lan_and_bad_http_baseline_block_takeover(self) -> None:
+        self.lan_route["gateway"] = "192.0.2.254"
+        self.assertEqual(2, self.execute("--live"))
+        self.assertFalse(self.requests)
+        del self.lan_route["gateway"]
+        self.lan_status = 500
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual([LAN], [request.url for request in self.requests])
+        self.assertNotIn("reserve", self.operations())
+        self.prompt.assert_not_called()
+
+    def test_cancel_unwinds_an_active_reservation_then_rechecks_lan(self) -> None:
+        self.terminal.isatty.return_value = False
+        self.assertEqual(0, self.execute("--live", "--case", "cancel"))
+        self.assertEqual(["hello", "close", "hello", "dhcp_check", "hello", "assessment", "close",
+                          "hello", "lan_assessment", "target", "hello", "reserve", "take", "scan", "close",
+                          "hello", "lan_assessment", "target"], self.operations())
+        self.assertEqual([LAN, LAN], [request.url for request in self.requests])
+        self.assertIn("Cancellation and radio cleanup", self.evidence())
+        self.prompt.assert_not_called()
+
+    def test_operator_interrupt_is_not_mistaken_for_the_simulation(self) -> None:
+        with mock.patch.object(validator, "scan", side_effect=KeyboardInterrupt()):
+            self.assertEqual(2, self.execute("--live", "--case", "cancel"))
+        self.assertEqual(["take", "close"], self.operations()[-2:])
+        self.assertNotIn("Cancellation and radio cleanup", self.evidence())
+        self.assertIn("operator cancelled", self.evidence())
+
+    def test_full_sequence_binds_both_reads_and_releases_before_prompt_and_expiry(self) -> None:
+        def ready(_message: str) -> str:
+            self.assertEqual(1, self.operations().count("take"))
+            self.assertEqual(1, self.operations().count("scan"))
+            self.assertTrue(all(channel.__exit__.called for channel in self.channels))
+            return ""
+
+        self.prompt.side_effect = ready
+        self.assertEqual(0, self.execute("--live"), self.output)
+        self.prompt.assert_called_once()
+        lan: Request = Request("GET", LAN, None, None, None)
+        self.assertEqual([lan, lan, Request("GET", INFO, None, ("10.10.0.3", 0), b"wlx1122\0"),
+                          Request("GET", WIZARD, None, ("10.10.0.3", 0), b"wlx1122\0"), lan], self.requests)
+        visit: list[str] = ["hello", "reserve", "take", "scan"]
+        neighbor: list[str] = ["hello", "lan_assessment", "target"]
+        self.assertEqual(["hello", "close", "hello", "dhcp_check", "hello", "assessment", "close"] + neighbor +
+                         visit + ["close"] + neighbor + visit + ["join", "lease", "lease", "lease", "leave", "close"] +
+                         visit + ["scan", "close"] + neighbor, self.operations())
+        self.assertEqual({"op": "reserve", "adapter": "wlx1122", "ssid": "Lab", "suffix": "EEFF"},
+                         next(packet for packet in self.packets if packet["op"] == "reserve"))
+        self.resolve.assert_called_once()
+        self.assertEqual([65, 1], self.clock.sleeps)
+        self.assertTrue(all(channel.__exit__.called for channel in self.channels))
+        log: str = self.evidence()
+        self.assertIn("LAN BASELINE", log)
+        self.assertIn('"neighbor": "02:aa:bb:cc:dd:ee"', log)
+        self.assertIn("Ruuvi Gateway Setup Wizard", log)
+        self.assertIn("OVERALL VERDICT: PASS", log)
+        self.assertEqual(5, log.count("HTTP REQUEST BEGIN"))
+        self.assertEqual(5, log.count("HTTP RESPONSE BEGIN"))
+        private: str
+        for private in ("never-share", "private-settings"):
+            self.assertNotIn(private, log + str(self.output) + str(self.packets))
+        self.assertNotIn(DEVICE, str(self.output))
+
+    def test_active_hotspot_blocks_prompt_and_join(self) -> None:
+        self.scans = [MATCH]
+        self.assertEqual(2, self.execute("--live", "--case", "hotspot"))
+        self.prompt.assert_not_called()
+        self.assertEqual(["take", "scan", "close"], self.operations()[-3:])
+        self.assertNotIn("join", self.operations())
+
+    def test_eof_cancellation_and_nonempty_input_never_confirm_the_button(self) -> None:
+        self.prompt.side_effect = [EOFError(), KeyboardInterrupt(), "no"]
+        self.scans = [None, None, None]
+        index: int
+        for index in range(3):
+            with self.subTest(index=index):
+                self.assertEqual(2, self.execute("--live", "--case", "hotspot"))
+        self.assertEqual(3, self.operations().count("take"))
+        self.assertNotIn("join", self.operations())
+        self.assertFalse(self.clock.sleeps)
+
+    def test_wrong_gateway_stops_before_wizard_and_still_releases_and_recovers(self) -> None:
+        self.info = FakeResponse(payload={"DEVICE_ADDR": MAC, "DEVICE_ID": "00:11:22:33:44:55:66:78"})
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+        self.assertEqual(1, self.operations().count("leave"))
+        self.assertEqual([], self.scans)
+        self.assertIn("DEVICE_ID", "\n".join(self.output))
+        self.assertIn("OVERALL VERDICT: ERROR", self.evidence())
+
+    def test_redirect_is_never_followed_and_cleanup_still_runs(self) -> None:
+        self.info = FakeResponse(302, headers={"Location": "https://example.invalid/"})
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+        self.assertIn("leave", self.operations())
+        self.assertIn("302", self.evidence())
+
+    def test_wrong_mac_prevents_wizard_even_if_device_id_matches(self) -> None:
+        self.info = FakeResponse(payload={"DEVICE_ADDR": "aa:bb:cc:dd:ee:01", "DEVICE_ID": DEVICE})
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn("DEVICE_ADDR", self.evidence())
+        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+
+    def test_bad_wizard_status_fails_even_if_the_title_is_present(self) -> None:
+        self.wizard_status = 503
+        self.assertEqual(1, self.execute("--live"))
+        self.assertIn("received 503", self.evidence())
+        self.assertIn("leave", self.operations())
+
+    def test_final_lease_is_rechecked_after_the_wizard_response(self) -> None:
+        self.final_lease = "10.10.0.8"
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn("DHCP lease changed during", self.evidence())
+        self.assertIn("leave", self.operations())
+        self.assertEqual(3, self.operations().count("lease"))
+
+    def test_evidence_write_failure_still_releases_and_verifies_recovery(self) -> None:
+        record: Callable[[validator.EvidenceLog, requests.PreparedRequest], None] = (
+            validator.EvidenceLog.write_http_request
+        )
+
+        def write(log: validator.EvidenceLog, request: requests.PreparedRequest) -> None:
+            if request.url == INFO:
+                raise OSError("log interrupted")
+            record(log, request)
+
+        with mock.patch.object(validator.EvidenceLog, "write_http_request", new=write):
+            self.assertEqual(2, self.execute("--live"))
+        self.assertEqual([LAN, LAN, LAN], [request.url for request in self.requests])
+        self.assertIn("leave", self.operations())
+        self.assertIn("Two completed scans", self.evidence())
+        self.assertIn("OVERALL VERDICT: ERROR", self.evidence())
+
+    def test_wizard_failure_survives_successful_recovery(self) -> None:
+        self.wizard = b"<title>Some other page</title>"
+        self.assertEqual(1, self.execute("--live"))
+        self.assertEqual("target", self.operations()[-1])
+        self.assertIn("OVERALL VERDICT: FAIL", self.evidence())
+        self.assertTrue(self.output[-1].startswith("FAIL  Validation failed"))
+        self.assertNotIn("PASS  Validation complete", self.output)
+
+    def test_changed_lease_blocks_hotspot_traffic(self) -> None:
+        self.responses["lease"] = "10.10.0.4"
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual([LAN, LAN, LAN], [request.url for request in self.requests])
+        self.assertIn("leave", self.operations())
+        self.assertIn("lease changed", self.evidence())
+
+    def test_lost_scan_response_is_not_a_successful_cancellation(self) -> None:
+        self.scans = [ConnectionResetError()]
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual("scan", self.operations()[-1])
+        self.assertIn("RadioCleanupError", self.evidence())
+        self.prompt.assert_not_called()
+
+    def test_missing_close_after_join_blocks_another_takeover(self) -> None:
+        def lose_close(_message: str) -> str:
+            self.responses["close"] = TimeoutError()
+            return ""
+
+        self.prompt.side_effect = lose_close
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(["leave", "close"], self.operations()[-2:])
+        self.assertFalse(self.clock.sleeps)
+        self.assertIn("radio restoration unverified", "\n".join(self.output))
+        self.assertIn("Check the station", self.output[-1])
+
+    def test_recovery_error_preserves_wizard_failure(self) -> None:
+        self.wizard = b"missing"
+        self.scans = [None, MATCH, MATCH]
+        self.assertEqual(2, self.execute("--live"))
+        log: str = self.evidence()
+        self.assertIn("FAIL  Setup wizard missing", log)
+        self.assertIn("hotspot expiry and LAN recovery failed", log)
+        self.assertIn("OVERALL VERDICT: ERROR", log)
+
+    def test_interrupted_exchange_does_not_reuse_station_or_consume_an_ack(self) -> None:
+        self.scans = [None, KeyboardInterrupt()]
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(["take", "scan"], self.operations()[-2:])
+        self.assertEqual(2, self.operations().count("take"))
+        self.assertIn("Unverified restoration", self.evidence())
+        self.assertFalse(self.clock.sleeps)
+
+    def test_interrupted_scan_resets_closure_count_and_absent_scan_retries_before_join(self) -> None:
+        self.scans = [None, None, MATCH, None, {"scan_error": "incomplete"}, None, None]
+        self.assertEqual(0, self.execute("--live", "--case", "hotspot"))
+        self.assertEqual(7, self.operations().count("scan"))
+        self.assertNotIn("Cancellation and radio cleanup", self.evidence())
+        self.assertEqual([], self.scans)
+
+    def test_missing_hotspot_times_out_without_joining(self) -> None:
+        self.scans = [None] * 58
+        self.assertEqual(2, self.execute("--live"))
+        self.assertNotIn("join", self.operations())
+        self.assertIn("scan deadline", self.evidence())
+        self.assertEqual(121, self.clock.elapsed)
+
+    def test_closure_needs_two_absences_and_checks_lan_on_error(self) -> None:
+        self.scans = [None, MATCH, None, MATCH]
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn("still active", self.evidence())
+        self.assertEqual("target", self.operations()[-1])
+
+    def test_changed_route_after_prompt_prevents_another_takeover(self) -> None:
+        def change_route(_message: str) -> str:
+            self.lan_route["table"] = 100
+            return ""
+
+        self.prompt.side_effect = change_route
+        self.assertEqual(2, self.execute("--live"))
+        self.assertNotIn("join", self.operations())
+        self.assertEqual(1, self.operations().count("take"))
+        self.assertIn("changed between", self.evidence())
+        self.assertFalse(self.clock.sleeps)
+
+    def test_lan_recovery_retries_transient_failures(self) -> None:
+        def interrupt_lan(_message: str) -> str:
+            self.lan_errors = 2
+            return ""
+
+        self.prompt.side_effect = interrupt_lan
+        self.assertEqual(0, self.execute("--live"))
+        self.assertEqual([65, 1, 1, 1], self.clock.sleeps)
+        self.assertEqual(5, [request.url for request in self.requests].count(LAN))
+
+    def test_lan_recovery_timeout_is_bounded_and_prevents_pass(self) -> None:
+        def lose_lan(_message: str) -> str:
+            self.lan_errors = 100
+            return ""
+
+        self.prompt.side_effect = lose_lan
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn("Gateway did not return", self.evidence())
+        self.assertEqual(121, self.clock.elapsed)
+
+    def test_unverified_neighbor_cannot_pass_after_successful_hotspot(self) -> None:
+        def change_neighbor(_message: str) -> str:
+            self.responses["target"] = "02:aa:bb:cc:dd:ef"
+            return ""
+
+        self.prompt.side_effect = change_neighbor
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn("neighbor changed", self.evidence())
+        self.assertIn("OVERALL VERDICT: ERROR", self.evidence())
+
+
+if __name__ == "__main__":
+    unittest.main()
