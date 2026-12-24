@@ -93,7 +93,9 @@ Bluetooth interface must be identified separately as well. See the
   A top-level `DutConfig` passed to `write()` has its Wi-Fi password redacted in metadata.
   HTTP transcripts and runner-specific manifests retain their existing complete-evidence contract;
   they can contain provisioned Wi-Fi credentials.
-- `write_http_request()` and `write_http_response()` record complete HTTP exchanges.
+- `write_http_request()` and `write_http_response()` record complete HTTP exchanges by default.
+  The bench client validator overrides response logging locally to record only HTTP status,
+  encoding and byte counts. Its 1 MiB limits apply separately to the wire and decoded bodies.
 - `exception()` records an exception and traceback.
 - `finish()` uses one injected end timestamp for all terminal record prefixes and values, records
   duration and overall verdict, flushes, and closes the log.
@@ -298,8 +300,9 @@ sessions after 15 minutes and limits each worker to 65 minutes.
   the client stops using that connection. A pending reply cannot confirm cleanup.
   `open_radio()` still checks the LAN route and raises `RadioCleanupError` with the
   original `KeyboardInterrupt` as its cause. Verify host networking before retrying.
-- On exit, the client requests closure of an active session and checks the original LAN
-  route even after an operation or cleanup failure. A terminal v7 error must explicitly
+- After a successful `reserve`, `open_radio()` requests closure on exit and checks the original
+  LAN route even if the returned adapter is unexpected or the host bind probe fails before
+  `take`. Verified cleanup preserves the original failure. A terminal v7 error must explicitly
   confirm restoration. A lost acknowledgement or changed route raises `RadioCleanupError`.
   Only retry an `AssociationFailed` after exiting the context with verified cleanup.
   Restore any Gateway settings separately in the runner.
