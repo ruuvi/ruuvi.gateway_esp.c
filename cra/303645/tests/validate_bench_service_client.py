@@ -6,11 +6,13 @@ import argparse
 import os
 import sys
 import time
+import zlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, NoReturn
 
 import requests
+from urllib3.exceptions import HTTPError
 
 from lib.bench_service import (
     SETUP_IP,
@@ -32,6 +34,7 @@ from lib.http_api import GatewayApi, HttpMethod, HttpStatus
 from lib.models import DutConfig
 
 HERE: Path = Path(__file__).resolve().parent
+MAX_BODY: int = 1024 * 1024
 SCAN_SECONDS: int = 55
 EXPIRY_SECONDS: int = 65
 LAN_RECOVERY_SECONDS: int = 55
@@ -43,6 +46,73 @@ class CheckFailed(Exception):
 
 class ValidationError(InvalidSetup):
     """An operator-facing diagnostic with no private settings or HTTP contents."""
+
+
+class ValidationLog(EvidenceLog):
+    """Keep the validator's HTTP evidence small, even for a large setup wizard."""
+
+    def write_http_response(self, response: requests.Response) -> None:
+        self.write("HTTP RESPONSE", {
+            "status": response.status_code,
+            "encoding": response.headers.get("Content-Encoding", "identity").strip().lower(),
+            "wire_bytes": response.raw.tell(),
+            "decoded_bytes": len(response.content),
+        })
+
+
+def decode_gzip(wire: bytearray) -> bytes:
+    decoder: zlib._Decompress = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        body: bytes = decoder.decompress(wire, MAX_BODY + 1)
+    except zlib.error as error:
+        error: zlib.error
+        raise ValidationError("Invalid gzip response") from error
+    if len(body) > MAX_BODY:
+        raise ValidationError("The decoded HTTP response exceeds 1 MiB")
+    if not decoder.eof or decoder.unused_data:
+        raise ValidationError("Truncated gzip response or unexpected trailing data")
+    return body
+
+
+def bound_response(response: requests.Response, **_kwargs: Any) -> None:
+    """Run before Requests can buffer a body, even while preparing a disabled redirect."""
+    with response:
+        encoding: str = response.headers.get("Content-Encoding", "identity").strip().lower()
+        if encoding not in ("identity", "gzip"):
+            raise ValidationError("Unsupported HTTP content encoding")
+        length: str | None = response.headers.get("Content-Length")
+        if length is not None:
+            if not length.isascii() or not length.isdecimal():
+                raise ValidationError("Invalid HTTP Content-Length")
+            length = length.lstrip("0") or "0"
+            if len(length) > len(str(MAX_BODY)) or int(length) > MAX_BODY:
+                raise ValidationError("HTTP response exceeds 1 MiB on the wire")
+
+        wire: bytearray = bytearray()
+        try:
+            while len(wire) <= MAX_BODY:
+                count: int = min(64 * 1024, MAX_BODY + 1 - len(wire))
+                block: bytes = response.raw.read(count, decode_content=False)
+                if not block:
+                    break
+                wire.extend(block)
+        except (OSError, HTTPError) as error:
+            error: OSError | HTTPError
+            raise GatewayConnectionError("Incomplete HTTP response") from error
+        if len(wire) > MAX_BODY:
+            raise ValidationError("HTTP response exceeds 1 MiB on the wire")
+        if length is not None and len(wire) != int(length):
+            raise ValidationError("HTTP response length differs from Content-Length")
+        # Keep Requests' JSON and content APIs on the validated bytes after the stream closes.
+        response._content = decode_gzip(wire) if encoding == "gzip" else bytes(wire)
+
+
+def validation_session(client: GatewayClient) -> requests.Session:
+    session: requests.Session = client.new_session()
+    session.stream = True
+    session.headers["Accept-Encoding"] = "gzip, identity"
+    session.hooks["response"].append(bound_response)
+    return session
 
 
 def check_connection() -> None:
@@ -106,7 +176,7 @@ class Validator:
         """Check reachability without logging in. The service verifies its installed LAN target."""
         client: GatewayClient = GatewayClient(replace(config, gw_hostname=target.address), self.log, timeout=(3, 5))
         session: requests.Session
-        with client.new_session() as session:
+        with validation_session(client) as session:
             status: int = client.request(session, HttpMethod.GET, GatewayApi.AUTH).status_code
         if status not in (HttpStatus.C_200_OK, HttpStatus.C_401_UNAUTHORIZED, HttpStatus.C_403_FORBIDDEN):
             raise ValidationError(f"Unexpected LAN /auth status {status}")
@@ -156,7 +226,7 @@ class Validator:
             self.start("interface-bound HTTP and Gateway identity")
             client: GatewayClient = GatewayClient(replace(config, gw_hostname=SETUP_IP), self.log)
             session: requests.Session
-            with client.new_session() as session:
+            with validation_session(client) as session:
                 radio.bind(session)
                 response: requests.Response = client.request(session, HttpMethod.GET, GatewayApi.INFO)
                 if response.status_code != HttpStatus.C_200_OK:
@@ -281,7 +351,7 @@ def main(
     try:
         mask: int = os.umask(0o077)
         try:
-            log: EvidenceLog = EvidenceLog.create(directory / "logs", "validate_bench_service_client")
+            log: EvidenceLog = ValidationLog.create(directory / "logs", "validate_bench_service_client")
         finally:
             os.umask(mask)
         validator: Validator = Validator(directory, log, output, prompt)

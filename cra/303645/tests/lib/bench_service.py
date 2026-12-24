@@ -513,6 +513,16 @@ def _finish_radio(client: BenchClient, target: RadioTarget) -> None:
         raise RadioCleanupError(". ".join(problems))
 
 
+def _probe_interface_binding(adapter: str) -> None:
+    probe: socket.socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, adapter.encode() + b"\0")
+    except (AttributeError, OSError) as error:
+        error: AttributeError | OSError
+        raise InvalidSetup("Host cannot bind unprivileged HTTP to the reserved USB adapter") from error
+
+
 @contextmanager
 def open_radio(
     settings: Path, config: DutConfig, lan_source: str, *, target: RadioTarget | None = None,
@@ -529,16 +539,11 @@ def open_radio(
             raise InvalidSetup("Hotspot requires an independent LAN route to the Gateway and HTTP fixture")
         adapter: str = current.adapter
         suffix: str = config.gw_mac.replace(":", "")[-4:].upper()
-        if client.request("reserve", adapter=adapter, suffix=suffix, ssid=ssid) != adapter:
-            raise InvalidSetup("Unexpected reserved Wi-Fi adapter")
-        probe: socket.socket
+        reserved: Any = client.request("reserve", adapter=adapter, suffix=suffix, ssid=ssid)
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, adapter.encode() + b"\0")
-        except (AttributeError, OSError) as error:
-            error: AttributeError | OSError
-            raise InvalidSetup("Host cannot bind unprivileged HTTP to the reserved USB adapter") from error
-        try:
+            if reserved != adapter:
+                raise InvalidSetup("Unexpected reserved Wi-Fi adapter")
+            _probe_interface_binding(adapter)
             client.confirm("take")
             if reference and client.request("reference", bssid=reference[0], frequency=reference[1]) is not True:
                 raise InvalidSetup("Bench service rejected the reference AP")

@@ -312,10 +312,18 @@ run still checks initial absence. Ctrl+C cancels the run. After an interrupted e
 unconfirmed cleanup, check NetworkManager, host routes and Gateway forwarding, and allow the
 hotspot to expire before retrying. See the [service recovery checks](../../../integration_tests/bench_service.md#evaluate-the-result).
 
+The validator streams the LAN `/auth` and hotspot `/info.json` and `/` responses. Each body must
+fit within 1 MiB on the wire and 1 MiB after decoding. Only identity encoding and a single
+complete gzip member are supported. An oversized, truncated or malformed body stops the
+check even if the wizard title appears at the start of the page.
+
 Both modes print a private `logs/validate_bench_service_client_<UTC timestamp>.log` path.
-Keep network details, HTTP transcripts, identifiers and cookies private. An exit code of 0 means the selected
-checks passed, 1 indicates a failed wizard assertion and 2 indicates a setup, communication,
-cancellation or recovery error. A successful run verifies only the selected bench operations.
+For each complete HTTP response the validator logs only the status, encoding, wire size
+and decoded size. Keep the log private because it includes request headers and LAN details.
+
+Exit code 0 means the selected checks passed, 1 indicates a failed wizard assertion and
+2 indicates a setup, communication, cancellation or recovery error. A successful run
+verifies only the selected bench operations.
 
 ## Running tests
 

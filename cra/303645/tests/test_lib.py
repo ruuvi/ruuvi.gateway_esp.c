@@ -2279,13 +2279,45 @@ class BenchServiceTests(unittest.TestCase):
             self.routes.return_value.stdout = data
             with self.assertRaises(InvalidSetup), bench_service.open_radio(self.settings, self.config, self.lan):
                 pass
-        self.routes.return_value.stdout = self.route
-        with self.assertRaisesRegex(InvalidSetup, "adapter"), bench_service.open_radio(self.settings, self.config, self.lan):
-            pass
-        self.probe.__enter__.return_value.setsockopt.side_effect = PermissionError()
-        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}']
-        with self.assertRaisesRegex(InvalidSetup, "bind"), bench_service.open_radio(self.settings, self.config, self.lan):
-            pass
+
+    def test_wrong_adapter_in_successful_reservation_requires_close_before_take(self) -> None:
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlan2"}', b'{"ok":true}']
+        with self.assertRaisesRegex(InvalidSetup, "Unexpected reserved"), \
+                bench_service.open_radio(self.settings, self.config, self.lan):
+            self.fail("unexpected adapter was accepted")
+        self.assertEqual(["hello", "reserve", "close"],
+                         [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+        self.assertEqual(2, self.routes.call_count)
+        self.probe.__enter__.assert_not_called()
+
+    def test_bind_probe_failure_is_preserved_after_acknowledged_cleanup(self) -> None:
+        denied: PermissionError = PermissionError()
+        self.probe.__enter__.return_value.setsockopt.side_effect = denied
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}']
+        caught: unittest.case._AssertRaisesContext
+        with self.assertRaisesRegex(InvalidSetup, "cannot bind") as caught, \
+                bench_service.open_radio(self.settings, self.config, self.lan):
+            self.fail("failed probe exposed the station")
+        self.assertIs(caught.exception.__cause__, denied)
+        self.assertEqual(["hello", "reserve", "close"],
+                         [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+        self.assertEqual(3, self.channel.recv.call_count)
+        self.assertEqual(2, self.routes.call_count)
+        self.bench.__exit__.assert_called_once()
+
+    def test_bind_probe_failure_cannot_hide_unconfirmed_close_or_changed_route(self) -> None:
+        self.probe.__enter__.return_value.setsockopt.side_effect = AttributeError()
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', TimeoutError()]
+        self.routes.side_effect = [mock.Mock(stdout=self.route), mock.Mock(stdout=self.route.replace(b"eth0", b"eth1"))]
+        caught: unittest.case._AssertRaisesContext
+        with self.assertRaisesRegex(bench_service.RadioCleanupError, "close.*TimeoutError.*route changed") as caught, \
+                bench_service.open_radio(self.settings, self.config, self.lan):
+            self.fail("failed probe exposed the station")
+        self.assertIn("cannot bind", str(caught.exception.__context__))
+        self.assertEqual(["hello", "reserve", "close"],
+                         [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+        self.assertEqual(2, self.routes.call_count)
+        self.bench.__exit__.assert_called_once()
 
     def test_rejects_invalid_scan_lease_and_route(self) -> None:
         radio: bench_service.BenchRadio = bench_service.BenchRadio(bench_service.BenchClient(self.channel), self.adapter)

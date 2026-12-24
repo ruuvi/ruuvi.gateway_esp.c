@@ -22,7 +22,6 @@ from urllib3.response import HTTPResponse
 
 import validate_bench_service_client as validator
 from lib import bench_service
-from test_support.fake_gateway import FakeResponse
 
 MAC: str = "aa:bb:cc:dd:ee:ff"
 DEVICE: str = "00:11:22:33:44:55:66:77"
@@ -31,6 +30,19 @@ LAN: str = "http://192.0.2.1/auth"
 INFO: str = "http://10.10.0.1/info.json"
 WIZARD: str = "http://10.10.0.1/"
 MATCH: list[str] = ["02:03:04:05:06:07", "2437"]
+BODY_LIMIT: int = 1024 * 1024
+
+
+def streamed(status: int, wire: bytes = b"", headers: dict[str, str] | None = None) -> requests.Response:
+    response: requests.Response = requests.Response()
+    response.status_code = status
+    response.headers.update(headers or {})
+    response.raw = HTTPResponse(body=io.BytesIO(wire), headers=response.headers, preload_content=False)
+    return response
+
+
+def identity_response(mac: str = MAC.upper(), device_id: str = DEVICE) -> requests.Response:
+    return streamed(200, json.dumps({"DEVICE_ADDR": mac, "DEVICE_ID": device_id}).encode())
 
 
 @dataclass(frozen=True)
@@ -80,7 +92,10 @@ class ClientValidationTests(unittest.TestCase):
             "join": "10.10.0.3", "lease": "10.10.0.3", "leave": True,
         }
         self.lan_route: dict[str, Any] = {"dev": "eth0", "prefsrc": "192.0.2.5"}
-        self.info: FakeResponse = FakeResponse(payload={"DEVICE_ID": DEVICE, "DEVICE_ADDR": MAC.upper()})
+        self.info: requests.Response = identity_response()
+        self.overrides: dict[str, requests.Response] = {}
+        self.streaming: list[bool] = []
+        self.accept_encoding: list[str | None] = []
         self.final_lease: str = "10.10.0.3"
         self.wizard_status: int = 200
         self.wizard: bytes = b"<title>Ruuvi Gateway Setup Wizard</title>"
@@ -137,22 +152,20 @@ class ClientValidationTests(unittest.TestCase):
         self.assertNotIn("Cookie", request.headers)
         self.assertFalse(kwargs.get("proxies"))
         self.assertIsNotNone(kwargs.get("timeout"))
+        self.streaming.append(kwargs.get("stream") is True)
+        self.accept_encoding.append(request.headers.get("Accept-Encoding"))
+        if request.url in self.overrides:
+            return self.overrides[request.url]
         if request.url == LAN:
             if self.lan_errors:
                 self.lan_errors -= 1
                 raise requests.ConnectionError("unavailable")
-            return FakeResponse(self.lan_status)
+            return streamed(self.lan_status)
         if request.url == INFO:
             return self.info
         self.assertEqual(WIZARD, request.url)
-        page: requests.Response = requests.Response()
         self.responses["lease"] = self.final_lease
-        page.status_code = self.wizard_status
-        page.headers["Content-Encoding"] = "gzip"
-        page.raw = HTTPResponse(
-            body=io.BytesIO(gzip.compress(self.wizard)), headers=page.headers, preload_content=False,
-        )
-        return page
+        return streamed(self.wizard_status, gzip.compress(self.wizard), {"Content-Encoding": "gzip"})
 
     def execute(self, *args: str) -> int:
         return validator.main(list(args), directory=self.directory, prompt=self.prompt, output=self.output.append)
@@ -320,14 +333,132 @@ class ClientValidationTests(unittest.TestCase):
         log: str = self.evidence()
         self.assertIn("LAN BASELINE", log)
         self.assertIn('"neighbor": "02:aa:bb:cc:dd:ee"', log)
-        self.assertIn("Ruuvi Gateway Setup Wizard", log)
+        self.assertEqual([True] * 5, self.streaming)
+        self.assertEqual(["gzip, identity"] * 5, self.accept_encoding)
+        self.assertIn('"encoding": "gzip"', log)
+        self.assertIn(f'"decoded_bytes": {len(self.wizard)}', log)
+        self.assertNotIn("Ruuvi Gateway Setup Wizard", log)
+        self.assertNotIn(DEVICE, log)
         self.assertIn("OVERALL VERDICT: PASS", log)
         self.assertEqual(5, log.count("HTTP REQUEST BEGIN"))
-        self.assertEqual(5, log.count("HTTP RESPONSE BEGIN"))
+        self.assertEqual(5, log.count("HTTP RESPONSE:"))
         private: str
         for private in ("never-share", "private-settings"):
             self.assertNotIn(private, log + str(self.output) + str(self.packets))
         self.assertNotIn(DEVICE, str(self.output))
+
+    def test_exact_identity_and_decoded_gzip_limits_keep_response_bodies_out_of_logs(self) -> None:
+        identity: bytes = json.dumps({"DEVICE_ADDR": MAC, "DEVICE_ID": DEVICE}).encode()
+        self.info = streamed(200, identity.ljust(BODY_LIMIT), {"Content-Length": str(BODY_LIMIT)})
+        self.wizard = self.wizard.ljust(BODY_LIMIT, b"x")
+        self.assertEqual(0, self.execute("--live"), self.output)
+        log: str = self.evidence()
+        self.assertEqual(2, log.count(f'"decoded_bytes": {BODY_LIMIT}'))
+        self.assertIn(f'"wire_bytes": {BODY_LIMIT}', log)
+        self.assertTrue(self.info.raw.closed)
+        self.assertLess(len(log), 16 * 1024)
+
+    def test_oversized_lan_response_blocks_reservation_without_reading_the_rest(self) -> None:
+        response: requests.Response = streamed(401, b"x" * (BODY_LIMIT + 64))
+        self.overrides[LAN] = response
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(BODY_LIMIT + 1, response.raw.tell())
+        self.assertTrue(response.raw.closed)
+        self.assertNotIn("reserve", self.operations())
+        self.assertIn("on the wire", self.evidence())
+        self.assertLess(len(self.evidence()), 16 * 1024)
+
+    def test_redirect_body_is_bounded_before_requests_can_prepare_the_next_request(self) -> None:
+        self.info = streamed(302, b"x" * (BODY_LIMIT + 64), {"Location": "https://example.invalid/"})
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(BODY_LIMIT + 1, self.info.raw.tell())
+        self.assertTrue(self.info.raw.closed)
+        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+        self.assertIn("leave", self.operations())
+        self.assertIn("on the wire", self.evidence())
+        self.assertLess(len(self.evidence()), 16 * 1024)
+
+    def test_gzip_wire_limit_is_independent_of_decoded_size(self) -> None:
+        wire: bytes = gzip.compress(self.wizard.ljust(BODY_LIMIT, b"x"), compresslevel=0)
+        self.assertGreater(len(wire), BODY_LIMIT)
+        response: requests.Response = streamed(200, wire, {"Content-Encoding": "gzip"})
+        self.overrides[WIZARD] = response
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(BODY_LIMIT + 1, response.raw.tell())
+        self.assertTrue(response.raw.closed)
+        self.assertIn("on the wire", self.output[-2])
+        self.assertIn("leave", self.operations())
+        self.assertEqual("target", self.operations()[-1])
+
+    def test_gzip_limit_applies_before_accepting_wizard_marker_or_logging_body(self) -> None:
+        wire: bytes = gzip.compress(self.wizard.ljust(BODY_LIMIT + 1, b"x"))
+        response: requests.Response = streamed(200, wire, {"Content-Encoding": "gzip"})
+        self.overrides[WIZARD] = response
+        self.assertEqual(2, self.execute("--live"))
+        self.assertTrue(response.raw.closed)
+        self.assertIn("decoded", self.output[-2])
+        self.assertEqual(1, self.operations().count("leave"))
+        self.assertEqual("target", self.operations()[-1])
+        self.assertNotIn("Ruuvi Gateway Setup Wizard", self.evidence())
+        self.assertLess(len(self.evidence()), 16 * 1024)
+
+    def test_oversized_gzip_identity_response_stops_before_wizard(self) -> None:
+        body: bytes = json.dumps({"DEVICE_ADDR": MAC, "DEVICE_ID": DEVICE}).encode().ljust(BODY_LIMIT + 1)
+        self.info = streamed(200, gzip.compress(body), {"Content-Encoding": "gzip"})
+        self.assertEqual(2, self.execute("--live"))
+        self.assertTrue(self.info.raw.closed)
+        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+        self.assertIn("decoded", self.output[-2])
+        self.assertIn("leave", self.operations())
+
+    def test_invalid_truncated_and_trailing_gzip_members_never_pass_with_a_valid_title(self) -> None:
+        valid: bytes = gzip.compress(self.wizard)
+        wire: bytes
+        for wire in (b"invalid", valid[:-1], valid + b"extra", valid + gzip.compress(b"another")):
+            with self.subTest(length=len(wire)):
+                self.info = identity_response()
+                self.scans = [None, MATCH, None, None]
+                response: requests.Response = streamed(200, wire, {"Content-Encoding": "gzip"})
+                self.overrides[WIZARD] = response
+                self.assertEqual(2, self.execute("--live"))
+                self.assertIn("gzip", self.output[-2])
+                self.assertTrue(response.raw.closed)
+                self.assertEqual("target", self.operations()[-1])
+
+    def test_invalid_response_headers_fail_before_accepting_a_wizard(self) -> None:
+        headers: dict[str, str]
+        for headers in ({"Content-Encoding": "br"}, {"Content-Encoding": "gzip, identity"},
+                        {"Content-Length": "bad"}, {"Content-Length": str(BODY_LIMIT + 1)},
+                        {"Content-Length": str(len(self.wizard) + 1)}):
+            with self.subTest(headers=headers):
+                self.info = identity_response()
+                self.scans = [None, MATCH, None, None]
+                response: requests.Response = streamed(200, self.wizard, headers)
+                self.overrides[WIZARD] = response
+                self.assertEqual(2, self.execute("--live"))
+                self.assertTrue(response.raw.closed)
+                self.assertEqual("target", self.operations()[-1])
+                if "Content-Encoding" in headers or headers["Content-Length"] == str(BODY_LIMIT + 1):
+                    self.assertEqual(0, response.raw.tell())
+
+    def test_short_body_is_rejected_even_if_the_transport_does_not_enforce_length(self) -> None:
+        headers: dict[str, str] = {"Content-Length": str(len(self.wizard) + 1)}
+        response: requests.Response = streamed(200, self.wizard, headers)
+        response.raw.enforce_content_length = False
+        self.overrides[WIZARD] = response
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn("differs from Content-Length", self.output[-2])
+        self.assertTrue(response.raw.closed)
+        self.assertIn("leave", self.operations())
+        self.assertEqual("target", self.operations()[-1])
+
+    def test_failed_stream_read_closes_response_and_releases_the_station(self) -> None:
+        with mock.patch.object(self.info.raw, "read", side_effect=OSError("failed read")):
+            self.assertEqual(2, self.execute("--live"))
+        self.assertTrue(self.info.raw.closed)
+        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+        self.assertIn("leave", self.operations())
+        self.assertEqual("target", self.operations()[-1])
 
     def test_active_hotspot_blocks_prompt_and_join(self) -> None:
         self.scans = [MATCH]
@@ -348,7 +479,7 @@ class ClientValidationTests(unittest.TestCase):
         self.assertFalse(self.clock.sleeps)
 
     def test_wrong_gateway_stops_before_wizard_and_still_releases_and_recovers(self) -> None:
-        self.info = FakeResponse(payload={"DEVICE_ADDR": MAC, "DEVICE_ID": "00:11:22:33:44:55:66:78"})
+        self.info = identity_response(device_id="00:11:22:33:44:55:66:78")
         self.assertEqual(2, self.execute("--live"))
         self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
         self.assertEqual(1, self.operations().count("leave"))
@@ -357,14 +488,14 @@ class ClientValidationTests(unittest.TestCase):
         self.assertIn("OVERALL VERDICT: ERROR", self.evidence())
 
     def test_redirect_is_never_followed_and_cleanup_still_runs(self) -> None:
-        self.info = FakeResponse(302, headers={"Location": "https://example.invalid/"})
+        self.info = streamed(302, headers={"Location": "https://example.invalid/"})
         self.assertEqual(2, self.execute("--live"))
         self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
         self.assertIn("leave", self.operations())
         self.assertIn("302", self.evidence())
 
     def test_wrong_mac_prevents_wizard_even_if_device_id_matches(self) -> None:
-        self.info = FakeResponse(payload={"DEVICE_ADDR": "aa:bb:cc:dd:ee:01", "DEVICE_ID": DEVICE})
+        self.info = identity_response(mac="aa:bb:cc:dd:ee:01")
         self.assertEqual(2, self.execute("--live"))
         self.assertIn("DEVICE_ADDR", self.evidence())
         self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
