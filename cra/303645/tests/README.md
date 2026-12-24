@@ -222,6 +222,25 @@ sources, identity gate, capture deadline, expected versions, and comparison rule
 reset command alone does not prove application startup, and build provenance does not establish
 an observed runtime version.
 
+## Linux bench service
+
+Some live tests need a dedicated USB Wi-Fi adapter or privileged packet capture on the
+Gateway's LAN. The [shared Python client](lib/README.md#linux-bench-service) requests these
+operations from the installed Ruuvi bench service. Run the test as your normal user.
+You can import the client and run the offline tests without installing the service,
+providing private settings or connecting hardware.
+
+Before a live run, check the task's requirements. Ask the administrator to
+[install or update the service](../../../integration_tests/bench_service.md#install-or-update)
+with the required access. A full installation with a Gateway hostname supports radio, LAN and
+DHCP operations. The LAN-only and DHCP-only modes need no spare adapter. After a group change,
+sign out and back in, then [check socket access](../../../integration_tests/bench_service.md#socket-activation-and-access)
+as the test operator.
+
+Keep the CRA configuration in `.env`. For radio sessions the client reads the selected
+`wifi_adapter` from `integration_tests/.test_results/secrets.json` in the same checkout.
+Keep both files private and use the same Gateway for the service and the test.
+
 ## Running tests
 
 Run only the shared-library unit tests:

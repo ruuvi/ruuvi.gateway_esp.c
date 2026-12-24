@@ -14,12 +14,14 @@ The package is split by responsibility:
 
 | Module           | Responsibility                                                                                                   |
 |------------------|------------------------------------------------------------------------------------------------------------------|
+| `bench_service.py` | Linux bench socket, LAN evidence, radio reservations and interface-bound hotspot HTTP                          |
 | `config.py`      | Strict `.env` and generated default-configuration loading and validation                                         |
 | `errors.py`      | Shared setup, connection, protocol, and authentication-mode exceptions                                           |
 | `evidence.py`    | Exclusive timestamped evidence logs, structured records, HTTP transcripts, exceptions, and final verdicts        |
 | `gateway.py`     | Gateway HTTP client, authentication modes, Basic and Digest authorization, and interactive ECDH authentication   |
 | `http_api.py`    | Gateway endpoint names, canonical HTTP methods, statuses, headers, schemes, and the firmware API route inventory |
 | `models.py`      | DUT configuration, test results, and console progress reporting                                                  |
+| `netscan.py`      | LAN acquisition, progress parsing and NTP capture results                                                       |
 | `webresource.py` | Unauthenticated public HTTPS fetching, bounded redirects, transport errors, and immutable observations           |
 | `serial_dut.py`  | CH340 discovery, serial-tool preflight, and bounded reset/console capture with injectable hardware and clocks    |
 | `flash_dut.py`   | Injectable esptool flash reads/writes and strict ESP32 partition-table and OTA metadata decoding                 |
@@ -214,6 +216,74 @@ from `WebResourceError` / `InvalidSetup`. Their optional `observation` retains t
 response and known redirects when later transport/protocol/loop/overflow failures prevent completion.
 This lets runners preserve earlier failed checks while reporting an overall ERROR. Transient HTTP
 status classification and all accessibility assertions remain the runner's responsibility.
+
+### Linux bench service
+
+[`bench_service.py`](bench_service.py) connects to the
+[installed Linux service](../../../../integration_tests/bench_service.md) as the test operator.
+Importing the module opens no socket. The service handles privileged host operations for the
+Gateway and adapter selected at installation. The runner keeps Gateway credentials, HTTP
+sessions, UART access, evidence interpretation and verdicts local.
+
+The [`BenchServiceTests` suite](../test_lib.py) uses simulated sockets, routes and HTTP
+sessions. To run just these client tests from `cra/303645/tests/`, use the following command.
+
+```bash
+.venv/bin/python -m unittest --verbose test_lib.BenchServiceTests
+```
+
+#### Connections and evidence
+
+Use a fresh `bench_connection()` context for each radio reservation, LAN acquisition or DHCP
+capture. It checks that the peer on `/run/ruuvi-bench.sock` runs as root before sending
+settings, negotiates protocol v3 and yields a `BenchClient`. Missing or incompatible services
+produce [installation guidance](../../../../integration_tests/bench_service.md#install-or-update).
+For permission errors, check the operator’s
+[group and socket access](../../../../integration_tests/bench_service.md#socket-activation-and-access).
+
+- `request(operation, **fields)` sends one control message and validates the reply.
+  `receive(operation)` reads a follow-up message. `read_block(size, limit)` validates the
+  declared size and reads exactly that many bytes across sequenced packets. Truncated or
+  oversized data raises `InvalidSetup`.
+- `bench_connection(dhcp=True)` selects the DHCP timeout and installation guidance. The
+  runner requests capture, checks readiness, stops capture and validates the separate binary
+  record. A DHCP-only installation supports this operation.
+- `BenchLan(gateway, lan_only=True)` uses the Gateway's nRF52 MAC to negotiate LAN v6 on
+  a LAN-only or full installation. After verifying the Gateway identity, use `target(ipv4)`
+  to obtain its on-link MAC. With `lan_only=False`, the client negotiates full assessment v7
+  and the runner supplies the verified link MAC. `tools()` checks the service tools.
+- `BenchLan.udp()` translates a supported profile into a service request. The executable,
+  arbitrary options and output path stay local. The client reads bounded evidence and reports
+  progress through the callback. `netscan.parse_progress_tail()` returns a `ScanProgress`
+  for the latest complete record or `None` if it cannot be parsed. An incomplete final tag
+  is ignored. Progress alone cannot establish coverage.
+- `ServiceNtpCapture(lan, link_mac, parse_port)` confirms readiness in `start(dut_ip, host_ip)`.
+  Wait for that confirmation before changing Gateway settings. `collect(25)` uses the supplied
+  parser and returns a `netscan.NtpCaptureResult` with the source port, stdout and stderr.
+  Call `stop()` in a `finally` block even if startup fails.
+
+#### Radio sessions and recovery
+
+Use `open_radio(settings, config, lan_source)` as a context manager after verifying the Gateway
+on the LAN. It reads the top-level `wifi_adapter` from the integration settings, checks the
+independent LAN route and tests interface binding before taking over the station. For a later
+visit, pass the original `radio.target` as `target=` to reuse the resolved address and reject
+a changed adapter or LAN route. Release the reservation before waiting for operator input.
+The service closes idle radio sessions after 15 minutes and limits each worker to 65 minutes.
+
+- `BenchRadio.scan(seconds)` returns the setup BSSID or `None` after a completed scan.
+  `ScanInterrupted` allows another scan in the same reservation and cannot establish absence.
+  Supplying `reference=(bssid, frequency_mhz)` to `open_radio` selects v7 for channel-specific
+  recovery checks. A single-channel miss cannot establish hotspot closure.
+- Call `join()` after a match and `bind(session)` on a fresh hotspot HTTP session. The
+  adapter checks the lease, binds the source address and USB interface, restricts HTTP to
+  the setup address and rejects proxies. Keep LAN sessions separate. Call `leave()`
+  before another scan.
+- On exit, the client requests closure of an active session and checks the original LAN
+  route even after an operation or cleanup failure. A terminal v7 error must explicitly
+  confirm restoration. A lost acknowledgement or changed route raises `RadioCleanupError`.
+  Only retry an `AssociationFailed` after exiting the context with verified cleanup.
+  Restore any Gateway settings separately in the runner.
 
 ### LAN scan acquisition
 

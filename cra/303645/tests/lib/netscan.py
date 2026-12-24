@@ -23,6 +23,13 @@ ResolveRecords = List[Tuple[int, int, int, str, SocketAddress]]
 Resolver = Callable[..., ResolveRecords]
 
 
+@dataclass(frozen=True)
+class NtpCaptureResult:
+    source_port: int
+    stdout: str
+    stderr: str
+
+
 class DatagramSocket(Protocol):
     def settimeout(self, timeout: float) -> None: ...
     def sendto(self, data: bytes, address: tuple[str, int]) -> int: ...
@@ -60,6 +67,16 @@ class NmapInfo:
     version: tuple[int, int]
     has_raw_privilege: bool
     privilege_error: str = ""
+
+
+@dataclass(frozen=True)
+class ScanProgress:
+    """Informational Nmap task timing. Only the completed XML establishes coverage."""
+
+    task: str
+    percent: float
+    timestamp: int
+    remaining: int | None
 
 
 @dataclass(frozen=True)
@@ -277,6 +294,30 @@ def parse_nmap_xml(xml_text: str, protocol: str, requested: frozenset[int],
     except (ElementTree.ParseError, KeyError, ValueError) as error:
         error: ElementTree.ParseError | KeyError | ValueError
         raise ScanError(f"invalid nmap XML: {error}") from error
+
+
+def parse_progress_tail(tail: bytes) -> ScanProgress | None:
+    """Decode the latest complete progress tag from local or service-captured XML."""
+    records: list[bytes] = re.findall(rb"<taskprogress\b[^<>]*/>", tail)
+    if not records:
+        return None
+    try:
+        tag: ElementTree.Element = ElementTree.fromstring(records[-1])
+        task: str = tag.attrib["task"]
+        percent: float = float(tag.attrib["percent"])
+        timestamp: int = int(tag.attrib["time"])
+        remaining: int | None = None
+        if "remaining" in tag.attrib:
+            remaining = int(tag.attrib["remaining"])
+        elif "etc" in tag.attrib:
+            remaining = int(tag.attrib["etc"]) - timestamp
+    except (ElementTree.ParseError, KeyError, ValueError):
+        return None
+    if not 0 <= percent <= 100 or not 0 <= timestamp <= 0xFFFFFFFF:
+        return None
+    if remaining is not None and not 0 <= remaining <= 0xFFFFFFFF - timestamp:
+        remaining = None
+    return ScanProgress(task, percent, timestamp, remaining)
 
 
 def _run_scan(

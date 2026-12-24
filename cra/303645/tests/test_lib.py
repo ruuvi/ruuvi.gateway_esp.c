@@ -10,11 +10,13 @@ import io
 import json
 import os
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Mapping
@@ -23,10 +25,11 @@ from unittest import mock
 import requests
 from Crypto.PublicKey import ECC
 from Crypto.PublicKey.ECC import EccKey, EccPoint
+from requests.adapters import BaseAdapter, HTTPAdapter
 from urllib3.response import HTTPResponse
 
+from lib import bench_service, evidence, flash_dut, netscan, serial_dut, webresource
 from lib import config as config_module
-from lib import evidence, flash_dut, netscan, serial_dut, webresource
 from lib.config import (
     FACTORY_RESET_MESSAGE,
     InvalidConfig,
@@ -1455,6 +1458,664 @@ class GatewayClientTestCase(unittest.TestCase):
         self.assertEqual(hashlib.sha256(f"value:{ha1}".encode()).hexdigest(), result.calculation.response)
 
 
+class BenchServiceTests(unittest.TestCase):
+    """Test lib.bench_service with fake sockets, DNS, routes and HTTP transport."""
+
+    def setUp(self) -> None:
+        self.channel: mock.MagicMock = mock.MagicMock()
+        self.channel.getsockopt.return_value = struct.pack("iII", 100, 0, 0)
+        self.channel.send.side_effect = len
+        self.probe: mock.MagicMock = mock.MagicMock()
+        self.settings: Path = Path("dummy-secrets.json")
+        self.config: DutConfig = DutConfig(CONFIG.gw_id, CONFIG.gw_mac, CONFIG.gw_hostname,
+                                            wifi_ssid="Lab", wifi_password="never-send")
+        self.lan: str = "192.0.2.5"
+        self.route: bytes = b'[{"dev":"eth0","prefsrc":"192.0.2.5"}]'
+        self.adapter: str = "wlx1122"
+        self.lease: str = "10.10.0.3"
+        self.bench: mock.MagicMock = mock.MagicMock()
+        self.bench.__enter__.return_value = self.channel
+        factory: mock.Mock = mock.Mock(side_effect=lambda family, _kind:
+                                       self.bench if family == socket.AF_UNIX else self.probe)
+        stack: ExitStack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(socket, "socket", factory))
+        self.resolve: mock.Mock = stack.enter_context(mock.patch("lib.bench_service.system_resolver"))
+        self.resolve.return_value = [(2, 1, 6, "", ("192.0.2.1", 0))]
+        self.routes: mock.Mock = stack.enter_context(mock.patch.object(subprocess, "run"))
+        self.routes.return_value.stdout = self.route
+        self.read: mock.Mock = stack.enter_context(mock.patch.object(Path, "read_text"))
+        self.read.return_value = '{"wifi_adapter":"wlx1122","wifi_password":"never-send"}'
+        self.reservations: ExitStack = ExitStack()
+        self.addCleanup(self.reservations.close)
+
+    def test_dhcp_check_uses_only_the_base_protocol_and_closes_the_socket(self) -> None:
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":true}']
+        client: bench_service.BenchClient
+        with bench_service.bench_connection(dhcp=True) as client:
+            client.confirm("dhcp_check")
+        self.channel.connect.assert_called_once_with("/run/ruuvi-bench.sock")
+        self.assertEqual([{"op": "hello"}, {"op": "dhcp_check"}],
+                         [json.loads(c.args[0]) for c in self.channel.send.call_args_list])
+        self.bench.__exit__.assert_called_once()
+        self.read.assert_not_called()
+        self.resolve.assert_not_called()
+        self.routes.assert_not_called()
+
+    def test_incompatible_handshake_closes_before_sending_gateway_identity(self) -> None:
+        self.channel.recv.return_value = b'{"ok":2}'
+        with self.assertRaisesRegex(InvalidSetup, "incompatible bench service version"), \
+                bench_service.bench_connection(assessment=self.config.gw_mac):
+            self.fail("incompatible service yielded a client")
+        self.channel.send.assert_called_once()
+        self.assertEqual({"op": "hello"}, json.loads(self.channel.send.call_args.args[0]))
+        self.bench.__exit__.assert_called_once()
+
+    def test_assessment_requires_matching_capability_and_fails_with_install_hint(self) -> None:
+        reply: bytes
+        for reply in (b'{"error":"invalid bench service message"}', b'{"ok":3}', b'{"ok":4}', b'{"ok":true}'):
+            self.channel.recv.side_effect = [b'{"ok":3}', reply]
+            with self.assertRaisesRegex(InvalidSetup, "ruuvi-bench-service install"), \
+                    bench_service.bench_connection(assessment=self.config.gw_mac):
+                pass
+        self.assertEqual({"op": "assessment", "gw_mac": self.config.gw_mac.upper()},
+                         json.loads(self.channel.send.call_args.args[0]))
+
+    def test_lan_negotiates_separately_before_any_tool_or_target_request(self) -> None:
+        lan: bench_service.BenchLan = bench_service.BenchLan(self.config.gw_mac, lan_only=True)
+        reply: bytes
+        for reply in (b'{"error":"reserve the bench first"}', b'{"ok":4}', b'{"ok":5}', b'{"ok":true}'):
+            self.channel.recv.side_effect = [b'{"ok":3}', reply]
+            with self.assertRaisesRegex(InvalidSetup, "install --lan-only"):
+                lan.tools()
+            self.assertEqual({"op": "lan_assessment", "gw_mac": self.config.gw_mac.upper()},
+                             json.loads(self.channel.send.call_args.args[0]))
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":6}', b'{"ok":false}']
+        with self.assertRaisesRegex(InvalidSetup, "tools"):
+            lan.tools()
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":6}', b'{"ok":"Nmap version 7.95"}']
+        self.assertEqual("Nmap version 7.95", lan.tools())
+        self.assertEqual({"op": "tools"}, json.loads(self.channel.send.call_args.args[0]))
+        self.read.assert_not_called()
+
+    def test_lan_target_requires_a_distinct_nonzero_unicast_mac(self) -> None:
+        lan: bench_service.BenchLan = bench_service.BenchLan(self.config.gw_mac, lan_only=True)
+        mac: str | None
+        for mac in (None, "malformed", self.config.gw_mac.lower(), "00:00:00:00:00:00", "01:11:22:33:44:55"):
+            self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":6}', json.dumps({"ok": mac}).encode()]
+            with self.assertRaisesRegex(InvalidSetup, "neighbor"):
+                lan.target("192.0.2.1")
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":6}', b'{"ok":"02:11:22:33:44:AA"}']
+        self.assertEqual("02:11:22:33:44:aa", lan.target("192.0.2.1"))
+        self.assertEqual({"op": "target", "ipv4": "192.0.2.1"}, json.loads(self.channel.send.call_args.args[0]))
+
+    def test_service_ntp_waits_for_readiness_and_delegates_port_validation(self) -> None:
+        lan: bench_service.BenchLan = bench_service.BenchLan(self.config.gw_mac, lan_only=True)
+        parse: mock.Mock = mock.Mock(return_value=8012)
+        link: str = "02:11:22:33:44:55"
+        capture: bench_service.ServiceNtpCapture = bench_service.ServiceNtpCapture(lan, link, parse)
+        with self.assertRaisesRegex(InvalidSetup, "active"):
+            capture.collect(25)
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":6}', b'{"ok":{"ready":true,"command":["other"]}}']
+        with self.assertRaisesRegex(InvalidSetup, "readiness"):
+            capture.start("192.0.2.1", self.lan)
+        capture.stop()
+        self.channel.recv.side_effect = [
+            b'{"ok":3}', b'{"ok":6}', b'{"ok":{"ready":true,"command":["tcpdump","-p"]}}',
+            b'{"ok":[null,""]}', b'{"ok":["request","diagnostic"]}',
+        ]
+        self.assertEqual(("tcpdump", "-p"), capture.start("192.0.2.1", self.lan))
+        self.assertEqual({"op": "ntp", "ipv4": "192.0.2.1", "host": self.lan, "link_mac": link},
+                         json.loads(self.channel.send.call_args.args[0]))
+        with self.assertRaisesRegex(InvalidSetup, "deadline"):
+            capture.collect(60)
+        with self.assertRaisesRegex(InvalidSetup, "response"):
+            capture.collect(25)
+        parse.assert_not_called()
+        self.assertEqual(netscan.NtpCaptureResult(8012, "request", "diagnostic"), capture.collect(25))
+        parse.assert_called_once_with("request", "192.0.2.1", self.lan)
+        self.assertEqual({"op": "collect"}, json.loads(self.channel.send.call_args.args[0]))
+        capture.stop()
+        capture.stop()
+        self.assertEqual(2, self.bench.__exit__.call_count)
+
+    def test_service_udp_profiles_progress_and_evidence_stay_bounded(self) -> None:
+        lan: bench_service.BenchLan = bench_service.BenchLan(self.config.gw_mac, lan_only=True)
+        log: mock.Mock = mock.Mock()
+        report: mock.Mock = mock.Mock()
+        link: str = "02:11:22:33:44:55"
+        command: list[str] = ["/local/nmap", "-sU", "-p", "1-65535", "-oX", "/local/out.xml", "192.0.2.1"]
+        with self.assertRaisesRegex(InvalidSetup, "identity"):
+            lan.udp(command, None, None, log, report)
+        self.channel.connect.assert_not_called()
+        progress: bytes = b'<taskprogress task="UDP Scan" time="100" percent="50" remaining="60"/>'
+        update: bytes = json.dumps({"ok": {"elapsed": 30, "tail": len(progress)}}).encode()
+        self.channel.recv.side_effect = [
+            b'{"ok":3}', b'{"ok":6}', update, progress, update, progress, b'{"ok":{"elapsed":80,"tail":0}}',
+            b'{"ok":{"code":0,"sizes":[3,4,6]}}', b"xml", b"text", b"errors",
+        ]
+        write: mock.MagicMock
+        with mock.patch.object(Path, "write_bytes") as write:
+            result: subprocess.CompletedProcess[str] = lan.udp(command, "Ethernet", link, log, report)
+            write.assert_called_once_with(b"xml")
+        self.assertEqual((0, "text", "errors"), (result.returncode, result.stdout, result.stderr))
+        self.assertEqual([mock.call(netscan.ScanProgress("UDP Scan", 50, 100, 60), 30), mock.call(None, 80)],
+                         report.call_args_list)
+        self.assertEqual({"op": "udp", "phase": "full", "ipv4": "192.0.2.1", "transport": "Ethernet",
+                          "link_mac": link}, json.loads(self.channel.send.call_args.args[0]))
+        command[3] = "53"
+        command.insert(2, "-sV")
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":6}', b'{"ok":{"code":1,"sizes":[0,0,0]}}']
+        with mock.patch.object(Path, "write_bytes"):
+            self.assertEqual(1, lan.udp(command, "Wi-Fi", link, log, report).returncode)
+        self.assertEqual({"op": "udp", "phase": "confirmation", "ports": "53", "ipv4": "192.0.2.1",
+                          "transport": "Wi-Fi", "link_mac": link}, json.loads(self.channel.send.call_args.args[0]))
+        probe: list[str] = ["nmap", "-sU", "-oX", "-", "127.0.0.1"]
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":6}', b'{"ok":{"code":0,"sizes":[0,0,0]}}']
+        self.assertEqual(0, lan.udp(probe, None, None, log, report).returncode)
+        self.assertEqual({"op": "udp", "phase": "probe"}, json.loads(self.channel.send.call_args.args[0]))
+        bad: bytes
+        for bad in (b'{"ok":{"elapsed":true,"tail":0}}', b'{"ok":{"elapsed":10,"tail":8193}}',
+                    b'{"ok":{"code":false,"sizes":[0,0,0]}}', b'{"ok":{"code":0,"sizes":[0,0]}}',
+                    b'{"ok":{"code":0,"sizes":[67108865,0,0]}}'):
+            self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":6}', bad]
+            with self.assertRaises(InvalidSetup):
+                lan.udp(probe, None, None, log, report)
+
+    def test_both_assessments_preserve_wifi_recheck_with_verified_link(self) -> None:
+        command: list[str] = ["nmap", "-sU", "-p", "1,53", "-oX", "/local/out.xml", "192.0.2.12"]
+        lan_only: bool
+        version: bytes
+        for lan_only, version in ((False, b'{"ok":7}'), (True, b'{"ok":6}')):
+            lan: bench_service.BenchLan = bench_service.BenchLan(self.config.gw_mac, lan_only=lan_only)
+            self.channel.recv.side_effect = [b'{"ok":3}', version, b'{"ok":{"code":0,"sizes":[3,0,0]}}', b"xml"]
+            with self.subTest(lan_only=lan_only), mock.patch.object(Path, "write_bytes"):
+                lan.udp(command, "Wi-Fi", "02:11:22:33:44:55", mock.Mock(), mock.Mock())
+                self.assertEqual({"op": "udp", "phase": "recheck", "ports": "1,53", "ipv4": "192.0.2.12",
+                                  "link_mac": "02:11:22:33:44:55", "transport": "Wi-Fi"},
+                                 json.loads(self.channel.send.call_args.args[0]))
+
+    def test_assessment_radio_reference_and_short_recovery_scan(self) -> None:
+        self.channel.recv.side_effect = [
+            b'{"ok":3}', b'{"ok":7}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":true}',
+            b'{"ok":["02:03:04:05:06:07","2437"]}', b'{"ok":null}', b'{"ok":true}',
+        ]
+        radio: bench_service.BenchRadio
+        reference: tuple[str, int] = ("02:11:22:33:44:55", 2437)
+        with bench_service.open_radio(self.settings, self.config, self.lan, reference=reference) as radio:
+            self.assertEqual("02:03:04:05:06:07", radio.scan(5, channel=2437))
+            self.assertEqual(2437, radio.frequency)
+            self.assertIsNone(radio.scan(18))
+            self.assertIsNone(radio.frequency)
+        packets: list[dict[str, Any]] = [json.loads(c.args[0]) for c in self.channel.send.call_args_list]
+        self.assertEqual({"op": "reference", "bssid": reference[0], "frequency": 2437}, packets[4])
+        self.assertEqual({"op": "scan", "milliseconds": 5000, "channel": "2437"}, packets[5])
+        self.assertEqual({"op": "close"}, packets[-1])
+        self.assertNotIn("never-send", str(packets))
+        self.channel.settimeout.assert_called_with(165)
+
+    def test_assessment_rejects_unconfirmed_reference_or_wrong_channel(self) -> None:
+        replies: list[bytes]
+        for replies in ([b'{"ok":false}'], [b'{"ok":true}', b'{"ok":["02:03:04:05:06:07","2412"]}']):
+            self.channel.recv.side_effect = [
+                b'{"ok":3}', b'{"ok":7}', b'{"ok":"wlx1122"}', b'{"ok":true}', *replies, b'{"ok":true}',
+            ]
+            radio: bench_service.BenchRadio
+            with self.assertRaises(InvalidSetup), bench_service.open_radio(
+                self.settings, self.config, self.lan, reference=("02:11:22:33:44:55", 2437),
+            ) as radio:
+                radio.scan(5, channel=2437)
+            self.assertEqual({"op": "close"}, json.loads(self.channel.send.call_args.args[0]))
+
+    def assessment_visit(self, *replies: bytes | OSError) -> bench_service.BenchRadio:
+        self.channel.recv.side_effect = [
+            b'{"ok":3}', b'{"ok":7}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":true}', *replies,
+        ]
+        return self.reservations.enter_context(bench_service.open_radio(
+            self.settings, self.config, self.lan, reference=("02:11:22:33:44:55", 2422),
+        ))
+
+    def test_retryable_channel_change_keeps_reservation_until_full_scan(self) -> None:
+        radio: bench_service.BenchRadio = self.assessment_visit(
+            b'{"ok":["02:03:04:05:06:07","2422"]}', b'{"scan_error":"off-channel entry"}',
+            b'{"ok":["02:03:04:05:06:07","2412"]}', b'{"ok":true}',
+        )
+        self.assertEqual("02:03:04:05:06:07", radio.scan(5, channel=2422))
+        with self.assertRaisesRegex(bench_service.ScanInterrupted, "off-channel"):
+            radio.scan(5, channel=2422)
+        self.assertIsNone(radio.frequency)
+        self.assertIsNone(radio.client.terminal_error)
+        self.assertEqual("02:03:04:05:06:07", radio.scan(18))
+        self.assertEqual(2412, radio.frequency)
+        self.reservations.close()
+        self.assertEqual([{"op": "scan", "milliseconds": 5000, "channel": "2422"},
+                          {"op": "scan", "milliseconds": 18000}, {"op": "close"}],
+                         [json.loads(c.args[0]) for c in self.channel.send.call_args_list[-3:]])
+
+    def test_verified_terminal_cleanup_preserves_operation_error_and_rechecks_lan(self) -> None:
+        radio: bench_service.BenchRadio = self.assessment_visit(b'{"error":"duplicate setup SSID","restored":true}')
+        with self.assertRaisesRegex(InvalidSetup, "duplicate setup SSID"):
+            radio.scan(5, channel=2422)
+        with self.assertRaisesRegex(InvalidSetup, "already ended"):
+            radio.scan(18)
+        radio.leave()
+        self.reservations.close()
+        self.assertIs(radio.client.radio_restored, True)
+        self.assertEqual(2, self.routes.call_count)
+        self.assertEqual(["hello", "assessment", "reserve", "take", "reference", "scan"],
+                         [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+
+    def test_ambiguous_terminal_ack_or_lost_reply_never_confirms_cleanup(self) -> None:
+        reply: bytes | OSError
+        for reply in (b'{"error":"scan failed","restored":false}', b'{"error":"scan failed"}',
+                      b'{"error":"scan failed","restored":1}', b'{"error":"scan failed","restored":"true"}',
+                      b'{"error":"scan failed","restored":true,"other":false}',
+                      b'{"error":"scan failed","restored":false,"restored":true}',
+                      ConnectionResetError(), b''):
+            with self.subTest(reply=reply):
+                self.routes.reset_mock()
+                radio: bench_service.BenchRadio = self.assessment_visit(reply)
+                with self.assertRaises(InvalidSetup):
+                    radio.scan(5)
+                with self.assertRaises(bench_service.RadioCleanupError):
+                    self.reservations.close()
+                self.assertIsNot(radio.client.radio_restored, True)
+                self.assertEqual("scan", json.loads(self.channel.send.call_args.args[0])["op"])
+                self.assertEqual(2, self.routes.call_count)
+
+    def test_failed_take_also_requires_cleanup_confirmation_and_lan_verification(self) -> None:
+        restored: bool
+        for restored in (True, False):
+            self.routes.reset_mock()
+            self.channel.recv.side_effect = [
+                b'{"ok":3}', b'{"ok":7}', b'{"ok":"wlx1122"}',
+                json.dumps({"error": "cannot take adapter", "restored": restored}).encode(),
+            ]
+            caught: unittest.case._AssertRaisesContext
+            with self.subTest(restored=restored):
+                with self.assertRaises(InvalidSetup) as caught, bench_service.open_radio(
+                    self.settings, self.config, self.lan, reference=("02:11:22:33:44:55", 2422),
+                ):
+                    self.fail("failed takeover must not expose a station")
+                if restored:
+                    self.assertNotIsInstance(caught.exception, bench_service.RadioCleanupError)
+                    self.assertIn("cannot take adapter", str(caught.exception))
+                else:
+                    self.assertIsInstance(caught.exception, bench_service.RadioCleanupError)
+                self.assertEqual(2, self.routes.call_count)
+                self.assertEqual("take", json.loads(self.channel.send.call_args.args[0])["op"])
+
+    def test_service_and_lan_cleanup_failures_are_both_reported(self) -> None:
+        self.routes.side_effect = [mock.Mock(stdout=self.route), subprocess.TimeoutExpired("ip", 5)]
+        self.assessment_visit(b'{"error":"bench service could not verify radio restoration"}')
+        with self.assertRaisesRegex(bench_service.RadioCleanupError, "radio restoration.*host IPv4 route"):
+            self.reservations.close()
+        self.assertEqual("close", json.loads(self.channel.send.call_args.args[0])["op"])
+
+    def test_assessment_retry_requires_restoration_and_matching_lan_route(self) -> None:
+        reply: bytes
+        exc: unittest.case._AssertRaisesContext
+        for reply in (b'{"error":"association not verified","restored":false}',
+                      b'{"error":"association not verified"}'):
+            radio: bench_service.BenchRadio = self.assessment_visit(reply)
+            with self.assertRaisesRegex(InvalidSetup, "association not verified") as exc:
+                radio.join()
+            self.assertNotIsInstance(exc.exception, bench_service.AssociationFailed)
+            with self.assertRaises(bench_service.RadioCleanupError):
+                self.reservations.close()
+        route: bytes
+        for route in (self.route, b'[{"dev":"eth1","prefsrc":"192.0.2.5"}]'):
+            self.routes.side_effect = [mock.Mock(stdout=self.route), mock.Mock(stdout=route)]
+            radio = self.assessment_visit(b'{"error":"association not verified","restored":true}')
+            with self.assertRaises(bench_service.AssociationFailed):
+                radio.join()
+            if route == self.route:
+                self.reservations.close()
+            else:
+                with self.assertRaisesRegex(bench_service.RadioCleanupError, "route changed"):
+                    self.reservations.close()
+            self.assertEqual("join", json.loads(self.channel.send.call_args.args[0])["op"])
+
+    def test_counted_blocks_and_follow_up_messages_are_bounded(self) -> None:
+        client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+        self.channel.recv.side_effect = [b"a" * 32768, b"b", b'{"ok":true}']
+        self.assertEqual(b"a" * 32768 + b"b", client.read_block(32769, 32769))
+        self.assertTrue(client.receive("udp"))
+        self.assertEqual(b"", client.read_block(0, 32))
+        size: int
+        for size in (True, -1, 33):
+            with self.assertRaises(InvalidSetup):
+                client.read_block(size, 32)
+        self.channel.recv.side_effect = [b"", b"abc", OSError()]
+        attempt: int
+        for attempt in range(3):
+            with self.subTest(attempt=attempt), self.assertRaises(InvalidSetup):
+                client.read_block(2, 32)
+        self.channel.recv.side_effect = [b'{"ok":true}', OSError()]
+        self.assertTrue(client.request("udp", ports="1" * 3050))
+        with self.assertRaisesRegex(InvalidSetup, "oversized"):
+            client.request("udp", ports="1" * 4096)
+        with self.assertRaisesRegex(InvalidSetup, "during udp"):
+            client.receive("udp")
+
+    def test_block_transfer_rejects_a_missing_or_oversized_final_packet(self) -> None:
+        first: bytes = b"a" * 32768
+        final: bytes | OSError
+        for final in (b"", b"bc", TimeoutError("interrupted")):
+            with self.subTest(final=final):
+                self.channel.recv.reset_mock()
+                self.channel.recv.side_effect = [first, final]
+                client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+                with self.assertRaises(InvalidSetup):
+                    client.read_block(len(first) + 1, 65536)
+                # One extra byte on each read makes oversized sequenced packets detectable.
+                self.assertEqual([mock.call(32769), mock.call(2)], self.channel.recv.call_args_list)
+
+    def test_hotspot_session_rejects_other_destinations_before_any_io(self) -> None:
+        radio: bench_service.BenchRadio = bench_service.BenchRadio(bench_service.BenchClient(self.channel), self.adapter)
+        radio.lease = self.lease
+        session: requests.Session
+        send: mock.MagicMock
+        with requests.Session() as session, mock.patch.object(HTTPAdapter, "send") as send:
+            session.trust_env = False
+            radio.bind(session)
+            url: str
+            for url in ("http://192.0.2.1/", "http://10.10.0.10/", "http://10.10.0.1:8080/"):
+                with self.subTest(url=url), self.assertRaisesRegex(InvalidSetup, "destination"):
+                    session.get(url, allow_redirects=False)
+            send.assert_not_called()
+        self.channel.send.assert_not_called()
+
+    def test_operator_cancellation_closes_the_reservation_and_rechecks_lan(self) -> None:
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":true}']
+        with self.assertRaises(KeyboardInterrupt), bench_service.open_radio(self.settings, self.config, self.lan):
+            raise KeyboardInterrupt
+        self.assertEqual(["hello", "reserve", "take", "close"],
+                         [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+        self.assertEqual(2, self.routes.call_count)
+        self.bench.__exit__.assert_called_once()
+
+    def test_operator_cancellation_cannot_hide_a_changed_lan_route(self) -> None:
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":true}']
+        self.routes.side_effect = [
+            mock.Mock(stdout=self.route), mock.Mock(stdout=b'[{"dev":"eth1","prefsrc":"192.0.2.5"}]'),
+        ]
+        with self.assertRaisesRegex(bench_service.RadioCleanupError, "route changed"), \
+                bench_service.open_radio(self.settings, self.config, self.lan):
+            raise KeyboardInterrupt
+        self.assertEqual({"op": "close"}, json.loads(self.channel.send.call_args.args[0]))
+        self.bench.__exit__.assert_called_once()
+
+    def test_radio_lifecycle_bound_requests_and_credentials_stay_local(self) -> None:
+        self.channel.recv.side_effect = [
+            b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":null}',
+            b'{"ok":["02:03:04:05:06:07","2437"]}', b'{"ok":"10.10.0.3"}',
+            b'{"ok":"10.10.0.3"}', b'{"ok":true}', b'{"ok":true}',
+        ]
+        self.routes.side_effect = [mock.Mock(stdout=data) for data in
+                                   (self.route, b'[{"dev":"wlx1122","prefsrc":"10.10.0.3"}]', self.route)]
+        radio: bench_service.BenchRadio
+        session: requests.Session
+        with bench_service.open_radio(self.settings, self.config, self.lan) as radio, requests.Session() as session:
+            self.assertEqual(radio.adapter, self.adapter)
+            self.assertIsNone(radio.scan(55.0))
+            self.assertEqual(radio.scan(2.5), "02:03:04:05:06:07")
+            radio.join()
+            radio.bind(session)
+            adapter: BaseAdapter = session.get_adapter("http://10.10.0.1/")
+            assert isinstance(adapter, HTTPAdapter)
+            self.assertEqual((self.lease, 0), adapter.poolmanager.connection_pool_kw["source_address"])
+            self.assertEqual([(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"wlx1122\0")],
+                             adapter.poolmanager.connection_pool_kw["socket_options"])
+            target: requests.PreparedRequest = requests.Request("GET", "http://10.10.0.1/auth").prepare()
+            send: mock.MagicMock
+            with mock.patch.object(HTTPAdapter, "send") as send:
+                with self.assertRaisesRegex(InvalidSetup, "proxy"):
+                    adapter.send(target, proxies={"http": "http://proxy.invalid"})
+                adapter.send(target)
+                send.assert_called_once()
+                radio.leave()
+                with self.assertRaisesRegex(InvalidSetup, "expired"):
+                    adapter.send(target)
+                send.assert_called_once()
+        self.assertEqual([json.loads(c.args[0]) for c in self.channel.send.call_args_list], [
+            {"op": "hello"}, {"op": "reserve", "suffix": "EEFF", "adapter": "wlx1122", "ssid": "Lab"},
+            {"op": "take"}, {"op": "scan", "milliseconds": 45000}, {"op": "scan", "milliseconds": 2500},
+            {"op": "join"}, {"op": "lease"}, {"op": "leave"}, {"op": "close"},
+        ])
+        self.bench.__exit__.assert_called_once()
+        self.probe.__enter__.return_value.setsockopt.assert_called_once_with(
+            socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"wlx1122\0",
+        )
+
+    def test_fresh_reservation_rechecks_pinned_route_without_lan_dns(self) -> None:
+        visit: list[bytes] = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":true}']
+        self.channel.recv.side_effect = visit * 2
+        first: bench_service.BenchRadio
+        second: bench_service.BenchRadio
+        with bench_service.open_radio(self.settings, self.config, self.lan) as first:
+            self.assertEqual(first.target, bench_service.RadioTarget(
+                self.adapter, "192.0.2.1", bench_service.Route("eth0", self.lan),
+            ))
+        self.resolve.side_effect = OSError("DUT off LAN while hotspot active")
+        with bench_service.open_radio(self.settings, self.config, self.lan, target=first.target) as second:
+            self.assertEqual(second.target, first.target)
+            self.assertIsNot(second.client, first.client)
+        self.resolve.assert_called_once()
+        self.assertEqual(self.routes.call_count, 4)
+        self.assertTrue(all(c.args[0][-1] == "192.0.2.1" for c in self.routes.call_args_list))
+        self.assertEqual(self.channel.connect.call_count, 2)
+        self.assertEqual(self.bench.__exit__.call_count, 2)
+        self.assertEqual([json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list],
+                         ["hello", "reserve", "take", "close"] * 2)
+
+    def test_terminal_rejected_join_verifies_route_without_sending_close(self) -> None:
+        self.channel.recv.side_effect = [
+            b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"error":"association not verified"}',
+        ]
+        radio: bench_service.BenchRadio
+        with bench_service.open_radio(self.settings, self.config, self.lan) as radio:
+            with self.assertRaises(bench_service.AssociationFailed):
+                radio.join()
+            self.assertIsNone(radio.lease)
+            with self.assertRaisesRegex(InvalidSetup, "already ended"):
+                radio.scan(5.0)
+        self.assertEqual([json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list],
+                         ["hello", "reserve", "take", "join"])
+        self.assertEqual(self.routes.call_count, 2)
+        self.bench.__exit__.assert_called_once()
+
+    def test_terminal_join_cannot_hide_route_or_service_restoration_failure(self) -> None:
+        message: bytes
+        final_route: bytes
+        expected: str
+        for message, final_route, expected in (
+            (b'{"error":"association not verified"}', b'[{"dev":"eth1","prefsrc":"192.0.2.5"}]', "route changed"),
+            (b'{"error":"bench service could not verify radio restoration"}', self.route, "could not verify"),
+            (b'{"error":"association not verified!"}', self.route, "service error"),
+        ):
+            self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', message]
+            self.routes.side_effect = [mock.Mock(stdout=self.route), mock.Mock(stdout=final_route)]
+            radio: bench_service.BenchRadio
+            exc: unittest.case._AssertRaisesContext
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(InvalidSetup, expected) as exc, \
+                        bench_service.open_radio(self.settings, self.config, self.lan) as radio:
+                    radio.join()
+                self.assertNotIsInstance(exc.exception, bench_service.AssociationFailed)
+                self.assertEqual(json.loads(self.channel.send.call_args.args[0])["op"], "join")
+        self.assertEqual(self.routes.call_count, 6)
+
+    def test_lease_error_is_terminal_even_with_association_error_text(self) -> None:
+        self.channel.recv.side_effect = [
+            b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":"10.10.0.3"}',
+            b'{"error":"association not verified"}',
+        ]
+        self.routes.side_effect = [mock.Mock(stdout=data) for data in
+                                   (self.route, b'[{"dev":"wlx1122","prefsrc":"10.10.0.3"}]', self.route)]
+        radio: bench_service.BenchRadio
+        with self.assertRaisesRegex(InvalidSetup, "service error"), \
+                bench_service.open_radio(self.settings, self.config, self.lan) as radio:
+            radio.join()
+            try:
+                radio.client.request("lease")
+            finally:
+                radio.leave()
+        self.assertEqual([json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list],
+                         ["hello", "reserve", "take", "join", "lease"])
+        self.assertEqual(self.routes.call_count, 3)
+
+    def test_missing_close_acknowledgement_still_checks_lan_and_fails(self) -> None:
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', ConnectionResetError()]
+        with self.assertRaisesRegex(InvalidSetup, "close .*ConnectionResetError"), \
+                bench_service.open_radio(self.settings, self.config, self.lan):
+            pass
+        self.assertEqual(self.routes.call_count, 2)
+        self.bench.__exit__.assert_called_once()
+
+    def test_changed_adapter_or_lan_path_blocks_new_reservation_before_take(self) -> None:
+        self.channel.recv.return_value = b'{"ok":3}'
+        target: bench_service.RadioTarget = bench_service.RadioTarget(
+            self.adapter, "192.0.2.1", bench_service.Route("eth0", self.lan),
+        )
+        self.read.side_effect = ['{"wifi_adapter":"wlan2"}', '{"wifi_adapter":"wlx1122"}']
+        self.routes.side_effect = [
+            mock.Mock(stdout=self.route), mock.Mock(stdout=b'[{"dev":"eth1","prefsrc":"192.0.2.5"}]'),
+        ]
+        change: str
+        for change in ("adapter", "route"):
+            with self.subTest(change=change), self.assertRaisesRegex(InvalidSetup, "changed between"), \
+                    bench_service.open_radio(self.settings, self.config, self.lan, target=target):
+                pass  # The context must reject the change on entry, before requesting the station.
+        self.resolve.assert_not_called()
+        self.assertEqual([json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list], ["hello", "hello"])
+
+    def test_broken_pipe_diagnostic_identifies_failed_operation_without_retry(self) -> None:
+        client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+        self.channel.send.side_effect = BrokenPipeError()
+        with self.assertRaisesRegex(InvalidSetup, "scan .*BrokenPipeError.*journalctl"):
+            client.request("scan", milliseconds=1000)
+        self.channel.send.assert_called_once()
+        self.channel.recv.assert_not_called()
+
+    def test_handshake_and_permissions(self) -> None:
+        error: OSError
+        expected: str
+        for error, expected in ((FileNotFoundError(), "sudo ./ruuvi-bench-service install"),
+                                (ConnectionRefusedError(), "missing or inactive"),
+                                (PermissionError(), "id -nG"), (TimeoutError(), "systemctl status")):
+            self.channel.connect.side_effect = error
+            exc: unittest.case._AssertRaisesContext
+            with self.assertRaisesRegex(InvalidSetup, expected) as exc, bench_service.bench_connection():
+                self.fail("accepted an unavailable service")
+            if isinstance(error, PermissionError):
+                self.assertNotIn("sudo", str(exc.exception))
+        self.channel.connect.side_effect = None
+        self.channel.getsockopt.return_value = struct.pack("iII", 1, 1000, 0)
+        with self.assertRaisesRegex(InvalidSetup, "not root"), bench_service.bench_connection():
+            self.fail("untrusted peer")
+        self.channel.send.assert_not_called()
+        self.channel.getsockopt.return_value = struct.pack("iII", 1, 0, 1000)
+        self.channel.recv.return_value = b'{"ok":2}'
+        with self.assertRaisesRegex(InvalidSetup, "dhcp-only"), bench_service.bench_connection(dhcp=True):
+            self.fail("wrong protocol")
+        self.channel.recv.return_value = b'{"ok":3}'
+        with bench_service.bench_connection(dhcp=True):
+            self.channel.settimeout.assert_called_with(25)
+
+    def test_unsupported_platform_requires_no_socket_access(self) -> None:
+        with mock.patch("lib.bench_service.socket", spec=[]), self.assertRaisesRegex(InvalidSetup, "Linux"), \
+                bench_service.bench_connection():
+            self.fail("unsupported platform")
+        self.channel.connect.assert_not_called()
+
+    def test_protocol_rejects_incomplete_and_invalid_messages(self) -> None:
+        message: bytes | OSError
+        for message in (b"", b"X" * 1025, b"[1]", b"bad", b'{"ok":true,"ok":false}', b'{"ok":3,"other":0}',
+                        b'{"error":"refused"}', b'{"scan_error":"busy"}', TimeoutError()):
+            self.channel.recv.side_effect = [message]
+            with self.subTest(message=str(message)[:32]), self.assertRaises(InvalidSetup):
+                bench_service.BenchClient(self.channel).request("hello")
+        client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+        self.channel.recv.side_effect = [b'{"scan_error":"busy"}', b'{"ok":1}']
+        with self.assertRaises(bench_service.ScanInterrupted):
+            client.request("scan", milliseconds=500)
+        with self.assertRaises(InvalidSetup):
+            client.confirm("leave")
+        self.channel.send.side_effect = None
+        self.channel.send.return_value = 0
+        with self.assertRaises(InvalidSetup):
+            client.request("close")
+
+    def test_radio_requires_only_valid_top_level_adapter(self) -> None:
+        settings: str | OSError
+        for settings in ('{"configure_button":{"wifi_adapter":"wlan0"}}', '[]', 'bad', FileNotFoundError(),
+                         '{"wifi_adapter":"lo"}', '{"wifi_adapter":"wl0","wifi_adapter":"wl1"}',
+                         '{"wifi_adapter":"../foo"}'):
+            self.read.side_effect = [settings]
+            with self.assertRaisesRegex(InvalidSetup, "wifi_adapter"):
+                bench_service.saved_adapter(self.settings)
+
+    def test_preflight_fails_closed(self) -> None:
+        self.channel.recv.return_value = b'{"ok":3}'
+        with self.assertRaisesRegex(InvalidSetup, "wifi_ssid"), bench_service.open_radio(self.settings, CONFIG, self.lan):
+            self.fail("missing SSID")
+        self.resolve.side_effect = OSError()
+        with self.assertRaisesRegex(InvalidSetup, "resolve"), bench_service.open_radio(self.settings, self.config, self.lan):
+            self.fail("no resolution")
+        self.resolve.side_effect = None
+        self.resolve.return_value = []
+        with self.assertRaisesRegex(InvalidSetup, "one Gateway"), bench_service.open_radio(self.settings, self.config, self.lan):
+            self.fail("no addresses")
+        self.resolve.return_value = [(2, 1, 6, "", ("192.0.2.1", 0))]
+        data: bytes
+        for data in (b"[]", b"bad", b'[{"dev":"wlx1122","prefsrc":"192.0.2.5"}]',
+                     b'[{"dev":"eth0","prefsrc":"192.0.2.6"}]', b'[{"dev":"eth0","flags":["linkdown"]}]'):
+            self.routes.return_value.stdout = data
+            with self.assertRaises(InvalidSetup), bench_service.open_radio(self.settings, self.config, self.lan):
+                pass
+        self.routes.return_value.stdout = self.route
+        with self.assertRaisesRegex(InvalidSetup, "adapter"), bench_service.open_radio(self.settings, self.config, self.lan):
+            pass
+        self.probe.__enter__.return_value.setsockopt.side_effect = PermissionError()
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}']
+        with self.assertRaisesRegex(InvalidSetup, "bind"), bench_service.open_radio(self.settings, self.config, self.lan):
+            pass
+
+    def test_rejects_invalid_scan_lease_and_route(self) -> None:
+        radio: bench_service.BenchRadio = bench_service.BenchRadio(bench_service.BenchClient(self.channel), self.adapter)
+        self.channel.recv.side_effect = [
+            b'{"ok":["bad","2412"]}', b'{"ok":["01:00:00:00:00:01","2412"]}', b'{"ok":["02:12:34:56:78:90","5180"]}',
+            b'{"ok":"10.10.0.255"}', b'{"ok":"10.10.0.4"}', b'{"ok":"10.10.0.4"}',
+        ]
+        with self.assertRaises(InvalidSetup):
+            radio.scan(0)
+        idx: int
+        for idx in range(3):
+            with self.subTest(scan=idx), self.assertRaises(InvalidSetup):
+                radio.scan(1.0)
+        with self.assertRaisesRegex(InvalidSetup, "DHCP"):
+            radio.join()
+        with self.assertRaisesRegex(InvalidSetup, "route"):
+            radio.join()
+        session: requests.Session
+        with requests.Session() as session:
+            with self.assertRaises(InvalidSetup):
+                radio.bind(session)
+            radio.lease = self.lease
+            radio.bind(session)
+            with self.assertRaisesRegex(InvalidSetup, "changed"):
+                session.get_adapter("http://").send(requests.Request("GET", "http://10.10.0.1/auth").prepare())
+
+    def test_route_restoration_checked_on_exit(self) -> None:
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":true}']
+        self.routes.side_effect = [mock.Mock(stdout=data) for data in
+                                   (self.route, b'[{"dev":"eth1","prefsrc":"192.0.2.5"}]')]
+        with self.assertRaisesRegex(InvalidSetup, "route changed"), bench_service.open_radio(self.settings, self.config, self.lan):
+            pass
+        self.bench.__exit__.assert_called_once()
+
+
 class SerialDutTests(unittest.TestCase):
     def setUp(self) -> None:
         self.evidence: RecordingEvidence = RecordingEvidence()
@@ -1813,6 +2474,33 @@ class SerialDutTests(unittest.TestCase):
 
 
 class NetScanTests(unittest.TestCase):
+    def test_progress_tail_uses_last_complete_record(self) -> None:
+        first: bytes = b'<taskprogress task="UDP Scan" time="100" percent="12"/>'
+        latest: bytes = b'<taskprogress task="Service scan" time="135" percent="50.2" etc="180"/>'
+        partial: bytes = b'<taskprogress task="Service scan" time="140" percent="60"'
+        self.assertIsNone(netscan.parse_progress_tail(partial))
+        self.assertEqual(netscan.ScanProgress("Service scan", 50.2, 135, 45),
+                         netscan.parse_progress_tail(first + latest + partial))
+
+    def test_progress_tail_keeps_valid_progress_without_a_usable_estimate(self) -> None:
+        record: bytes = b'<taskprogress task="UDP Scan" time="100" percent="50"'
+        estimate: bytes
+        for estimate in (b"", b' etc="99"', b' remaining="-1"', b' remaining="4294967295"'):
+            with self.subTest(estimate=estimate):
+                self.assertEqual(netscan.ScanProgress("UDP Scan", 50, 100, None),
+                                 netscan.parse_progress_tail(record + estimate + b"/>"))
+        self.assertEqual(netscan.ScanProgress("UDP Scan", 50, 100, 20),
+                         netscan.parse_progress_tail(record + b' remaining="20" etc="150"/>'))
+
+    def test_progress_tail_rejects_malformed_or_out_of_range_records(self) -> None:
+        fields: bytes
+        for fields in (b'', b'time="1"', b'time="bad" percent="1"', b'time="1" percent="NaN"',
+                       b'time="1" percent="-1"', b'time="1" percent="101"', b'time="-1" percent="5"',
+                       b'time="4294967296" percent="5"', b'time="1" percent="2" remaining="bad"',
+                       b'time="1" time="2" percent="50"'):
+            with self.subTest(fields=fields):
+                self.assertIsNone(netscan.parse_progress_tail(b'<taskprogress task="UDP Scan" ' + fields + b'/>'))
+
     @staticmethod
     def xml(protocol: str = "tcp", specification: str = "80", state: str = "open",
             service: str = "http") -> str:
