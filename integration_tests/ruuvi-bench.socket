@@ -1,0 +1,14 @@
+[Unit]
+Description=Ruuvi Gateway bench socket
+
+[Socket]
+ListenSequentialPacket=/run/ruuvi-bench.sock
+Accept=yes
+MaxConnections=4
+SocketUser=root
+SocketGroup=ruuvi-bench
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

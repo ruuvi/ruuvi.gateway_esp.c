@@ -1,0 +1,433 @@
+#!/bin/bash -p
+# Manage the system-wide bench service from a reviewed integration_tests checkout.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 077
+
+die() {
+    printf 'ruuvi-bench-service: %s\n' "$*" >&2
+    exit 1
+}
+
+if [[ $# == 2 && $1 == install && $2 == --dhcp-only ]]; then
+    mode=dhcp
+elif [[ $# == 2 && $1 == install && $2 == --lan-only ]]; then
+    mode=lan
+elif [[ $# == 1 && ( $1 == install || $1 == uninstall ) ]]; then
+    mode=bench
+else
+    die "Usage: sudo ./ruuvi-bench-service {install [--dhcp-only|--lan-only]|uninstall}"
+fi
+[[ $EUID == 0 ]] || die "Run with sudo from the bench operator's login."
+
+readonly group=ruuvi-bench socket=ruuvi-bench.socket
+readonly library=/usr/local/lib/ruuvi-bench units=/etc/systemd/system
+readonly policy=/etc/ruuvi-bench.conf state=/var/lib/ruuvi-bench-install
+readonly wants="$units/sockets.target.wants" link="$units/sockets.target.wants/$socket"
+readonly -a targets=("$library"/{configure_radio_service,configure_radio,configure_evidence,configure_assessment}.py
+                     "$units/$socket" "$units/ruuvi-bench@.service" "$policy")
+# Serialize management without leaving a lock file after uninstall.
+exec 9< "$units"
+flock -n 9 || die "Another service installation is in progress."
+
+active_sessions() {
+    systemctl list-units --no-legend --plain --no-pager \
+        --state=active,activating,deactivating,reloading 'ruuvi-bench@*.service'
+}
+
+check_idle() {
+    local sessions
+    sessions=$(active_sessions)
+    [[ -z $sessions ]] || die "Finish the active bench session before changing the service."
+}
+
+stop_listener() {
+    local sessions
+    check_idle
+    if systemctl is-active --quiet "$socket"; then
+        systemctl stop "$socket"
+        # A connection may have arrived between the first check and stop.
+        if ! sessions=$(active_sessions) || [[ -n $sessions ]]; then
+            systemctl start "$socket"
+            die "A session started during the update. Retry after it ends."
+        fi
+    fi
+}
+
+# The operator owns secrets.json. Keep prompts on stderr and reserve stdout for the result.
+# FD 3 carries the original stdin while Python reads this here-document.
+operator_settings() {
+    setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --init-groups --no-new-privs -- \
+        /usr/bin/python3 -I -S -B - "$source_dir" "$@" 3<&0 <<'PY'
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+source = Path(sys.argv[1])
+action = sys.argv[2]
+sys.path.insert(0, str(source))
+from configure_evidence import INTERFACE, MAC, Missing, json_object
+from configure_radio import adapter_exists, command, station_frequencies
+
+path = source / ".test_results/secrets.json"
+key = "wifi_adapter"
+
+
+def version():
+    info = path.stat()
+    return f"{info.st_dev}-{info.st_ino}-{info.st_ctime_ns}"
+
+
+def choose(saved):
+    if saved and adapter_exists(saved):
+        # An existing interface may be busy. Do not quietly switch to another radio.
+        station_frequencies(saved)
+        return saved
+    if saved:
+        print("The saved Wi-Fi adapter is absent.", file=sys.stderr)
+    rows = command("nmcli", "-t", "-e", "no", "-f", "DEVICE,TYPE,STATE", "device", "status")
+    candidates = []
+    for row in sorted(rows.splitlines()):
+        name, _, status = row.partition(":")
+        if status != "wifi:disconnected" or not INTERFACE.fullmatch(name):
+            continue
+        try:
+            station_frequencies(name)
+        except Missing:
+            continue
+        candidates.append(name)
+    if not candidates:
+        sys.exit("No eligible disconnected 2.4 GHz USB Wi-Fi adapter. Check NetworkManager and USB passthrough.")
+    print("Available USB Wi-Fi adapters:", file=sys.stderr)
+    for number, name in enumerate(candidates, 1):
+        print(f"  {number}. {name}", file=sys.stderr)
+    with os.fdopen(3) as terminal:
+        while True:
+            print("Select an adapter by number or name (q to cancel): ", file=sys.stderr, end="", flush=True)
+            answer = terminal.readline().strip()
+            if not answer or answer.lower() == "q":
+                sys.exit("Installation canceled. No adapter selected.")
+            if answer in candidates:
+                return answer
+            if answer.isascii() and answer.isdigit() and len(answer) <= 5 and 1 <= int(answer) <= len(candidates):
+                return candidates[int(answer) - 1]
+            print("Choose one of the listed adapters.", file=sys.stderr)
+
+
+def position(obj):
+    return [list(obj).index(key), obj[key]] if key in obj else None
+
+
+def replace_field(obj, field):
+    obj.pop(key, None)
+    if field is not None:
+        items = list(obj.items())
+        items.insert(field[0], (key, field[1]))
+        obj.clear()
+        obj.update(items)
+
+
+def write_settings():
+    # Replace in the same directory, with mode 0600 and no credential backup.
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as output:
+        temp = Path(output.name)
+        try:
+            indent = re.search(rb'\n([ \t]+)"', raw)
+            json.dump(data, output, indent=indent[1].decode() if indent else 2, ensure_ascii=False)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+            if version() != stamp:
+                sys.exit("secrets.json changed. Retry installation.")
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+try:
+    if action == "undo" and not path.exists():
+        sys.exit(0)
+    if path.is_symlink() or not path.is_file():
+        sys.exit("Expected a regular .test_results/secrets.json file.")
+    stamp = version()
+    raw = path.read_bytes()
+    data = json_object(raw)
+    value = data.get(key)
+    if value is not None and (not isinstance(value, str) or (value and not INTERFACE.fullmatch(value))):
+        sys.exit("Invalid wifi_adapter in secrets.json. Clear it to select an adapter.")
+    if action == "select":
+        mac = data.get("gw_mac")
+        if not isinstance(mac, str) or not MAC.fullmatch(mac) or not int(mac.replace(":", ""), 16):
+            sys.exit("Expected a nonzero colon-separated Bluetooth gw_mac in .test_results/secrets.json.")
+        host = data.get("gw_hostname")
+        if host is not None and (not isinstance(host, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", host)):
+            sys.exit("Expected a Gateway IPv4 address or hostname in gw_hostname.")
+        if sys.argv[3] != "bench" and not host:
+            sys.exit("LAN tests require gw_hostname in .test_results/secrets.json.")
+        name = choose(value) if sys.argv[3] == "bench" else "-"
+        print(name, mac.upper(), host or "-", stamp)
+    elif action == "save":
+        name, expected, previous = sys.argv[3:]
+        if stamp != expected:
+            sys.exit("secrets.json changed during installation. Retry.")
+        record = json.loads(previous)
+        original = position(data)
+        if record.get("path") != str(path) or record.get("selected") != value:
+            record = {"path": str(path), "top": original}
+        data.pop(key, None)
+        index = list(data).index("wifi_password") + 1 if "wifi_password" in data else len(data)
+        if original != [index, name]:
+            replace_field(data, [index, name])
+            record["selected"] = name
+            # A failed upgrade restores the previous selection. Uninstall goes back to the first one.
+            print(json.dumps({"path": str(path), "top": original, "selected": name}))
+            print(json.dumps(record), flush=True)
+            write_settings()
+    elif action == "undo":
+        record = json.loads(sys.argv[3])
+        if record["path"] == str(path) and value == record["selected"]:
+            replace_field(data, record["top"])
+            write_settings()
+except Missing as error:
+    sys.exit(str(error))
+except (OSError, ValueError, subprocess.SubprocessError):
+    sys.exit("Cannot read or update settings. Check secrets.json, nmcli, iw and operator permissions.")
+PY
+}
+
+save_selection() {
+    local dir=$1 previous='{}' record
+    if [[ $mode != bench ]]; then return; fi
+    if [[ -f $dir/adapter.json ]]; then
+        previous=$(<"$dir/adapter.json")
+        cp -a -- "$dir/adapter.json" "$work/previous-adapter.json"
+    fi
+    operator_settings save "$adapter" "$stamp" "$previous" > "$work/selection"
+    if [[ -s $work/selection ]]; then
+        # Only use the undo record after the operator's settings write succeeds.
+        { read -r undo_selection; read -r record; } < "$work/selection"
+        printf '%s\n' "$record" > "$work/adapter.json"
+        mv -- "$work/adapter.json" "$dir/adapter.json"
+        echo "Saved wifi_adapter in .test_results/secrets.json."
+    fi
+}
+
+member() {
+    local groups
+    groups=$(id -nG "$1") || return 1
+    [[ " $groups " == *" $group "* ]]
+}
+
+check_group_id() {
+    local dir=$1 gid=$2 expected
+    [[ $gid =~ ^[0-9]+$ ]] || die "Cannot verify the service group ID."
+    # Older records have an empty add-member marker. Only add-group can identify that group.
+    if [[ -f $dir/add-group ]]; then
+        expected=$(<"$dir/add-group")
+    elif [[ -f $dir/add-member ]]; then
+        expected=$(<"$dir/add-member")
+    else
+        return 0
+    fi
+    [[ -n $expected ]] || die "Installation has no recorded group ID. Review membership manually before uninstalling."
+    [[ $expected == "$gid" ]] || die "The service group has been replaced. Review its membership."
+}
+
+snapshot() {
+    local dir=$1 file
+    mkdir -m 700 "$dir"
+    printf '%s %s\n' "$SUDO_USER" "$SUDO_UID" > "$dir/operator"
+    for file in "${targets[@]}"; do
+        if [[ -f $file ]]; then
+            cp -a -- "$file" "$dir/"
+        fi
+    done
+    if [[ ! -d $library ]]; then touch "$dir/add-library"; fi
+    if [[ ! -d $wants ]]; then touch "$dir/add-wants"; fi
+    if [[ ! -L $link ]]; then touch "$dir/add-link"; fi
+    if systemctl is-active --quiet "$socket"; then touch "$dir/was-active"; fi
+}
+
+restore() {
+    local dir=$1 file operator uid record gid users remove_member=false
+    read -r operator uid < "$dir/operator"
+    if [[ -f $dir/add-link && -L $link ]]; then
+        [[ $(readlink -f "$link") == "$units/$socket" ]] || die "Socket enablement link has changed."
+    fi
+    if record=$(getent group "$group"); then
+        IFS=: read -r _ _ gid users <<< "$record"
+        if [[ -f $dir/add-member && ,$users, == *",$operator,"* ]]; then
+            [[ $(id -u "$operator") == "$uid" ]] || die "The original operator account has changed."
+            remove_member=true
+        fi
+        if [[ $remove_member == true || -f $dir/add-group ]]; then
+            check_group_id "$dir" "$gid"
+        fi
+    fi
+    stop_listener
+    # Undo just the sockets.target link created here. systemctl disable can remove other aliases.
+    if [[ -f $dir/add-link && -L $link ]]; then
+        rm -- "$link"
+    fi
+    for file in "${targets[@]}"; do
+        if [[ -f $dir/${file##*/} ]]; then
+            cp -a --remove-destination -- "$dir/${file##*/}" "$file"
+        else
+            rm -f -- "$file"
+        fi
+    done
+    if [[ -f $dir/add-library && -d $library ]]; then rmdir --ignore-fail-on-non-empty "$library"; fi
+    if [[ -f $dir/add-wants && -d $wants ]]; then rmdir --ignore-fail-on-non-empty "$wants"; fi
+    systemctl daemon-reload
+    if [[ -f $dir/was-active ]]; then systemctl start "$socket"; fi
+
+    # Recheck after restoring files and reloading systemd, immediately before each change.
+    if [[ $remove_member == true ]]; then
+        check_group_id "$dir" "$(getent group "$group" | cut -d: -f3)"
+        gpasswd --delete "$operator" "$group"
+    fi
+    if [[ -n $record && -f $dir/add-group ]]; then
+        record=$(getent group "$group")
+        IFS=: read -r _ _ gid users <<< "$record"
+        check_group_id "$dir" "$gid"
+        if [[ -z $users ]]; then
+            groupdel "$group"
+        else
+            printf 'Keeping %s because other users have joined it.\n' "$group"
+        fi
+    fi
+}
+
+[[ ! -L $state && ! -L $library && ! -L $wants ]] || die "Unexpected symlink in installation paths."
+if [[ -e $state ]]; then
+    [[ -d $state && $(stat -c %u:%a "$state") == 0:700 && -f $state/operator ]] || die "Unsafe install record."
+elif [[ $1 == uninstall ]]; then
+    echo "No managed installation. Nothing to remove."
+    exit 0
+fi
+if [[ -e $library ]]; then
+    [[ -d $library && $(stat -c %u "$library") == 0 && -z $(find "$library" -maxdepth 0 -perm /022) ]] ||
+        die "The service directory must be root-owned and protected from other writers."
+fi
+for target in "${targets[@]}"; do
+    [[ ! -L $target && ( ! -e $target || -f $target ) ]] || die "Unexpected file type at $target"
+done
+
+source_dir=$(dirname -- "$(realpath -- "$0")")
+if [[ $1 == uninstall ]]; then
+    restore "$state"
+    if [[ -f $state/adapter.json && $(<"$state/operator") == "${SUDO_USER:-} ${SUDO_UID:-}" ]]; then
+        operator_settings undo "$(<"$state/adapter.json")" || echo "Check the saved wifi_adapter manually." >&2
+    fi
+    rm -r -- "$state"
+    echo "Restored the state before installation. Sign in again to refresh group membership."
+    exit 0
+fi
+
+[[ -n ${SUDO_USER:-} && ${SUDO_UID:-} =~ ^[1-9][0-9]*$ && ${SUDO_GID:-} =~ ^[0-9]+$ &&
+   $(id -u "$SUDO_USER") == "$SUDO_UID" ]] || die "Use sudo from a non-root operator account."
+if [[ -d $state && $(<"$state/operator") != "$SUDO_USER $SUDO_UID" ]]; then
+    die "Run install from the original operator's login, or uninstall first."
+fi
+if [[ -f $state/add-group || -f $state/add-member ]]; then
+    check_group_id "$state" "$(getent group "$group" | cut -d: -f3)"
+fi
+if [[ -L $link || -e $link ]]; then
+    [[ -L $link && $(readlink -f "$link") == "$units/$socket" ]] || die "Unexpected socket enablement link."
+fi
+check_idle
+result=$(operator_settings select "$mode")
+[[ $result =~ ^(-|[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14})\ (([0-9A-F]{2}:){5}[0-9A-F]{2})\ (-|[a-zA-Z0-9][a-zA-Z0-9.-]{0,252})\ ([0-9]+-[0-9]+-[0-9]+)$ ]] ||
+    die "Invalid discovery result."
+adapter=${BASH_REMATCH[1]}
+mac=${BASH_REMATCH[2]}
+host=${BASH_REMATCH[4]}
+stamp=${BASH_REMATCH[5]}
+if [[ $host == - ]]; then
+    selection="$adapter ${mac:12:2}${mac:15:2}"
+    echo "Radio only. Set gw_hostname in secrets.json and reinstall to enable LAN tests."
+elif [[ $mode == lan ]]; then
+    selection="- $mac $host lan"
+else
+    selection="$adapter $mac $host"
+fi
+
+work=$(mktemp -d /var/lib/.ruuvi-bench.XXXXXXXX)
+rollback=false
+undo_selection=
+finish() {
+    local status=$?
+    trap - EXIT
+    if [[ $rollback == true ]]; then
+        echo "Install failed. Restoring the previous state." >&2
+        # On a first install the snapshot may already be the published uninstall record.
+        if [[ ! -d $work/before ]]; then mv -- "$state" "$work/before"; fi
+        if [[ -n $undo_selection ]]; then
+            operator_settings undo "$undo_selection" || echo "Check the saved wifi_adapter manually." >&2
+            if [[ -f $work/previous-adapter.json ]]; then
+                mv -- "$work/previous-adapter.json" "$state/adapter.json"
+            elif [[ -d $state ]]; then
+                rm -f -- "$state/adapter.json"
+            fi
+        fi
+        restore "$work/before"
+    fi
+    rm -r -- "$work"
+    exit "$status"
+}
+trap finish EXIT
+
+current=true
+for target in "${targets[@]}"; do
+    name=${target##*/}
+    if [[ $target == "$policy" ]]; then
+        printf '%s\n' "$selection" > "$work/$name"
+    else
+        [[ -f $source_dir/$name && ! -L $source_dir/$name ]] || die "Missing or unsafe source file $name"
+        install -o root -g root -m 0644 "$source_dir/$name" "$work/$name"
+    fi
+    if ! cmp -s "$work/$name" "$target" || [[ $(stat -c %u:%g:%a "$target") != "$(stat -c %u:%g:%a "$work/$name")" ]]; then
+        current=false
+    fi
+done
+if [[ -d $state && $current == true && -L $link ]] && member "$SUDO_USER" && systemctl is-active --quiet "$socket"; then
+    save_selection "$state"
+    echo "Bench service already up to date."
+    exit 0
+fi
+
+snapshot "$work/before"
+stop_listener
+rollback=true
+if ! getent group "$group" >/dev/null; then
+    groupadd --system "$group"
+    getent group "$group" | cut -d: -f3 > "$work/before/add-group"
+fi
+if ! member "$SUDO_USER"; then
+    gid=$(getent group "$group" | cut -d: -f3)
+    check_group_id "$state" "$gid"
+    check_group_id "$work/before" "$gid"
+    gpasswd --add "$SUDO_USER" "$group"
+    printf '%s\n' "$gid" > "$work/before/add-member"
+fi
+if [[ ! -d $library ]]; then install -d -o root -g root -m 0755 "$library"; fi
+for target in "${targets[@]}"; do
+    cp -a --remove-destination -- "$work/${target##*/}" "$target"
+done
+systemctl daemon-reload
+# Create the boot link now, but keep the socket closed while settings can still fail.
+systemctl enable "$socket"
+if [[ -d $state ]]; then
+    save_selection "$state"
+else
+    save_selection "$work/before"
+    mv -- "$work/before" "$state"
+fi
+# Start synchronously as the final step. A new client must never block settings rollback.
+systemctl start "$socket"
+rollback=false
+echo "Bench service installed. Sign out and back in after group changes."

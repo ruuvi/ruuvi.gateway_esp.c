@@ -3,16 +3,25 @@ name: CRA Python tests
 on:
   push:
     branches: [ master ]
-    paths:
+    paths: &test-paths
       - "cra/303645/tests/**"
       - ".github/workflows/cra-python-tests.yml"
       - "gw_cfg_default/**"
+      - "integration_tests/ruuvi-bench-service"
+      - "integration_tests/ruuvi-bench.socket"
+      - "integration_tests/ruuvi-bench@.service"
+      - "integration_tests/configure_radio_service.py"
+      - "integration_tests/configure_radio.py"
+      - "integration_tests/configure_assessment.py"
+      - "integration_tests/configure_evidence.py"
+      - "integration_tests/validate_bench_service.py"
+      - "integration_tests/test_bench_service_installer.py"
+      - "integration_tests/test_configure_radio_service.py"
+      - "integration_tests/test_configure_assessment.py"
+      - "integration_tests/test_validate_bench_service.py"
   pull_request:
     branches: [ '*' ]
-    paths:
-      - "cra/303645/tests/**"
-      - ".github/workflows/cra-python-tests.yml"
-      - "gw_cfg_default/**"
+    paths: *test-paths
   workflow_dispatch:
 
 jobs:
@@ -48,3 +57,32 @@ jobs:
 
       - name: Run automated test implementation tests
         run: .venv/bin/python -m unittest discover --verbose --start-directory . --pattern "test_test_*.py"
+
+  bench-service:
+    name: Offline bench service tests
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: integration_tests
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check installer syntax and service imports
+        run: |
+          bash -n ./ruuvi-bench-service
+          /usr/bin/python3 -E -S -B -c 'import configure_radio_service'
+
+      - name: Verify systemd units
+        run: systemd-analyze --man=no --generators=no verify ./ruuvi-bench.socket ./ruuvi-bench@.service
+
+      - name: Run offline bench service tests
+        run: |
+          /usr/bin/python3 -E -S -B -m unittest --verbose \
+              test_bench_service_installer test_configure_radio_service \
+              test_configure_assessment test_validate_bench_service
