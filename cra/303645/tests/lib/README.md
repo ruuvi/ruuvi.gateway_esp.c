@@ -31,9 +31,9 @@ evidence, translates `requests` transport failures into library exceptions, and 
 gateway authentication flows. Functional-test scripts build their test-specific assertions and
 state transitions on top of this client.
 
-This README describes reusable API contracts and helper behavior. Concrete procedures, capture
-deadlines, expected observations, verdict rules, and live-run findings belong in the matching
-`cra/303645/tasks/task_<id>.md` specification in the [task directory](../../tasks).
+This README describes reusable API contracts and helper behavior. For each future test runner,
+document concrete procedures, capture deadlines, expected observations, verdict rules and
+live-run findings in its matching `cra/303645/tasks/task_<id>.md` specification.
 
 ## Public API
 
@@ -232,6 +232,12 @@ sessions. To run just these client tests from `cra/303645/tests/`, use the follo
 .venv/bin/python -m unittest --verbose test_lib.BenchServiceTests
 ```
 
+The [CRA client validator](../README.md#validate-the-cra-bench-client) exercises this module
+against the installed service. Use `--check` for the socket and synthetic DHCP only. Use
+`--live` for a real reservation, cancellation, hotspot visit and LAN recovery. Its
+[offline tests](../test_validate_bench_service_client.py) exercise the same client through
+fake transport boundaries and run separately from the library coverage suite.
+
 #### Connections and evidence
 
 Use a fresh `bench_connection()` context for each radio reservation, LAN acquisition or DHCP
@@ -243,8 +249,9 @@ For permission errors, check the operator’s
 
 - `request(operation, **fields)` sends one control message and validates the reply.
   `receive(operation)` reads a follow-up message. `read_block(size, limit)` validates the
-  declared size and reads exactly that many bytes across sequenced packets. Truncated or
-  oversized data raises `InvalidSetup`.
+  declared size and reads exactly that many bytes across sequenced packets. It accepts a
+  single DHCP record of up to 65,536 bytes or multiple smaller assessment records. A packet
+  that exceeds the record limit or the remaining byte count raises `InvalidSetup`.
 - `bench_connection(dhcp=True)` selects the DHCP timeout and installation guidance. The
   runner requests capture, checks readiness, stops capture and validates the separate binary
   record. A DHCP-only installation supports this operation.
@@ -264,21 +271,33 @@ For permission errors, check the operator’s
 
 #### Radio sessions and recovery
 
-Use `open_radio(settings, config, lan_source)` as a context manager after verifying the Gateway
-on the LAN. It reads the top-level `wifi_adapter` from the integration settings, checks the
-independent LAN route and tests interface binding before taking over the station. For a later
-visit, pass the original `radio.target` as `target=` to reuse the resolved address and reject
-a changed adapter or LAN route. Release the reservation before waiting for operator input.
-The service closes idle radio sessions after 15 minutes and limits each worker to 65 minutes.
+Use `radio_target(settings, config)` to read the top-level `wifi_adapter`, resolve one Gateway
+LAN IPv4 address and record its independent route before any reservation. This returns a
+`RadioTarget` with `address`, `adapter` and `route`. Pass `previous=target` to recheck the adapter
+and route without repeating DNS while the Gateway is off the LAN.
+
+After verifying the Gateway on the LAN, use `open_radio(settings, config, lan_source)` as a
+context manager. Supply the host LAN source address and pass `target=target` to enforce the
+baseline from the initial check or an earlier `radio.target`. The client checks the adapter
+and interface binding before takeover. It compares the LAN interface, source address, next
+hop and routing table before each pinned reservation and again at cleanup.
+Release the reservation before waiting for operator input. The service closes idle radio
+sessions after 15 minutes and limits each worker to 65 minutes.
 
 - `BenchRadio.scan(seconds)` returns the setup BSSID or `None` after a completed scan.
   `ScanInterrupted` allows another scan in the same reservation and cannot establish absence.
   Supplying `reference=(bssid, frequency_mhz)` to `open_radio` selects v7 for channel-specific
   recovery checks. A single-channel miss cannot establish hotspot closure.
-- Call `join()` after a match and `bind(session)` on a fresh hotspot HTTP session. The
-  adapter checks the lease, binds the source address and USB interface, restricts HTTP to
-  the setup address and rejects proxies. Keep LAN sessions separate. Call `leave()`
-  before another scan.
+- Call `join()` after a match. The hotspot must be directly reachable through the reserved
+  station using the leased address. Call `bind(session)` on a fresh session. The adapter
+  checks the lease and binds HTTP to that address and interface. Only requests to
+  `http://10.10.0.1/` and its paths are allowed. Proxies, direct HTTPS requests and
+  redirects to HTTPS are rejected before contacting the destination. Keep LAN sessions
+  separate. Call `leave()` before another scan.
+- Ctrl+C between operations allows a normal close. If Ctrl+C interrupts a send or receive,
+  the client stops using that connection. A pending reply cannot confirm cleanup.
+  `open_radio()` still checks the LAN route and raises `RadioCleanupError` with the
+  original `KeyboardInterrupt` as its cause. Verify host networking before retrying.
 - On exit, the client requests closure of an active session and checks the original LAN
   route even after an operation or cleanup failure. A terminal v7 error must explicitly
   confirm restoration. A lost acknowledgement or changed route raises `RadioCleanupError`.

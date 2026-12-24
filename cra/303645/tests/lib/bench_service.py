@@ -24,6 +24,7 @@ from .netscan import NtpCaptureResult, ResolveRecords, ScanProgress, parse_progr
 
 BENCH_SOCKET: str = "/run/ruuvi-bench.sock"
 BENCH_VERSION: int = 3
+MAX_EVIDENCE_RECORD: int = 64 * 1024
 ASSESSMENT_VERSION: int = 7
 LAN_VERSION: int = 6
 INSTALL: str = (
@@ -58,45 +59,58 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 class BenchClient:
     def __init__(self, channel: socket.socket) -> None:
         self.channel: socket.socket = channel
-        self.terminal_error: InvalidSetup | None = None
+        self.terminal_error: InvalidSetup | KeyboardInterrupt | None = None
         self.radio_assessment: bool = False
         self.radio_restored: bool | None = None
 
-    def request(self, operation: str, **fields: str | int) -> Any:
+    @contextmanager
+    def _transfer(self) -> Iterator[None]:
         if self.terminal_error is not None:
             raise InvalidSetup("Bench service session already ended")
-        packet: bytes = json.dumps({"op": operation, **fields}, allow_nan=False).encode("ascii")
         try:
-            if len(packet) > (4096 if operation == "udp" else 1024) or self.channel.send(packet) != len(packet):
-                raise InvalidSetup("incomplete or oversized bench service request")
-        except OSError as error:
-            error: OSError
-            self.terminal_error = InvalidSetup(
-                f"Bench service I/O failed during {operation} ({type(error).__name__}). "
-                "Check journalctl -u 'ruuvi-bench@*.service' for a timeout or restart."
-            )
-            raise self.terminal_error from error
-        try:
-            return self.receive(operation)
-        except ScanInterrupted:
-            raise  # The session remains active for a fresh scan.
-        except InvalidSetup as failure:
-            failure: InvalidSetup
-            self.terminal_error = failure
+            yield
+        except KeyboardInterrupt as interrupt:
+            interrupt: KeyboardInterrupt
+            # Replies have no request ID. A pending acknowledgement could be mistaken for close.
+            self.terminal_error = interrupt
+            self.radio_restored = None
             raise
 
+    def request(self, operation: str, **fields: str | int) -> Any:
+        packet: bytes = json.dumps({"op": operation, **fields}, allow_nan=False).encode("ascii")
+        if len(packet) > (4096 if operation == "udp" else 1024):
+            raise InvalidSetup("oversized bench service request")
+        return self._exchange(operation, packet)
+
     def receive(self, operation: str) -> Any:
+        return self._exchange(operation, None)
+
+    def _exchange(self, operation: str, packet: bytes | None) -> Any:
+        with self._transfer():
+            try:
+                if packet is not None and self.channel.send(packet) != len(packet):
+                    raise InvalidSetup("incomplete bench service request")
+                reply: bytes = self.channel.recv(1025)
+                return self._decode_reply(operation, reply)
+            except OSError as error:
+                error: OSError
+                self.terminal_error = InvalidSetup(
+                    f"Bench service I/O failed during {operation} ({type(error).__name__}). "
+                    "Check journalctl -u 'ruuvi-bench@*.service' for a timeout or restart."
+                )
+                raise self.terminal_error from error
+            except ScanInterrupted:
+                raise  # The service explicitly permits a fresh scan on this session.
+            except InvalidSetup as failure:
+                failure: InvalidSetup
+                self.terminal_error = failure
+                raise
+
+    def _decode_reply(self, operation: str, reply: bytes) -> Any:
+        if not reply or len(reply) > 1024:
+            raise InvalidSetup("bench service disconnected or sent an oversized response")
         try:
-            reply: bytes = self.channel.recv(1025)
-            if not reply or len(reply) > 1024:
-                raise InvalidSetup("bench service disconnected or sent an oversized response")
             response: Any = json.loads(reply, object_pairs_hook=_unique_fields)
-        except OSError as error:
-            error: OSError
-            raise InvalidSetup(
-                f"Bench service I/O failed during {operation} ({type(error).__name__}). "
-                "Check journalctl -u 'ruuvi-bench@*.service' for a timeout or restart."
-            ) from error
         except ValueError as invalid:
             invalid: ValueError
             raise InvalidSetup(f"Invalid bench service JSON during {operation}") from invalid
@@ -112,12 +126,9 @@ class BenchClient:
             # with a different error on cleanup failure. Assessments require explicit proof.
             if rejected and not self.radio_assessment:
                 self.radio_restored = True
-            self.terminal_error = (
-                AssociationFailed("bench service: association not verified")
-                if rejected and self.radio_restored is True
-                else InvalidSetup(f"bench service: {response['error']}")
-            )
-            raise self.terminal_error
+            if rejected and self.radio_restored is True:
+                raise AssociationFailed("bench service: association not verified")
+            raise InvalidSetup(f"bench service: {response['error']}")
         if operation == "scan" and set(response) == {"scan_error"} and isinstance(response["scan_error"], str):
             raise ScanInterrupted(response["scan_error"])
         if set(response) != {"ok"}:
@@ -129,16 +140,18 @@ class BenchClient:
         if type(size) is not int or not 0 <= size <= limit:
             raise InvalidSetup("Invalid bench evidence size")
         data: bytearray = bytearray()
-        try:
-            while len(data) < size:
-                count: int = min(32768, size - len(data))
-                chunk: bytes = self.channel.recv(count + 1)
-                if not chunk or len(chunk) > count:
-                    raise InvalidSetup("Invalid or incomplete bench evidence")
-                data.extend(chunk)
-        except OSError as error:
-            error: OSError
-            raise InvalidSetup("Bench evidence transfer interrupted") from error
+        with self._transfer():
+            try:
+                while len(data) < size:
+                    # DHCP uses one record of up to 64 KiB. Assessments can send smaller chunks.
+                    count: int = min(MAX_EVIDENCE_RECORD, size - len(data))
+                    chunk: bytes = self.channel.recv(count + 1)
+                    if not chunk or len(chunk) > count:
+                        raise InvalidSetup("Invalid or incomplete bench evidence")
+                    data.extend(chunk)
+            except OSError as error:
+                error: OSError
+                raise InvalidSetup("Bench evidence transfer interrupted") from error
         return bytes(data)
 
     def confirm(self, operation: str) -> None:
@@ -318,6 +331,8 @@ def saved_adapter(path: Path) -> str:
 class Route:
     interface: str
     source: str
+    gateway: str | None = None
+    table: str | int = "main"
 
 
 @dataclass(frozen=True)
@@ -351,13 +366,37 @@ def _route(address: str) -> Route:
             row: dict[str, Any] = rows[0]
             dev: Any = row.get("dev")
             source: Any = row.get("prefsrc")
+            gateway: str | None = row.get("gateway")
+            table: str | int = row.get("table", "main")
+            if ("gateway" in row and not isinstance(gateway, str)) or "via" in row or "nexthops" in row:
+                raise InvalidSetup("Ambiguous host IPv4 route next hop")
+            if gateway is not None:
+                gateway = str(ipaddress.IPv4Address(gateway))
+            if not ((isinstance(table, str) and table.strip()) or (type(table) is int and 0 < table <= 0xFFFFFFFF)):
+                raise InvalidSetup("Invalid host IPv4 route table")
             if (isinstance(dev, str) and INTERFACE.fullmatch(dev) and dev != "lo"
                     and isinstance(source, str) and "linkdown" not in row.get("flags", [])):
-                return Route(dev, source)
+                return Route(dev, source, gateway, table)
     except (OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
         error: OSError | subprocess.SubprocessError | TypeError | ValueError
         raise InvalidSetup("Cannot verify host IPv4 route with ip route get") from error
     raise InvalidSetup("Missing or ambiguous host IPv4 route")
+
+
+def radio_target(settings: Path, config: DutConfig, *, previous: RadioTarget | None = None) -> RadioTarget:
+    """Pin the LAN path before addressing the Gateway. Recheck it without DNS during a hotspot visit."""
+    adapter: str = saved_adapter(settings)
+    address: str = _lan_address(config.gw_hostname) if previous is None else previous.address
+    ip: ipaddress.IPv4Address = ipaddress.IPv4Address(address)
+    if ip in SETUP_NETWORK or ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+        raise InvalidSetup("Expected a unicast Gateway address outside the setup network")
+    route: Route = _route(address)
+    if route.interface == adapter:
+        raise InvalidSetup("Hotspot requires an independent LAN route to the Gateway and HTTP fixture")
+    current: RadioTarget = RadioTarget(adapter, address, route)
+    if previous is not None and current != previous:
+        raise InvalidSetup("USB adapter or LAN route changed between radio reservations")
+    return current
 
 
 class _HotspotAdapter(HTTPAdapter):
@@ -422,14 +461,18 @@ class BenchRadio:
         if (not isinstance(lease, str) or not re.fullmatch(r"10\.10\.0\.[1-9][0-9]{0,2}", lease)
                 or not 2 <= int(lease.split(".")[-1]) <= 254):
             raise InvalidSetup("Invalid service DHCP lease")
-        if _route(SETUP_IP) != Route(self.adapter, lease):
+        route: Route = _route(SETUP_IP)
+        if route.interface != self.adapter or route.source != lease or route.gateway is not None:
             raise InvalidSetup("Unscoped hotspot route")
         self.lease = lease
 
     def bind(self, session: requests.Session) -> None:
         if not self.lease:
             raise InvalidSetup("No active hotspot lease")
-        session.mount("http://", _HotspotAdapter(self, self.lease))
+        # Requests chooses an adapter again after each redirect, including scheme changes.
+        adapter: _HotspotAdapter = _HotspotAdapter(self, self.lease)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
 
     def leave(self) -> None:
         self.lease = None
@@ -440,12 +483,18 @@ class BenchRadio:
 def _finish_radio(client: BenchClient, target: RadioTarget) -> None:
     """Require both service cleanup and the original LAN route, even after a failed operation."""
     problems: list[str] = []
+    cancelled: KeyboardInterrupt | None = None
     if client.terminal_error is None:
         try:
             client.confirm("close")
+        except KeyboardInterrupt as interrupt:
+            interrupt: KeyboardInterrupt
+            cancelled = interrupt
         except InvalidSetup as error:
             error: InvalidSetup
             problems.append(str(error))
+    elif isinstance(client.terminal_error, KeyboardInterrupt):
+        cancelled = client.terminal_error
     elif client.radio_restored is False:
         problems.append("Bench service could not verify radio restoration")
     elif client.radio_restored is None:
@@ -457,6 +506,9 @@ def _finish_radio(client: BenchClient, target: RadioTarget) -> None:
     except InvalidSetup as route_error:
         route_error: InvalidSetup
         problems.append(str(route_error))
+    if cancelled is not None:
+        problems.insert(0, "Unverified restoration after an interrupted bench service exchange")
+        raise RadioCleanupError(". ".join(problems)) from cancelled
     if problems:
         raise RadioCleanupError(". ".join(problems))
 
@@ -472,16 +524,10 @@ def open_radio(
         raise InvalidSetup("Bench radio requires a printable 1-31 byte wifi_ssid")
     client: BenchClient
     with bench_connection(assessment=config.gw_mac if reference else None) as client:
-        adapter: str = saved_adapter(settings)
-        # The DUT cannot answer LAN hostname queries while its setup hotspot is active.
-        address: str = _lan_address(config.gw_hostname) if target is None else target.address
-        route: Route = _route(address)
-        if (route.interface == adapter or route.source != lan_source
-                or ipaddress.IPv4Address(address) in SETUP_NETWORK):
+        current: RadioTarget = radio_target(settings, config, previous=target)
+        if current.route.source != lan_source:
             raise InvalidSetup("Hotspot requires an independent LAN route to the Gateway and HTTP fixture")
-        current: RadioTarget = RadioTarget(adapter, address, route)
-        if target is not None and current != target:
-            raise InvalidSetup("USB adapter or LAN route changed between radio reservations")
+        adapter: str = current.adapter
         suffix: str = config.gw_mac.replace(":", "")[-4:].upper()
         if client.request("reserve", adapter=adapter, suffix=suffix, ssid=ssid) != adapter:
             raise InvalidSetup("Unexpected reserved Wi-Fi adapter")
