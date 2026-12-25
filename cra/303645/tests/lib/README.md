@@ -463,6 +463,12 @@ interfaces. Direct tests in [test_lib.py](../test_lib.py) use fake ROM calls and
 pseudo-terminals with mocked control lines to check reset order, the first boot bytes,
 timeouts, evidence and cleanup. Runner tests cover their own observations and verdicts.
 
+For a hardware check, follow the [UART validation procedure](../README.md#validating-uart-boot-capture).
+[validate_uart_boot_capture.py](../validate_uart_boot_capture.py) exercises the public
+`SerialTransport` methods, including interrupted capture and reacquisition. Its
+[offline tests](../test_validate_uart_boot_capture.py) drive the same transport with
+simulated ROM calls, USB discovery and serial reads.
+
 ### ESP32 flash access
 
 `flash_dut.FlashTool` uses the serial preflight's selected esptool source and CH340 port. Its
