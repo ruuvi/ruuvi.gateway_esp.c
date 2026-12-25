@@ -85,9 +85,10 @@ python3.8 -m venv .venv
 ```
 
 The dependencies provide `requests`, PyCryptodome for P-256 ECDH operations, `coverage.py`, and
-Ruff for required lint checks. Serial acquisition uses the Python 3.8-compatible esptool and
-pyserial dependencies in `requirements.txt`; see the [serial helper documentation](lib/README.md#serial-discovery-and-capture)
-for tool discovery and preflight behavior.
+Ruff for required lint checks. For UART boot capture use the project environment on Linux.
+It installs esptool 4.8.x and pins pySerial 3.5 for the control-line behavior tested here.
+The [serial helper documentation](lib/README.md#serial-discovery-and-capture) covers
+the ESP-IDF script fallback and preflight requirements.
 
 ## Required linting
 
@@ -221,6 +222,33 @@ and [serial helper](lib/README.md#serial-discovery-and-capture). Each task speci
 sources, identity gate, capture deadline, expected versions, and comparison rules. A successful
 reset command alone does not prove application startup, and build provenance does not establish
 an observed runtime version.
+
+## UART boot capture
+
+Run live serial tests as your normal user. Your login needs read and write access to
+the Gateway's CH340 serial port. On Ubuntu, if the port belongs to `dialout` and
+you lack access, ask an administrator to add your login to that group. Sign out
+and back in after the change. Connect exactly one CH340 and close other serial
+monitors before the test.
+
+Boot capture deliberately reboots the verified Gateway. Start any other observers
+first. Use [`SerialTransport.capture()`](lib/README.md#reset-and-capture) to keep
+the same UART connection open from the esptool reset through the first boot
+messages. Opening a separate reader after reset can lose those messages or
+cause a second reset.
+
+Use [`reset()`](lib/README.md#standalone-operations-and-read-limits) for a reboot
+without console capture. Use `observe()` to read the console without requesting
+a reset. See the [serial preflight requirements](lib/README.md#serial-discovery-and-capture)
+for supported tools and the Linux reset deadline.
+
+Run the serial tests offline from `cra/303645/tests/`. They use simulated ROM
+operations and private pseudo-terminals with mocked modem control. They never
+select a physical serial port.
+
+```bash
+.venv/bin/python -m unittest --verbose test_lib.SerialDutTests
+```
 
 ## Linux bench service
 
