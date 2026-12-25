@@ -236,7 +236,9 @@ sessions. To run just these client tests from `cra/303645/tests/`, use the follo
 
 The [CRA client validator](../README.md#validate-the-cra-bench-client) exercises this module
 against the installed service. Use `--check` for the socket and synthetic DHCP only. Use
-`--live` for a real reservation, cancellation, hotspot visit and LAN recovery. Its
+`--live` for the three [pre-take visits](../README.md#pre-take-checks), cancellation,
+hotspot visit and LAN recovery. Use `--live --case pre-take` to exercise only the
+reservation failures and reacquisition, without taking over the adapter. Its
 [offline tests](../test_validate_bench_service_client.py) exercise the same client through
 fake transport boundaries and run separately from the library coverage suite.
 
@@ -329,9 +331,10 @@ sessions after 15 minutes and limits each worker to 65 minutes.
   close even if the adapter name or bind probe fails before `take`.
 - An explicit v3 reservation rejection preserves the service diagnostic. The v3 worker
   reports cleanup failure separately. A terminal v7 error must explicitly confirm restoration.
-  A changed or unverifiable route also raises `RadioCleanupError`. Only retry an
-  `AssociationFailed` after exiting the context with verified cleanup. Restore any Gateway
-  settings separately in the runner.
+  A changed or unverifiable route also raises `RadioCleanupError`. Its `route_verified` flag
+  records whether the original LAN route matched at cleanup. A true value says nothing
+  about service restoration. Only retry an `AssociationFailed` after exiting the context
+  with verified cleanup. Restore any Gateway settings separately in the runner.
 
 ### LAN scan acquisition
 

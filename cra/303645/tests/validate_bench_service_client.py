@@ -10,10 +10,12 @@ import zlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, NoReturn
+from unittest.mock import patch
 
 import requests
 from urllib3.exceptions import HTTPError
 
+from lib import bench_service
 from lib.bench_service import (
     SETUP_IP,
     BenchClient,
@@ -124,6 +126,66 @@ def check_connection() -> None:
         client.confirm("dhcp_check")
 
 
+def station_verifier(config: DutConfig, target: RadioTarget) -> Callable[[], None]:
+    """Reuse the service validator's read-only host checks only for live pre-take visits."""
+    # The integration scripts are siblings with local imports. Never import from a settings directory.
+    sys.path.insert(0, str(HERE.parents[2] / "integration_tests"))
+    try:
+        from configure_radio import RadioConfig
+        from validate_bench_service import Baseline, check_restoration, snapshot
+    finally:
+        sys.path.pop(0)
+
+    suffix: str = config.gw_mac.replace(":", "")[-4:].upper()
+    station: RadioConfig = RadioConfig(target.adapter, "Configure Ruuvi Gateway " + suffix, config.wifi_ssid or "")
+    baseline: Baseline = snapshot(station)
+
+    def verify() -> None:
+        check_restoration(station, baseline)
+
+    return verify
+
+
+def pre_take_visit(settings: Path, config: DutConfig, target: RadioTarget, *, drop: bool) -> None:
+    """Exercise open_radio on a fresh connection, stopping before any takeover request."""
+    unavailable: InvalidSetup = InvalidSetup("Simulated host bind failure")
+    timeout: TimeoutError = TimeoutError("Simulated lost reservation reply")
+    sent: list[str] = []
+    request: Callable[..., Any] = BenchClient.request
+    decode: Callable[[BenchClient, str, bytes], Any] = BenchClient._decode_reply
+
+    def guarded(client: BenchClient, operation: str, **fields: str | int) -> Any:
+        # Even an unexpected change to the bind probe must never send take in this case.
+        if operation not in ("hello", "reserve", "close"):
+            raise ValidationError("Unexpected request before takeover")
+        sent.append(operation)
+        return request(client, operation, **fields)
+
+    def observe(client: BenchClient, operation: str, reply: bytes) -> Any:
+        result: Any = decode(client, operation, reply)
+        if drop and operation == "reserve" and result == target.adapter:
+            # Lose only a genuine acknowledgement. The normal transfer handler must retire this socket.
+            raise timeout
+        return result
+
+    # Scope the two local faults and the no-take guard to this synchronous visit.
+    with patch.object(BenchClient, "request", guarded), patch.object(BenchClient, "_decode_reply", observe), \
+            patch.object(bench_service, "_probe_interface_binding", side_effect=unavailable):
+        try:
+            with open_radio(settings, config, target.route.source, target=target):
+                raise ValidationError("Unexpected station takeover")
+        except RadioCleanupError as error:
+            error: RadioCleanupError
+            cause: BaseException | None = error.__context__
+            if (not drop or not isinstance(cause, InvalidSetup) or cause.__cause__ is not timeout
+                    or sent != ["hello", "reserve"] or not error.route_verified):
+                raise
+        except InvalidSetup as failure:
+            failure: InvalidSetup
+            if drop or failure is not unavailable or sent != ["hello", "reserve", "close"]:
+                raise
+
+
 def scan(radio: BenchRadio, *, absences: int = 0) -> None:
     """Wait for a fresh match or require consecutive completed scans without a match."""
     deadline: float = time.monotonic() + SCAN_SECONDS
@@ -199,6 +261,28 @@ class Validator:
                 raise ValidationError("Gateway LAN status or on-link neighbor changed")
             self.note("PASS  Original LAN route, on-link neighbor and /auth status restored")
             return
+
+    def pre_take(self, config: DutConfig, target: RadioTarget) -> None:
+        self.start("pre-take station baseline")
+        verify_station: Callable[[], None] = station_verifier(config, target)
+        stage: str
+        drop: bool
+        success: str
+        for stage, drop, success in (
+            ("pre-take simulated bind failure", False, "Bind failure followed by acknowledged close"),
+            ("pre-take simulated lost reply", True, "Simulated lost reply reported as unverified"),
+            ("pre-take reacquisition", False, "Fresh reservation of the same station and acknowledged close"),
+        ):
+            self.start(stage)
+            self.radio_attempted = True
+            try:
+                pre_take_visit(self.settings, config, target, drop=drop)
+            finally:
+                try:
+                    verify_station()
+                finally:
+                    radio_target(self.settings, config, previous=target)
+            self.note(f"PASS  {success}. Station and LAN route unchanged")
 
     def initial_visit(self, config: DutConfig, target: RadioTarget, cancel: bool) -> None:
         self.start("cancellation" if cancel else "initial hotspot absence")
@@ -323,6 +407,11 @@ class Validator:
             raise ValidationError("This validation requires a directly connected Gateway LAN")
         before: tuple[int, str] = self.lan(config, target)
         self.log.write("LAN BASELINE", {"target": target, "status": before[0], "neighbor": before[1]})
+        if case in ("all", "pre-take"):
+            self.pre_take(config, target)
+            self.verify_lan(config, target, before)
+            if case == "pre-take":
+                return
         self.initial_visit(config, target, cancel=case != "hotspot")
         self.verify_lan(config, target, before)
         if case != "cancel":
@@ -337,14 +426,15 @@ def main(
     mode: argparse._MutuallyExclusiveGroup = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true", help="check the installed service without contacting the Gateway")
     mode.add_argument("--live", action="store_true", help="exercise the dedicated radio and Gateway")
-    parser.add_argument("--case", choices=("all", "cancel", "hotspot"), help="select one live case (default both)")
+    parser.add_argument("--case", choices=("all", "pre-take", "cancel", "hotspot"),
+                        help="select a live case (default all). Pre-take checks three reservations without takeover")
     args: argparse.Namespace = parser.parse_args(argv)
     if args.check and args.case:
         parser.error("--case requires --live")
     if not sys.platform.startswith("linux") or os.geteuid() == 0:
         output("ERROR Run as the ordinary Linux bench operator")
         return 2
-    if args.live and args.case != "cancel" and not sys.stdin.isatty():
+    if args.live and args.case not in ("pre-take", "cancel") and not sys.stdin.isatty():
         output("ERROR The CONFIGURE step requires an interactive terminal")
         return 2
 
