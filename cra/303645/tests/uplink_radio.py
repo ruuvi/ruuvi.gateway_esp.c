@@ -74,7 +74,9 @@ class HotspotClosed(HotspotUnavailable):
 class ServiceStation:
     """Hold one service reservation at a time and keep the original LAN path across visits."""
 
-    def __init__(self, dut: DutConfig, directory: Path, evidence: EvidenceLog, report: Callable[[str], None]) -> None:
+    def __init__(self, dut: DutConfig, directory: Path, evidence: EvidenceLog, report: Callable[[str], None],
+                 *, settings: Path = SETTINGS) -> None:
+        self.settings: Path = settings
         self.dut: DutConfig = dut
         self.directory: Path = directory
         self.evidence: EvidenceLog = evidence
@@ -142,7 +144,7 @@ class ServiceStation:
             raise InvalidSetup("Cannot query NetworkManager. Check systemctl status NetworkManager.") from error
         stations: dict[str, str] = dict(re.findall(r"(?m)^([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}):wifi:(.*)$", devices))
 
-        self.target = radio_target(SETTINGS, self.dut)
+        self.target = radio_target(self.settings, self.dut)
         if self.target.address != address or self.target.route.interface in stations:
             raise InvalidSetup("Expected an independent wired route to the configured Gateway")
         self.evidence.write("HOST LAN ROUTE", self.target.route)
@@ -207,7 +209,7 @@ class ServiceStation:
             raise InvalidSetup("Dedicated adapter has not been verified")
         try:
             active: BenchRadio = self.stack.enter_context(open_radio(
-                SETTINGS, self.dut, self.lan_source, target=self.target,
+                self.settings, self.dut, self.lan_source, target=self.target,
                 reference=(self.router.bssid, self.router.frequency),
             ))
         except RadioCleanupError:

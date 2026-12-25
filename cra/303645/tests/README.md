@@ -371,6 +371,57 @@ does not start a monitor or require local capture tools.
    Gateway against the private `baseline.json`, the USB adapter, NetworkManager and LAN routes.
    Keep the evidence directory and logs private.
 
+### Validate the uplink bench
+
+Use [validate_uplink_bench.py](validate_uplink_bench.py) to exercise the shared handoff
+before running a CRA assessment. **Both modes use real hardware.** Run from
+`cra/303645/tests/` in an interactive terminal as the ordinary Linux bench operator.
+Follow the [shared Ethernet and Wi-Fi setup](#shared-ethernet-and-wi-fi-tests) above.
+Use an initialized, dedicated Gateway with default LAN authentication and a stable
+Ethernet DHCP lease. Both Gateway addresses must be on the host's directly connected
+wired LAN. Keep the setup hotspot closed at the start. The validator checks the
+authentication, MQTT and scan fields that a partial configuration save could change.
+
+By default the validator reads `.env` and the saved adapter from this checkout. To reuse
+the same bench from another worktree, pass `--settings-from "$SETTINGS"` in both commands.
+Set `SETTINGS` to the repository root containing `cra/303645/tests/.env` and
+`integration_tests/.test_results/secrets.json`. Only the two settings files come from
+that checkout. Code, generated defaults and evidence stay in the validator's worktree.
+
+1. Check the bench without changing Gateway settings.
+
+   ```bash
+   .venv/bin/python -B validate_uplink_bench.py --check
+   ```
+
+   The validator checks service access and policy, authenticates the wired Gateway,
+   verifies its identity, compares two configuration reads and checks the active uplink.
+   It temporarily reserves the USB adapter to verify the reference AP and observe the
+   closed setup hotspot twice. It releases the adapter and checks Ethernet again.
+   Wait for `PASS  Uplink preflight complete` before proceeding.
+
+2. Allow an interruption and keep Ethernet connected for the complete switch and recovery.
+
+   ```bash
+   .venv/bin/python -B validate_uplink_bench.py --live
+   ```
+
+   Type `SWITCH` only when ready. **An empty station profile will retain the new lab
+   Wi-Fi credentials after the run.** A matching profile is reused. Follow the CONFIGURE
+   prompts for Wi-Fi and then Ethernet. Allow the setup hotspot to change channels.
+   The validator verifies the Wi-Fi neighbor against the station MAC from the identified
+   Gateway, authenticates again on Wi-Fi and verifies Ethernet after recovery.
+
+Expect `Ethernet recovery: PASS`, `Host radio restoration: PASS` and a final
+`PASS  Uplink validation complete`. Both modes also check the original host station,
+LAN route and a fresh service connection. A successful recovery alone does not mean
+the switch passed. If interrupted or unsuccessful, follow the recovery instructions
+above before retrying. The validator exits with 0 on success and 2 on error or cancellation.
+
+Keep the printed `logs/uplink-*/` directory private. The summary log records progress,
+HTTP methods, status codes and the overall verdict. The `radio-*/` subdirectory holds
+the configuration and identity snapshots, including `baseline.json` after preflight.
+
 ### Validate the CRA bench client
 
 Use [validate_bench_service_client.py](validate_bench_service_client.py) to check the shared
@@ -503,7 +554,8 @@ cd cra/303645/tests
 Run the offline validators and all deterministic tests of the functional-test automation:
 
 ```bash
-.venv/bin/python -m unittest --verbose test_validate_bench_service_client test_validate_uart_boot_capture
+.venv/bin/python -m unittest --verbose test_validate_bench_service_client test_validate_uart_boot_capture \
+  test_validate_uplink_bench
 .venv/bin/python -m unittest discover \
   --verbose \
   --start-directory . \
@@ -511,12 +563,12 @@ Run the offline validators and all deterministic tests of the functional-test au
 ```
 
 To run just the shared uplink workflow and its fixture contracts from `cra/303645/tests/`,
-use the following command. The [workflow tests](test_test_uplink_bench.py) simulate service
-reservations, HTTP, time and operator input. They need no service, private configuration,
-network access or hardware.
+use the following command. The [workflow tests](test_test_uplink_bench.py) and
+[validator tests](test_validate_uplink_bench.py) simulate service reservations, HTTP, time
+and operator input. They need no service, private configuration, network access or hardware.
 
 ```bash
-.venv/bin/python -m unittest --verbose test_test_support test_test_uplink_bench
+.venv/bin/python -m unittest --verbose test_test_support test_test_uplink_bench test_validate_uplink_bench
 ```
 
 Run one automation test module using this command template; replace `<id>` with the normalized
@@ -613,8 +665,8 @@ run `.venv/bin/python -m coverage html` and open `htmlcov/index.html`.
 ## Continuous integration
 
 [`../../../.github/workflows/cra-python-tests.yml`](../../../.github/workflows/cra-python-tests.yml)
-runs two independent jobs on matching pull requests and pushes to `master`.
-You can also start both jobs manually.
+runs two independent jobs on matching pull requests, including those targeting
+`task/**` branches, and on matching pushes to `master`. You can also start both jobs manually.
 
 ### CRA tests
 
@@ -622,8 +674,9 @@ You can also start both jobs manually.
 2. Installs `requirements.txt`, including runtime dependencies, `coverage.py`, and Ruff.
 3. Runs `test_lib.py` with branch coverage and enforces the 95% threshold.
 4. Runs the required Ruff lint check over the entire test subtree.
-5. Runs the [offline CRA client tests](test_validate_bench_service_client.py) and
-   [UART validator tests](test_validate_uart_boot_capture.py) explicitly, outside library coverage.
+5. Runs the offline [CRA client](test_validate_bench_service_client.py),
+   [UART boot capture](test_validate_uart_boot_capture.py) and
+   [uplink bench](test_validate_uplink_bench.py) validator tests explicitly, outside library coverage.
 6. Discovers and runs every `test_test_*.py` module, including `test_test_support.py` and
    `test_test_uplink_bench.py`.
 

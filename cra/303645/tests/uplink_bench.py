@@ -26,7 +26,7 @@ from lib.evidence import EvidenceLog, utc_now
 from lib.gateway import EncryptedJsonEnvelope, GatewayApi, GatewayCfgDesc, GatewayClient, InteractiveChallengeRequest
 from lib.http_api import HttpHeader, HttpMethod, HttpStatus
 from lib.models import DutConfig, ProgressReporter
-from uplink_radio import HotspotClosed, HotspotUnavailable, IdentityMismatch, ServiceStation, Station, mac
+from uplink_radio import SETTINGS, HotspotClosed, HotspotUnavailable, IdentityMismatch, ServiceStation, Station, mac
 
 
 def same_public_value(actual: Any, expected: Any) -> bool:
@@ -121,13 +121,13 @@ def verify_transport(
 class UplinkBench(ABC):
     def __init__(self, config: DutConfig, log: RecoveryEvidence, progress: ProgressReporter,
                  report: Callable[[str], None], session_factory: Callable[[], requests.Session],
-                 *, prefix: str) -> None:
+                 *, prefix: str, settings: Path = SETTINGS) -> None:
         self.config: DutConfig = config
         self.log: RecoveryEvidence = log
         self.progress: ProgressReporter = progress
         self.report: Callable[[str], None] = report
         self.directory: Path = Path(tempfile.mkdtemp(prefix=prefix, dir=log.path.parent)).resolve()
-        self.radio: ServiceStation = ServiceStation(config, self.directory, log, report)
+        self.radio: ServiceStation = ServiceStation(config, self.directory, log, report, settings=settings)
         self.baseline: dict[str, Any] = {}
         self.ethernet_address: str = ""
         self.station: str | None = None
@@ -444,11 +444,15 @@ class UplinkBench(ABC):
                     self.results["Host radio restoration"] = "PASS"
         return completed and not self.log.failed and not self.radio.cleanup_failed
 
+    @staticmethod
+    def describe_error(error: BaseException) -> str:
+        return f"{type(error).__name__}: {error}"
+
     def _report_failure(self, error: BaseException) -> None:
         self.log.recovering = True
         try:
             self.log.exception(error)
-            self.report(f"Bench ERROR: {type(error).__name__}: {error}")
+            self.report(f"Bench ERROR: {self.describe_error(error)}")
         finally:
             self.log.recovering = False
 
