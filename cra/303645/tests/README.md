@@ -23,6 +23,8 @@ Use `test_<id>.py` and `test_test_<id>.py` placeholders here for case-specific c
 |---------------------|---------------------------------------------------------------------------------|
 | `test_<id>.py`      | Live functional-test executable for one CRA test case (DUT or public resource)  |
 | `test_test_<id>.py` | Deterministic host-side tests of the matching automation script                 |
+| `uplink_bench.py`   | Shared Gateway handoff between wired Ethernet and the lab Wi-Fi network        |
+| `uplink_radio.py`   | Dedicated station selection, setup visits and bench service cleanup            |
 | `test_lib.py`       | Unit tests for shared code under `lib/`                                         |
 | `lib/`              | Shared configuration, evidence, models, HTTP inventory, and gateway client code |
 | `test_support/`     | Shared offline gateway fakes and helpers for host-side tests                    |
@@ -42,7 +44,7 @@ library as infrastructure while testing a functional runner's sequencing, assert
 evidence integration, and exit-code behavior.
 
 Each implementation-test module imports only its matching functional runner, never another case's
-runner or implementation tests. Shared offline fixtures live in
+runner or implementation tests. Shared offline fixtures build on
 [`test_support/fake_gateway.py`](test_support/fake_gateway.py). `FakeResponse` is used by both library
 and runner tests; its optional `json_error` injects a specific decoding exception.
 `FakeGateway` and `FakeSession` share request recording, independent server-side login validation,
@@ -71,7 +73,11 @@ response overrides and configuration/restoration faults through `_response_overr
 Tests of these shared offline fixture contracts live in `test_test_support.py` and run with the
 implementation-test discovery command. The small sessions used for library response injection and
 client-level orchestration remain local because they do not simulate a gateway transport.
-Keep runtime code in `lib/` free of test fixtures.
+
+[`test_support/uplink_gateway.py`](test_support/uplink_gateway.py) models a single Gateway
+across LAN and setup sessions. It keeps changes applied before a simulated reply loss so
+tests can check recovery against the actual state. The fixture contracts run in
+[`test_test_support.py`](test_test_support.py). Keep runtime code in `lib/` free of test fixtures.
 
 ## Environment setup
 
@@ -339,6 +345,32 @@ capture readiness before it starts a reset or UART observation. It decides when 
 and how to interpret the returned data. Full, LAN-only and DHCP-only installations support this
 operation when the Gateway hostname is configured.
 
+### Shared Ethernet and Wi-Fi tests
+
+A runner can use [`UplinkBench`](uplink_bench.py) to compare the same initialized Gateway
+on Ethernet and Wi-Fi. The runner authenticates the Gateway on the LAN, supplies its own
+measurements and decides the verdict. [`ServiceStation`](uplink_radio.py) uses the installed
+service for the selected station. Use a full installation, NetworkManager with `nmcli`,
+and `ip`. Run it as the normal operator. The service checks that the dedicated adapter
+supports monitor mode when pinning the reference access point. Uplink switching itself
+does not start a monitor or require local capture tools.
+
+1. Connect a dedicated Gateway to Ethernet and keep the cable attached. Close other setup
+   sessions. The host needs an independent wired LAN route and the disconnected USB adapter
+   selected during service installation.
+2. Set `wifi_ssid` to the exact name of the 2.4 GHz lab network. Select the reference access
+   point when prompted. A saved station profile must already match that network. For an empty
+   profile, set `wifi_password` and confirm that it is acceptable to save the lab credentials
+   on this Gateway. **The new profile remains saved after Ethernet recovery.**
+3. Wait for each CONFIGURE prompt. Briefly press and release the button only if setup is
+   closed, then press Enter. The fixture releases the station before operator prompts and LAN
+   measurements. It checks the Gateway identity and firmware on each visit and checks the
+   public configuration against the Ethernet baseline before making changes.
+4. Check the Ethernet recovery and host radio restoration results separately, even when the
+   measurements fail. If either is unverified, stop before the next run. Check the intended
+   Gateway against the private `baseline.json`, the USB adapter, NetworkManager and LAN routes.
+   Keep the evidence directory and logs private.
+
 ### Validate the CRA bench client
 
 Use [validate_bench_service_client.py](validate_bench_service_client.py) to check the shared
@@ -468,13 +500,23 @@ cd cra/303645/tests
 .venv/bin/python -m unittest --verbose test_lib.py
 ```
 
-Run all deterministic tests of the functional-test automation:
+Run the offline validators and all deterministic tests of the functional-test automation:
 
 ```bash
+.venv/bin/python -m unittest --verbose test_validate_bench_service_client test_validate_uart_boot_capture
 .venv/bin/python -m unittest discover \
   --verbose \
   --start-directory . \
   --pattern "test_test_*.py"
+```
+
+To run just the shared uplink workflow and its fixture contracts from `cra/303645/tests/`,
+use the following command. The [workflow tests](test_test_uplink_bench.py) simulate service
+reservations, HTTP, time and operator input. They need no service, private configuration,
+network access or hardware.
+
+```bash
+.venv/bin/python -m unittest --verbose test_test_support test_test_uplink_bench
 ```
 
 Run one automation test module using this command template; replace `<id>` with the normalized
@@ -582,7 +624,8 @@ You can also start both jobs manually.
 4. Runs the required Ruff lint check over the entire test subtree.
 5. Runs the [offline CRA client tests](test_validate_bench_service_client.py) and
    [UART validator tests](test_validate_uart_boot_capture.py) explicitly, outside library coverage.
-6. Discovers and runs every `test_test_*.py` module.
+6. Discovers and runs every `test_test_*.py` module, including `test_test_support.py` and
+   `test_test_uplink_bench.py`.
 
 ### Offline bench service tests
 

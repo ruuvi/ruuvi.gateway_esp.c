@@ -1,0 +1,401 @@
+"""Offline tests of the shared bench lifecycle, independent of the live CRA runners."""
+
+from __future__ import annotations
+
+import io
+import tempfile
+import unittest
+from contextlib import ExitStack
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import requests
+
+import uplink_bench as uplink
+import uplink_radio as station
+from lib.bench_service import AssociationFailed, RadioCleanupError, RadioTarget, Route, ScanInterrupted
+from lib.errors import InvalidSetup
+from lib.evidence import EvidenceLog, utc_now
+from lib.gateway import GatewayApi, GatewayClient, InteractiveAuthResult
+from lib.http_api import HttpMethod
+from lib.models import DutConfig, ProgressReporter
+from test_support.uplink_gateway import BenchGateway, BenchSession, SetupAdapter
+
+CONFIG: DutConfig = DutConfig("00:11:22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF", "gateway.local",
+                              wifi_ssid="Test:AP", wifi_password="test_SECRET")
+FIELDS: tuple[str, ...] = (
+    "mqtt_data_format", "scan_default", "scan_coded_phy", "scan_1mbit_phy", "scan_2mbit_phy",
+    "scan_channel_37", "scan_channel_38", "scan_channel_39",
+)
+TARGET: RadioTarget = RadioTarget("test0", "192.0.2.10", Route("eth0", "192.0.2.20"))
+REFERENCE: str = "02:00:00:00:00:04"
+HOTSPOT: str = "02:00:00:00:00:02"
+
+
+class Fixture(uplink.UplinkBench):
+    """Use the fake Gateway for LAN verification and record callbacks in place of measurements."""
+
+    def __init__(self, gateway: BenchGateway, log: uplink.RecoveryEvidence) -> None:
+        self.gateway: BenchGateway = gateway
+        self.events: list[str] = []
+        self.messages: list[str] = []
+        self.on_wifi: mock.Mock = mock.Mock(return_value=True)
+        super().__init__(CONFIG, log, ProgressReporter(self.messages.append, 3), self.announce,
+                         lambda: BenchSession(gateway), prefix="uplink-")
+
+    def announce(self, message: str) -> None:
+        self.messages.append(message)
+        if "PRESS CONFIGURE" in message or "RETRY ETHERNET" in message:
+            if self.radio.active is not None:
+                raise AssertionError("reservation held during operator prompt")
+            self.gateway.hotspot_open = True
+            self.events.append("prompt")
+
+    def verify(self, address: str, transport: str, expected: dict[str, Any] | None) -> dict[str, Any]:
+        if self.radio.active is not None:
+            raise AssertionError("reservation held during LAN callback")
+        client: GatewayClient = GatewayClient(replace(CONFIG, gw_hostname=address), self.log,
+                                              session_factory=lambda: BenchSession(self.gateway))
+        auth: InteractiveAuthResult = client.authenticate_interactive("Admin", CONFIG.gw_id)
+        with auth.session:
+            response: requests.Response = client.request(auth.session, HttpMethod.GET, GatewayApi.CONFIG)
+            snapshot: dict[str, Any] = client.response_json(response, GatewayApi.CONFIG, dict)
+            uplink.verify_transport(client, auth.session, snapshot, expected, transport, address, self.log)
+        return snapshot
+
+    def ethernet(self, address: str, expected: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.events.append("baseline" if expected is None else "restored")
+        self.radio.ethernet = "02:00:00:00:00:03"
+        return self.verify(address, "Ethernet", expected)
+
+    def scan(self, transport: str, address: str, expected: dict[str, Any]) -> bool:
+        self.events.append(transport)
+        self.verify(address, transport, expected)
+        return transport == "Ethernet" or self.on_wifi()
+
+
+class UplinkTests(unittest.TestCase):
+    def setUp(self) -> None:
+        stack: ExitStack = ExitStack()
+        self.addCleanup(stack.close)
+        directory: Path = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stream: io.StringIO = io.StringIO()
+        self.log: EvidenceLog = EvidenceLog(directory / "fixture.log", self.stream, utc_now())
+        self.gateway: BenchGateway = BenchGateway(CONFIG, FIELDS)
+        self.bench: Fixture = Fixture(self.gateway, uplink.RecoveryEvidence(self.log))
+        self.terminal: mock.Mock = mock.Mock()
+        self.terminal.isatty.return_value = True
+        self.terminal.readline.side_effect = ["\n", "\n"]
+        stack.enter_context(mock.patch.object(uplink.sys, "stdin", self.terminal))
+        self.clock: mock.Mock = mock.Mock()
+        self.clock.monotonic.side_effect = range(1000)
+        stack.enter_context(mock.patch.object(uplink, "time", self.clock))
+        stack.enter_context(mock.patch.object(station, "time", self.clock))
+        self.which: mock.Mock = stack.enter_context(mock.patch.object(station.shutil, "which", return_value="/fake"))
+        self.host: mock.Mock = stack.enter_context(mock.patch.object(self.bench.radio, "command"))
+        self.host.side_effect = ["enabled", "enabled", "test0:wifi:disconnected", f"2422 MHz:{REFERENCE}:85:Test:AP"]
+        self.target: mock.Mock = stack.enter_context(mock.patch.object(station, "radio_target", return_value=TARGET))
+        self.discovery: mock.MagicMock = stack.enter_context(mock.patch.object(station, "bench_connection"))
+        self.client: mock.Mock = self.discovery.return_value.__enter__.return_value
+        self.client.terminal_error = None
+        self.client.request.return_value = TARGET.adapter
+        self.reserve: mock.MagicMock = stack.enter_context(mock.patch.object(station, "open_radio"))
+        self.visit: mock.MagicMock = self.reserve.return_value
+        self.radio: mock.MagicMock = self.visit.__enter__.return_value
+        self.radio.adapter = TARGET.adapter
+        self.radio.target = TARGET
+        self.radio.lease = "10.10.0.2"
+        self.radio.client.terminal_error = None
+        self.radio.bind.side_effect = self.bind
+        self.radio.scan.side_effect = self.observe
+
+    @staticmethod
+    def bind(session: requests.Session) -> None:
+        session.mount("http://", SetupAdapter(TARGET.adapter))
+
+    def observe(self, seconds: float, *, channel: int | None = None) -> str | None:
+        self.assertGreater(seconds, 0)
+        self.radio.frequency = 2422 if self.gateway.wifi else 2412
+        if self.gateway.hotspot_open and channel in (None, self.radio.frequency):
+            return HOTSPOT
+        return None
+
+    def discover(self) -> None:
+        self.bench.discover(TARGET.address, lambda _: TARGET.route.source, lambda: None)
+
+    def run_bench(self) -> bool:
+        self.discover()
+        result: bool = self.bench.measure_uplinks()
+        self.bench.report_recovery()
+        self.assertIsNone(self.bench.radio.active)
+        self.assertEqual(self.visit.__enter__.call_count, self.visit.__exit__.call_count)
+        return result
+
+    def check_restored(self) -> None:
+        self.assertTrue(self.gateway.fields["use_eth"])
+        self.assertFalse(self.gateway.wifi)
+        self.assertFalse(self.gateway.hotspot_open)
+        self.assertEqual({"ssid": CONFIG.wifi_ssid}, self.gateway.fields["wifi_sta_config"])
+        self.assertEqual("PASS", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+        self.assertEqual("restored", self.bench.events[-1])
+
+    def test_new_profile_is_provisioned_once_and_service_released_before_each_callback(self) -> None:
+        self.assertTrue(self.run_bench(), self.bench.messages)
+        self.check_restored()
+        self.assertEqual(["baseline", "Ethernet", "prompt", "Wi-Fi", "prompt", "restored"], self.bench.events)
+        self.assertEqual({"ssid": CONFIG.wifi_ssid, "password": CONFIG.wifi_password}, self.gateway.payload)
+        self.assertNotIn("test_SECRET", self.stream.getvalue())
+        self.assertNotIn("test_SECRET", repr(self.bench.messages))
+        self.assertNotIn(self.gateway.shared_key.hex(), self.stream.getvalue())
+        self.assertEqual(1, self.gateway.hotspot_calls.count(("GET", "/auth")))
+        self.assertEqual(2, self.gateway.empty_saves)
+        self.assertEqual(3, self.reserve.call_count)
+        self.assertEqual([mock.call("nmcli"), mock.call("ip")], self.which.call_args_list)
+        self.assertEqual([mock.call("refresh"), mock.call("close")], self.client.confirm.call_args_list)
+        self.assertEqual(3 * [mock.call(station.SETTINGS, CONFIG, TARGET.route.source,
+                                       target=TARGET, reference=(REFERENCE, 2422))], self.reserve.call_args_list)
+
+    def test_matching_profile_reused_and_static_ethernet_restored(self) -> None:
+        self.gateway.fields.update({
+            "wifi_sta_config": {"ssid": CONFIG.wifi_ssid}, "eth_dhcp": False,
+            "eth_static_ip": TARGET.address, "eth_netmask": "255.255.255.0",
+            "eth_gw": "192.0.2.1", "eth_dns1": "192.0.2.2", "eth_dns2": "192.0.2.3",
+        })
+        self.assertTrue(self.run_bench(), self.bench.messages)
+        self.check_restored()
+        self.assertIsNone(self.gateway.payload)
+        self.assertNotIn(("GET", "/auth"), self.gateway.hotspot_calls)
+
+    def test_different_saved_profile_stops_before_opening_radio(self) -> None:
+        self.gateway.fields["wifi_sta_config"] = {"ssid": "unrelated"}
+        with self.assertRaisesRegex(InvalidSetup, "empty or matching"):
+            self.discover()
+        self.discovery.assert_not_called()
+        self.reserve.assert_not_called()
+
+    def test_missing_or_busy_adapter_has_no_substitute(self) -> None:
+        self.host.side_effect = ["enabled", "enabled", "test0:wifi:connected\nother0:wifi:disconnected"]
+        with self.assertRaisesRegex(InvalidSetup, "disconnected"):
+            self.discover()
+        self.assertEqual([], self.bench.events)
+        self.reserve.assert_not_called()
+
+    def test_unexpected_lan_route_fails_before_access(self) -> None:
+        self.target.return_value = replace(TARGET, route=Route("test0", TARGET.route.source))
+        with self.assertRaisesRegex(InvalidSetup, "wired route"):
+            self.discover()
+        self.assertEqual([], self.gateway.lan_calls)
+        self.discovery.assert_not_called()
+
+    def test_refresh_rejection_closes_without_takeover(self) -> None:
+        self.client.request.return_value = "other0"
+        with self.assertRaisesRegex(InvalidSetup, "discovery adapter"):
+            self.discover()
+        self.client.confirm.assert_called_once_with("close")
+        self.reserve.assert_not_called()
+
+    def test_changed_adapter_fails_before_join_and_releases(self) -> None:
+        self.radio.adapter = "other0"
+        self.assertFalse(self.run_bench())
+        self.radio.join.assert_not_called()
+        self.assertEqual([], self.gateway.hotspot_calls)
+        self.visit.__exit__.assert_called_once()
+
+    def test_identity_mismatch_prevents_all_setup_writes(self) -> None:
+        self.gateway.wrong_identity = True
+        self.assertFalse(self.run_bench())
+        self.assertEqual([("GET", "/info.json")], self.gateway.hotspot_calls)
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+
+    def test_wrong_ethernet_identity_blocks_writes(self) -> None:
+        self.gateway.info["ETHERNET_MAC"] = "02:00:00:00:00:08"
+        self.assertFalse(self.run_bench())
+        self.assertEqual([("GET", "/info.json")], self.gateway.hotspot_calls)
+
+    def test_wrong_recovery_identity_prevents_recovery_writes(self) -> None:
+        self.bench.on_wifi.side_effect = self.change_identity
+        self.assertFalse(self.run_bench())
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+        self.assertNotIn(("DELETE", "/connect.json"), self.gateway.hotspot_calls)
+
+    def change_identity(self) -> bool:
+        self.gateway.wrong_identity = True
+        return True
+
+    def test_cancel_at_prompt_leaves_radio_available_for_fresh_visit(self) -> None:
+        self.terminal.readline.side_effect = KeyboardInterrupt
+        self.assertFalse(self.run_bench())
+        self.assertEqual("NOT RUN", self.bench.results["Ethernet recovery"])
+        self.assertEqual([], self.gateway.hotspot_calls)
+        self.terminal.readline.side_effect = ["\n", "\n"]
+        self.gateway.hotspot_open = False
+        self.assertTrue(self.bench.measure_uplinks(), self.bench.messages)
+        self.check_restored()
+
+    def test_lost_wifi_reply_is_not_replayed_and_recovery_checks_actual_state(self) -> None:
+        self.gateway.lost = "/connect.json"
+        self.assertFalse(self.run_bench())
+        self.check_restored()
+        self.assertEqual(2, self.gateway.hotspot_calls.count(("POST", "/connect.json")))
+        self.assertNotIn("Wi-Fi", self.bench.events)
+        self.assertIn("GatewayConnectionError", self.stream.getvalue())
+
+    def test_timeout_during_wifi_callback_still_restores_wired_operation(self) -> None:
+        self.bench.on_wifi.side_effect = TimeoutError("callback timeout")
+        self.assertFalse(self.run_bench())
+        self.check_restored()
+        self.assertIn("callback timeout", self.stream.getvalue())
+
+    def test_runner_exit_restores_ethernet_and_releases_radio_before_propagating(self) -> None:
+        self.bench.on_wifi.side_effect = SystemExit(2)
+        self.discover()
+        with self.assertRaisesRegex(SystemExit, "2"):
+            self.bench.measure_uplinks()
+        self.check_restored()
+        self.assertIsNone(self.bench.radio.active)
+        self.assertEqual(self.visit.__enter__.call_count, self.visit.__exit__.call_count)
+
+    def test_cancel_reference_selection_after_refresh_does_not_take_over(self) -> None:
+        self.host.side_effect = [
+            "enabled", "enabled", "test0:wifi:disconnected",
+            f"2422 MHz:{REFERENCE}:85:Test:AP\n2412 MHz:02:00:00:00:00:08:62:Test:AP",
+        ]
+        self.terminal.readline.side_effect = ["q\n"]
+        with self.assertRaisesRegex(InvalidSetup, "Cancelled reference"):
+            self.discover()
+        self.assertEqual([mock.call("refresh"), mock.call("close")], self.client.confirm.call_args_list)
+        self.reserve.assert_not_called()
+
+    def test_false_callback_result_is_preserved_after_recovery(self) -> None:
+        self.bench.on_wifi.return_value = False
+        self.assertFalse(self.run_bench())
+        self.check_restored()
+
+    def test_reporting_failure_does_not_block_restoration(self) -> None:
+        self.bench.on_wifi.side_effect = self.fail_evidence
+        self.assertFalse(self.run_bench())
+        self.check_restored()
+        self.assertTrue(self.bench.log.failed)
+
+    def fail_evidence(self) -> None:
+        with mock.patch.object(self.log, "write", side_effect=OSError("evidence unavailable")):
+            self.bench.log.write("RESULT", "fixture")
+
+    def test_first_error_remains_visible_when_ethernet_recovery_fails(self) -> None:
+        self.bench.on_wifi.side_effect = TimeoutError("original failure")
+        self.gateway.corrupt_recovery = True
+        self.assertFalse(self.run_bench())
+        self.assertIn("original failure", self.stream.getvalue())
+        self.assertIn("Unexpected public configuration", self.stream.getvalue())
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+
+    def test_failed_cleanup_stops_additional_reservations(self) -> None:
+        self.visit.__exit__.side_effect = RadioCleanupError("unverified")
+        self.assertFalse(self.run_bench())
+        self.assertEqual("ERROR", self.bench.results["Host radio restoration"])
+        self.assertEqual("NOT RUN", self.bench.results["Ethernet recovery"])
+        self.assertEqual(1, self.reserve.call_count)
+        self.assertEqual([], self.gateway.hotspot_calls)
+        with self.assertRaisesRegex(InvalidSetup, "not verified"):
+            self.bench.radio.reserve()
+        self.reserve.assert_called_once()
+
+    def test_association_rejection_releases_before_retry(self) -> None:
+        self.radio.join.side_effect = [AssociationFailed("rejected"), None, None, None]
+        self.assertTrue(self.run_bench(), self.bench.messages)
+        self.check_restored()
+        self.assertEqual(4, self.visit.__exit__.call_count)
+
+    def test_interrupted_observation_cannot_establish_closure(self) -> None:
+        self.discover()
+        self.radio.scan.side_effect = [None, ScanInterrupted("no completion"), None, None]
+        self.bench.radio.verify_closed()
+        self.assertEqual(4, self.radio.scan.call_count)
+        self.visit.__exit__.assert_called_once()
+
+    def test_changed_hotspot_after_handoff_blocks_all_further_writes(self) -> None:
+        self.radio.scan.side_effect = [None, None, HOTSPOT, "02:00:00:00:00:07"]
+        self.radio.frequency = 2412
+        self.assertFalse(self.run_bench())
+        self.assertEqual(("POST", "/connect.json"), self.gateway.hotspot_calls[-1])
+        self.assertEqual(1, self.radio.join.call_count)
+        self.assertEqual(1, self.terminal.readline.call_count)
+        self.assertIn("identity changed", self.bench.recovery or "")
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+
+    def test_cleanup_failure_after_wrong_identity_reports_both_problems(self) -> None:
+        self.gateway.wrong_identity = True
+        self.visit.__exit__.side_effect = [False, RadioCleanupError("cleanup unconfirmed")]
+        self.assertFalse(self.run_bench())
+        self.assertIn("Hotspot identity", self.stream.getvalue())
+        self.assertIn("cleanup unconfirmed", self.stream.getvalue())
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("ERROR", self.bench.results["Host radio restoration"])
+        self.assertIn("Check the host adapter", self.bench.recovery or "")
+
+    def test_partial_setup_configuration_is_never_overwritten(self) -> None:
+        self.discover()
+        self.radio.join.side_effect = lambda: self.gateway.fields.pop("fw_ver")
+        self.assertFalse(self.bench.measure_uplinks())
+        self.assertEqual([("GET", "/info.json"), ("GET", "/ruuvi.json")], self.gateway.hotspot_calls)
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+
+    def test_reporting_outage_during_recovery_retains_recovery_result(self) -> None:
+        def write(_label: str, _value: Any = "") -> None:
+            if self.bench.log.recovering:
+                raise OSError("log full")
+
+        with mock.patch.object(self.log, "write", side_effect=write):
+            self.assertFalse(self.run_bench())
+        self.check_restored()
+        self.assertTrue(self.bench.log.failed)
+
+    def test_lost_setup_reply_with_transient_identity_read_retries_only_the_read(self) -> None:
+        self.gateway.lost = "/connect.json"
+        self.gateway.unreachable_recovery_reads = 1
+        self.assertFalse(self.run_bench())
+        self.check_restored()
+        self.assertEqual(3, self.gateway.hotspot_calls.count(("GET", "/info.json")))
+        self.assertEqual(2, self.gateway.hotspot_calls.count(("POST", "/connect.json")))
+
+    def test_hotspot_never_closes_times_out_without_handoff(self) -> None:
+        self.radio.scan.side_effect = None
+        self.radio.scan.return_value = HOTSPOT
+        self.assertFalse(self.run_bench())
+        self.assertEqual([], self.gateway.hotspot_calls)
+        self.assertEqual(["baseline"], self.bench.events)
+        self.assertIn("closure within", self.stream.getvalue())
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+
+    def test_recovery_single_channel_miss_requires_full_check(self) -> None:
+        self.discover()
+        self.bench.radio.last_hotspot_frequency = 2412
+        self.radio.scan.side_effect = [None, HOTSPOT]
+        self.radio.frequency = 2422
+        with self.bench.radio.dedicated():
+            self.bench.radio.join(prefer_last_channel=True, stop_if_closed=True)
+        self.assertEqual([2412, None], [call.kwargs["channel"] for call in self.radio.scan.call_args_list])
+        self.radio.join.assert_called_once()
+
+    def test_missing_credentials_for_new_profile_stops_before_radio_access(self) -> None:
+        self.bench.config = replace(CONFIG, wifi_password=None)
+        with self.assertRaisesRegex(InvalidSetup, "wifi_password"):
+            self.discover()
+        self.discovery.assert_not_called()
+        self.reserve.assert_not_called()
+
+    def test_invalid_status_cannot_confirm_connectivity(self) -> None:
+        address: str
+        for address in ("0.0.0.0", "127.0.0.1", "169.254.1.1", "10.10.0.15", "invalid"):
+            with self.subTest(address=address):
+                self.assertIsNone(uplink.connected_ip({"ssid": None, "urc": 0, "ip": address}, None))
+        self.assertIsNone(uplink.connected_ip({"ssid": None, "urc": False, "ip": TARGET.address}, None))
+        self.assertIsNone(uplink.connected_ip({"ssid": "unexpected", "urc": 0, "ip": TARGET.address}, None))
+        self.assertFalse(uplink.same_public_value({"flags": [1]}, {"flags": [True]}))
