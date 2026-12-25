@@ -253,9 +253,15 @@ For permission errors, check the operator’s
 
 - `request(operation, **fields)` sends one control message and validates the reply.
   `receive(operation)` reads a follow-up message. `read_block(size, limit)` validates the
-  declared size and reads exactly that many bytes across sequenced packets. It accepts a
-  single DHCP record of up to 65,536 bytes or multiple smaller assessment records. A packet
-  that exceeds the record limit or the remaining byte count raises `InvalidSetup`.
+  declared size and reads exactly that many bytes across sequenced packets. Each record
+  must fit within both the 65,536-byte limit and the remaining byte count. DHCP capture
+  uses `single_record=True` to require one nonempty record of exactly `size` bytes.
+- `read_block()` raises `InvalidSetup` and ends the session if the size or a record is
+  invalid, a read times out or another I/O error occurs. The client rejects
+  further requests and reads, including `confirm("close")`, because unread evidence can
+  look like an acknowledgement. Exit the context and use a fresh connection for any retry.
+  During a radio visit, `open_radio()` still checks the LAN route and raises
+  `RadioCleanupError` for unverified restoration even if the caller caught the read error.
 - `bench_connection(dhcp=True)` selects the DHCP timeout and installation guidance.
   `dhcp_check` tests the service tool with synthetic input and ends that connection.
   Use [`ServiceDhcpCapture.open()`](#dhcp-capture) for an actual capture.
