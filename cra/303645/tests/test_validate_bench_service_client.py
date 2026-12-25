@@ -545,6 +545,32 @@ class ClientValidationTests(unittest.TestCase):
         self.assertIn("leave", self.operations())
         self.assertIn("lease changed", self.evidence())
 
+    def test_interrupted_reservation_reports_unverified_cleanup_before_prompt(self) -> None:
+        self.responses["reserve"] = KeyboardInterrupt()
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(["hello", "reserve"], self.operations()[-2:])
+        self.assertEqual(3, self.routes.call_count)  # Baseline, reservation preflight and cleanup.
+        self.channels[-1].__exit__.assert_called_once()
+        self.prompt.assert_not_called()
+        self.assertIn("radio restoration unverified", self.output[-2])
+        self.assertIn("KeyboardInterrupt", self.evidence())
+        self.assertNotIn("PASS  Cancellation", self.evidence())
+
+    def test_lost_hotspot_reservation_reply_stops_without_a_recovery_visit(self) -> None:
+        def lose_reservation(_message: str) -> str:
+            self.responses["reserve"] = TimeoutError()
+            return ""
+
+        self.prompt.side_effect = lose_reservation
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(["hello", "reserve"], self.operations()[-2:])
+        self.assertEqual(2, self.operations().count("reserve"))
+        self.assertEqual(1, self.operations().count("take"))
+        self.assertEqual([LAN, LAN], [request.url for request in self.requests])
+        self.assertFalse(self.clock.sleeps)
+        self.assertIn("radio restoration unverified", self.output[-2])
+        self.assertIn("reserve (TimeoutError)", self.evidence())
+
     def test_lost_scan_response_is_not_a_successful_cancellation(self) -> None:
         self.scans = [ConnectionResetError()]
         self.assertEqual(2, self.execute("--live"))

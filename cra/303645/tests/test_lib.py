@@ -19,7 +19,7 @@ import unittest
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator, Mapping
+from typing import Any, BinaryIO, Callable, ContextManager, Iterator, Mapping
 from unittest import mock
 
 import requests
@@ -1502,6 +1502,158 @@ class BenchServiceTests(unittest.TestCase):
         self.resolve.assert_not_called()
         self.routes.assert_not_called()
 
+    DHCP_READY: bytes = b'{"ok":{"interface":"eth0","ethernet_mac":"02:11:22:33:44:AA"}}'
+
+    def dhcp_capture(self) -> ContextManager[bench_service.ServiceDhcpCapture]:
+        return bench_service.ServiceDhcpCapture.open(
+            hostname=self.config.gw_hostname, gw_mac=self.config.gw_mac.lower(),
+        )
+
+    def test_dhcp_readiness_precedes_runner_work_and_stop_returns_one_complete_record(self) -> None:
+        data: bytes = b"p" * 65536
+        self.channel.recv.side_effect = [b'{"ok":3}', self.DHCP_READY, b'{"ok":65536}', data, b"next"]
+        capture: bench_service.ServiceDhcpCapture
+        with self.dhcp_capture() as capture:
+            self.assertEqual(("192.0.2.1", "eth0", "02:11:22:33:44:aa"),
+                             (capture.address, capture.interface, capture.ethernet_mac))
+            self.assertEqual(2, self.channel.recv.call_count)
+            self.bench.__exit__.assert_not_called()
+            self.assertEqual(data, capture.stop())
+            with self.assertRaisesRegex(InvalidSetup, "active"):
+                capture.stop()
+        self.assertEqual([{"op": "hello"}, {"op": "dhcp_start", "gw_mac": CONFIG.gw_mac, "ipv4": "192.0.2.1"},
+                          {"op": "dhcp_stop"}], [json.loads(c.args[0]) for c in self.channel.send.call_args_list])
+        self.resolve.assert_called_once_with(CONFIG.gw_hostname, None, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        self.channel.settimeout.assert_called_with(25)
+        self.channel.recv.assert_called_with(65537)
+        self.assertEqual(4, self.channel.recv.call_count)
+        self.bench.__exit__.assert_called_once()
+        self.read.assert_not_called()
+        self.routes.assert_not_called()
+
+    def test_dhcp_capture_rejects_invalid_gateway_identity_before_start(self) -> None:
+        gateway: Any
+        for gateway in (None, "", "not-a-mac", "00:00:00:00:00:00", "AA:BB:CC:DD:EE:FF\n"):
+            with self.subTest(gateway=gateway), self.assertRaisesRegex(InvalidSetup, "MAC"), \
+                    bench_service.ServiceDhcpCapture.open(hostname=CONFIG.gw_hostname, gw_mac=gateway):
+                self.fail("invalid Gateway identity accepted")
+        self.channel.send.assert_not_called()
+        self.resolve.assert_not_called()
+
+    def test_dhcp_capture_checks_peer_before_lookup_or_disclosing_settings(self) -> None:
+        self.channel.getsockopt.return_value = struct.pack("iII", 100, 1000, 0)
+        with self.assertRaisesRegex(InvalidSetup, "root"), self.dhcp_capture():
+            self.fail("untrusted peer accepted")
+        self.channel.send.assert_not_called()
+        self.resolve.assert_not_called()
+        self.bench.__exit__.assert_called_once()
+
+    def test_dhcp_capture_requires_one_usable_gateway_lan_address(self) -> None:
+        addresses: tuple[str, ...]
+        invalid: list[tuple[str, ...]] = [
+            (), ("192.0.2.1", "192.0.2.2"), ("bad",), ("127.0.0.1",), ("10.10.0.1",), ("224.0.0.1",),
+        ]
+        for addresses in invalid:
+            with self.subTest(addresses=addresses):
+                self.channel.send.reset_mock()
+                self.channel.recv.return_value = b'{"ok":3}'
+                self.resolve.return_value = [(2, 1, 6, "", (ip, 0)) for ip in addresses]
+                with self.assertRaises(InvalidSetup), self.dhcp_capture():
+                    self.fail("unusable LAN target accepted")
+                self.assertEqual([{"op": "hello"}], [json.loads(c.args[0]) for c in self.channel.send.call_args_list])
+        self.assertEqual(len(invalid), self.bench.__exit__.call_count)
+
+    def test_dhcp_capture_rejects_incomplete_or_untrusted_readiness_before_runner_work(self) -> None:
+        mac: str = "02:11:22:33:44:55"
+        invalid: list[Any] = [True, {}, {"interface": "eth0"}, {"interface": "eth0", "ethernet_mac": mac, "extra": 1}]
+        invalid.extend({"interface": name, "ethernet_mac": mac}
+                       for name in (None, "lo", "any", "../eth0", "eth0:1", "a" * 16))
+        invalid.extend({"interface": "eth0", "ethernet_mac": value}
+                       for value in (None, "bad", CONFIG.gw_mac.lower(), "00:00:00:00:00:00", "01:11:22:33:44:55"))
+        ready: Any
+        for ready in invalid:
+            with self.subTest(ready=ready):
+                self.channel.send.reset_mock()
+                self.channel.recv.side_effect = [b'{"ok":3}', json.dumps({"ok": ready}).encode()]
+                with self.assertRaises(InvalidSetup), self.dhcp_capture():
+                    self.fail("runner started without verified DHCP capture readiness")
+                self.assertEqual(["hello", "dhcp_start"],
+                                 [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+        self.assertEqual(len(invalid), self.bench.__exit__.call_count)
+
+    def test_dhcp_start_rejection_aborts_without_stop(self) -> None:
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"error":"DHCP disabled"}']
+        with self.assertRaisesRegex(InvalidSetup, "DHCP disabled"), self.dhcp_capture():
+            self.fail("runner started after a rejected capture")
+        self.bench.__exit__.assert_called_once()
+        self.assertEqual(2, self.channel.send.call_count)
+
+    def test_dhcp_capture_exit_without_stop_aborts_and_invalidates_handle(self) -> None:
+        self.channel.recv.side_effect = [b'{"ok":3}', self.DHCP_READY]
+        capture: bench_service.ServiceDhcpCapture
+        with self.dhcp_capture() as capture:
+            self.assertEqual("eth0", capture.interface)
+        with self.assertRaisesRegex(InvalidSetup, "active"):
+            capture.stop()
+        self.bench.__exit__.assert_called_once()
+        self.assertEqual(2, self.channel.send.call_count)
+
+    def test_dhcp_capture_cancellation_preserves_runner_error_and_aborts_by_disconnect(self) -> None:
+        error: BaseException
+        for error in (RuntimeError("runner failed"), KeyboardInterrupt()):
+            with self.subTest(error=error):
+                self.channel.reset_mock()
+                self.channel.recv.side_effect = [b'{"ok":3}', self.DHCP_READY]
+                caught: unittest.case._AssertRaisesContext
+                with self.assertRaises(type(error)) as caught, self.dhcp_capture():
+                    raise error
+                self.assertIs(error, caught.exception)
+                self.assertEqual(["hello", "dhcp_start"],
+                                 [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+        self.assertEqual(2, self.bench.__exit__.call_count)
+
+    def test_dhcp_stop_rejects_invalid_size_before_binary_read(self) -> None:
+        size: Any
+        for size in (True, 0, -1, 65537, 1.5, "4", None):
+            with self.subTest(size=size):
+                self.channel.recv.reset_mock()
+                self.channel.recv.side_effect = [b'{"ok":3}', self.DHCP_READY, json.dumps({"ok": size}).encode()]
+                capture: bench_service.ServiceDhcpCapture
+                with self.dhcp_capture() as capture, self.assertRaisesRegex(InvalidSetup, "size"):
+                    capture.stop()
+                self.assertEqual(3, self.channel.recv.call_count)
+
+    def test_dhcp_stop_rejects_split_empty_and_oversized_records_without_a_second_read(self) -> None:
+        first: bytes
+        for first in (b"ab", b"", b"abcde"):
+            with self.subTest(first=first):
+                self.channel.recv.reset_mock()
+                self.channel.recv.side_effect = [b'{"ok":3}', self.DHCP_READY, b'{"ok":4}', first, b"cd"]
+                capture: bench_service.ServiceDhcpCapture
+                with self.dhcp_capture() as capture, self.assertRaises(InvalidSetup):
+                    capture.stop()
+                self.channel.recv.assert_called_with(5)
+                self.assertEqual(4, self.channel.recv.call_count)
+
+    def test_dhcp_stop_is_never_retried_after_lost_reply_or_interrupted_binary_transfer(self) -> None:
+        replies: list[bytes | BaseException]
+        for replies in ([TimeoutError()], [b'{"error":"capture failed"}'], [b'{"ok":2}', ConnectionResetError()],
+                        [b'{"ok":2}', KeyboardInterrupt()]):
+            with self.subTest(replies=replies):
+                self.channel.reset_mock()
+                self.channel.recv.side_effect = [b'{"ok":3}', self.DHCP_READY, *replies]
+                capture: bench_service.ServiceDhcpCapture
+                with self.dhcp_capture() as capture:
+                    expected: type[BaseException] = (KeyboardInterrupt if isinstance(replies[-1], KeyboardInterrupt)
+                                                     else InvalidSetup)
+                    with self.assertRaises(expected):
+                        capture.stop()
+                    with self.assertRaisesRegex(InvalidSetup, "active"):
+                        capture.stop()
+                self.assertEqual(3, self.channel.send.call_count)
+                self.assertEqual(2 + len(replies), self.channel.recv.call_count)
+        self.assertEqual(4, self.bench.__exit__.call_count)
+
     def test_incompatible_handshake_closes_before_sending_gateway_identity(self) -> None:
         self.channel.recv.return_value = b'{"ok":2}'
         with self.assertRaisesRegex(InvalidSetup, "incompatible bench service version"), \
@@ -2279,6 +2431,112 @@ class BenchServiceTests(unittest.TestCase):
             self.routes.return_value.stdout = data
             with self.assertRaises(InvalidSetup), bench_service.open_radio(self.settings, self.config, self.lan):
                 pass
+
+    def test_lost_or_malformed_reservation_reply_requires_cleanup_and_lan_verification(self) -> None:
+        reply: bytes | OSError
+        for reply in (TimeoutError(), ConnectionResetError(), b"", b"not JSON", b'{"ok":"wlx1122","ok":true}',
+                      b'{"ok":true,"extra":1}', b'{"error":" "}', b"[" * 1024, b"x" * 1025):
+            with self.subTest(reply=repr(reply)[:36]):
+                self.channel.reset_mock()
+                self.routes.reset_mock()
+                self.channel.recv.side_effect = [b'{"ok":3}', reply, b'{"ok":true}']
+                self.routes.side_effect = [mock.Mock(stdout=self.route),
+                                           mock.Mock(stdout=self.route.replace(b"eth0", b"eth1"))]
+                with self.assertRaisesRegex(bench_service.RadioCleanupError, "Unverified restoration.*route changed"), \
+                        bench_service.open_radio(self.settings, self.config, self.lan):
+                    self.fail("ambiguous reservation exposed the station")
+                self.assertEqual(["hello", "reserve"],
+                                 [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+                self.assertEqual(2, self.channel.recv.call_count)
+                self.assertEqual(2, self.routes.call_count)
+        self.probe.__enter__.assert_not_called()
+
+    def test_interrupted_reservation_send_or_receive_never_consumes_a_pending_reply(self) -> None:
+        interrupt: KeyboardInterrupt = KeyboardInterrupt()
+
+        def interrupt_send(packet: bytes) -> int:
+            if json.loads(packet)["op"] == "reserve":
+                raise interrupt
+            return len(packet)
+
+        sending: bool
+        for sending in (True, False):
+            with self.subTest(sending=sending):
+                self.channel.reset_mock()
+                self.routes.reset_mock()
+                self.channel.send.side_effect = interrupt_send if sending else len
+                self.channel.recv.side_effect = ([b'{"ok":3}', b'{"ok":"wlx1122"}'] if sending else
+                                                 [b'{"ok":3}', interrupt, b'{"ok":true}'])
+                caught: unittest.case._AssertRaisesContext
+                with self.assertRaisesRegex(bench_service.RadioCleanupError, "Unverified restoration") as caught, \
+                        bench_service.open_radio(self.settings, self.config, self.lan):
+                    self.fail("interrupted reservation exposed the station")
+                self.assertIs(caught.exception.__cause__, interrupt)
+                self.assertEqual(["hello", "reserve"],
+                                 [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+                self.assertEqual(1 if sending else 2, self.channel.recv.call_count)
+                self.assertEqual(2, self.routes.call_count)
+        self.assertEqual(2, self.bench.__exit__.call_count)
+
+    def test_failed_reservation_send_does_not_read_or_request_a_close(self) -> None:
+        def fail_send(packet: bytes) -> int:
+            if json.loads(packet)["op"] == "reserve":
+                raise BrokenPipeError()
+            return len(packet)
+
+        self.channel.send.side_effect = fail_send
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":true}']
+        with self.assertRaisesRegex(bench_service.RadioCleanupError, "reserve .*BrokenPipeError"), \
+                bench_service.open_radio(self.settings, self.config, self.lan):
+            self.fail("failed reservation exposed the station")
+        self.channel.recv.assert_called_once()
+        self.assertEqual(["hello", "reserve"], [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+        self.assertEqual(2, self.routes.call_count)
+        self.bench.__exit__.assert_called_once()
+
+    def test_explicit_reservation_rejection_preserves_diagnostic_and_rechecks_lan(self) -> None:
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"error":"USB station reservation unavailable"}']
+        caught: unittest.case._AssertRaisesContext
+        with self.assertRaisesRegex(InvalidSetup, "USB station reservation unavailable") as caught, \
+                bench_service.open_radio(self.settings, self.config, self.lan):
+            self.fail("rejected reservation exposed the station")
+        self.assertNotIsInstance(caught.exception, bench_service.RadioCleanupError)
+        self.assertEqual(2, self.routes.call_count)
+        self.assertEqual(["hello", "reserve"], [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+
+    def test_v3_reservation_cleanup_failure_is_not_a_policy_rejection(self) -> None:
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"error":"bench service could not verify radio restoration"}']
+        with self.assertRaisesRegex(bench_service.RadioCleanupError, "could not verify radio restoration"), \
+                bench_service.open_radio(self.settings, self.config, self.lan):
+            self.fail("failed cleanup exposed the station")
+        self.assertEqual(2, self.routes.call_count)
+        self.assertEqual(2, self.channel.send.call_count)
+
+    def test_assessment_reservation_error_requires_explicit_restoration_and_unchanged_lan(self) -> None:
+        reply: bytes
+        restored: bool
+        for reply, restored in ((b'{"error":"reserve failed","restored":true}', True),
+                                (b'{"error":"reserve failed","restored":false}', False),
+                                (b'{"error":"reserve failed","restored":1}', False),
+                                (b'{"error":"","restored":true}', False),
+                                (b'{"error":"reserve failed"}', False)):
+            with self.subTest(reply=reply):
+                self.routes.reset_mock()
+                self.channel.reset_mock()
+                self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":7}', reply]
+                caught: unittest.case._AssertRaisesContext
+                with self.assertRaises(InvalidSetup) as caught, bench_service.open_radio(
+                    self.settings, self.config, self.lan, reference=("02:11:22:33:44:55", 2422),
+                ):
+                    self.fail("failed reservation exposed the station")
+                if restored:
+                    self.assertNotIsInstance(caught.exception, bench_service.RadioCleanupError)
+                    self.assertIn("reserve failed", str(caught.exception))
+                else:
+                    self.assertIsInstance(caught.exception, bench_service.RadioCleanupError)
+                self.assertEqual(2, self.routes.call_count)
+                self.assertEqual(["hello", "assessment", "reserve"],
+                                 [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
 
     def test_wrong_adapter_in_successful_reservation_requires_close_before_take(self) -> None:
         self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlan2"}', b'{"ok":true}']
