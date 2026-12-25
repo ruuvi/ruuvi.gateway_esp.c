@@ -274,8 +274,10 @@ serial port directly. It needs neither the bench service nor network credentials
 
    Before **each** reset, verify the displayed device and type its full path, for example
    `/dev/ttyUSB0`. Wait for the previous startup to finish before confirming another.
-   The validator rechecks the selected device before and after each capture. Each reset
-   can take up to 20 seconds, followed by a 30-second console window at 115200 baud.
+   The validator rechecks the selected device before and after each capture. The 20-second
+   reset budget includes up to 18 seconds for the ROM exchange and up to two seconds for
+   the hard reset, including error recovery. The 30-second console window at 115200 baud
+   starts after a successful reset.
    `--live --case repeat` runs the same three captures.
 
 3. To exercise cancellation and immediate reuse of the same adapter, run the following

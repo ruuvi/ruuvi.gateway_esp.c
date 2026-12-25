@@ -422,8 +422,12 @@ for the entire operation.
    aborts acquisition.
 2. The transport passes the open connection to esptool's `ESP32ROM`. It connects with
    `default_reset` (up to three attempts), reads the ESP32 MAC and calls `hard_reset()`
-   to start the application. Once the ROM object exists, the transport also attempts this
-   release on connection or MAC-read failure. The reset has a separate 20-second deadline.
+   to start the application. The 20-second reset budget reserves two seconds for
+   `hard_reset()`. ROM setup, connection and the MAC read share the first 18 seconds.
+   Once the ROM object exists, the transport also attempts to leave download mode after
+   an error, timeout or cancellation. It arms a fresh alarm for at most two seconds,
+   limited to the time left before the original deadline. If no time remains, it skips
+   the reset attempt and reports that recovery timed out.
    It never flashes or erases a partition. The ESP32 MAC cannot replace the nRF52
    `gw_mac` from the authenticated HTTP identity check.
 3. Read the same UART immediately after the hard reset. There is no reopen, additional
@@ -434,6 +438,8 @@ for the entire operation.
 port, baud rate and attempt limit before acquisition. `ESPTOOL RESET RESULT` records
 `SerialCommandResult(return_code, stdout, stderr)`. For the in-process API, zero means
 the reset sequence completed. A failure records `None`, partial output and the error.
+If recovery also fails, the log records both errors and the caller receives the original
+failure or cancellation. Check that the Gateway has resumed normal operation before retrying.
 The caller must still verify the required boot evidence. Treat missing or incomplete
 startup evidence as an acquisition error. Waiting longer cannot fix ROM download mode.
 

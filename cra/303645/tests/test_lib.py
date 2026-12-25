@@ -3113,12 +3113,29 @@ class SerialDutTests(unittest.TestCase):
             transport.capture(self.port, self.evidence)
         self.rom.hard_reset.assert_called_once_with()
 
-    def test_reset_timeout_keeps_partial_output_and_restores_timer(self) -> None:
-        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
-        transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
+    def _capture_transport(self, serial: mock.Mock) -> serial_dut.SerialTransport:
+        return serial_dut.SerialTransport(
             open_fn=mock.Mock(return_value=serial), rom_loader=self.loader,
             preflight_fn=lambda: serial_dut.SerialVersions("4.8.1", "3.5"),
         )
+
+    def test_rom_factory_failure_restores_timer_without_attempting_recovery(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
+        previous: int | Callable[..., None] | None = signal.getsignal(signal.SIGALRM)
+        self.factory.side_effect = OSError("ROM initialization failed")
+        with self.assertRaisesRegex(InvalidSetup, "ROM initialization failed"):
+            transport.capture(self.port, self.evidence)
+        self.rom.hard_reset.assert_not_called()
+        serial.read.assert_not_called()
+        serial.close.assert_called_once_with()
+        self.assertEqual((0.0, 0.0), signal.getitimer(signal.ITIMER_REAL))
+        self.assertIs(previous, signal.getsignal(signal.SIGALRM))
+        self.assertNotIn("Recovery failed", self.evidence.entries[-1][1].stderr)
+
+    def test_reset_timeout_keeps_partial_output_and_restores_timer(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
         previous: int | Callable[..., None] | None = signal.getsignal(signal.SIGALRM)
 
         def timeout() -> None:
@@ -3128,9 +3145,15 @@ class SerialDutTests(unittest.TestCase):
 
         self.rom.read_mac.side_effect = timeout
         timer: mock.Mock
-        with mock.patch.object(signal, "setitimer") as timer, self.assertRaisesRegex(InvalidSetup, "timed out"):
-            transport.capture(self.port, self.evidence)
-        self.assertEqual([mock.call(signal.ITIMER_REAL, 20.0), mock.call(signal.ITIMER_REAL, 0)], timer.call_args_list)
+        clock: mock.Mock
+        with mock.patch.object(serial_dut, "time") as clock, mock.patch.object(signal, "setitimer") as timer:
+            clock.monotonic.return_value = 100.0
+            with self.assertRaisesRegex(InvalidSetup, "timed out during ROM exchange"):
+                transport.capture(self.port, self.evidence)
+            self.assertEqual([
+                mock.call(signal.ITIMER_REAL, 18.0), mock.call(signal.ITIMER_REAL, 0),
+                mock.call(signal.ITIMER_REAL, 2.0), mock.call(signal.ITIMER_REAL, 0),
+            ], timer.call_args_list)
         self.assertIs(previous, signal.getsignal(signal.SIGALRM))
         self.rom.hard_reset.assert_called_once_with()
         serial.close.assert_called_once_with()
@@ -3139,6 +3162,110 @@ class SerialDutTests(unittest.TestCase):
         self.assertIn("reading", result.stdout)
         self.assertIn("diagnostic", result.stderr)
         self.assertIn("timed out", result.stderr)
+
+    def test_real_rom_alarm_still_interrupts_slow_recovery_and_closes_uart(self) -> None:
+        previous: int | Callable[..., None] | None = signal.getsignal(signal.SIGALRM)
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
+        events: list[str] = []
+
+        def stall(operation: str) -> None:
+            events.append(operation)
+            print(f"started {operation}")
+            # A finite fallback keeps this regression bounded even if the alarm is missing.
+            time.sleep(1.0)
+            events.append(f"finished {operation}")
+
+        stage: str
+        for stage in ("connect", "read_mac"):
+            with self.subTest(stage=stage), mock.patch.object(serial_dut, "RESET_TIMEOUT_SECONDS", 0.4):
+                events.clear()
+                serial.reset_mock()
+                rom: mock.Mock = mock.Mock(spec=serial_dut.Esp32Rom)
+                self.factory.return_value = rom
+                getattr(rom, stage).side_effect = lambda operation=stage, **_: stall(operation)
+                rom.hard_reset.side_effect = lambda: stall("recovery")
+                caught: unittest.case._AssertRaisesContext
+                with self.assertRaisesRegex(InvalidSetup, "timed out") as caught:
+                    transport.capture(self.port, self.evidence)
+                self.assertEqual([stage, "recovery"], events)
+                self.assertIn("ROM exchange", str(caught.exception.__cause__))
+                rom.hard_reset.assert_called_once_with()
+                serial.read.assert_not_called()
+                serial.close.assert_called_once_with()
+                self.assertEqual((0.0, 0.0), signal.getitimer(signal.ITIMER_REAL))
+                self.assertIs(previous, signal.getsignal(signal.SIGALRM))
+                result: serial_dut.SerialCommandResult = self.evidence.entries[-1][1]
+                self.assertIsNone(result.return_code)
+                self.assertIn(f"started {stage}", result.stdout)
+                self.assertIn("started recovery", result.stdout)
+                self.assertIn("timed out during ROM exchange", result.stderr)
+                self.assertIn("timed out during hard_reset", result.stderr)
+
+    def test_failed_recovery_preserves_original_error_or_cancellation(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
+        self.rom.hard_reset.side_effect = OSError("cannot release RTS")
+        self.rom.read_mac.side_effect = OSError("read failed")
+        caught: unittest.case._AssertRaisesContext
+        with self.assertRaisesRegex(InvalidSetup, "read failed") as caught:
+            transport.capture(self.port, self.evidence)
+        self.assertIs(self.rom.read_mac.side_effect, caught.exception.__cause__)
+        result: serial_dut.SerialCommandResult = self.evidence.entries[-1][1]
+        self.assertIn("read failed", result.stderr)
+        self.assertIn("cannot release RTS", result.stderr)
+
+        self.rom.read_mac.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            transport.capture(self.port, self.evidence)
+        self.assertEqual(2, self.rom.hard_reset.call_count)
+        self.assertEqual(2, serial.close.call_count)
+        serial.read.assert_not_called()
+
+    def test_late_rom_return_caps_or_skips_recovery_at_the_original_deadline(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
+        clock: mock.Mock = mock.Mock()
+        elapsed: float
+
+        def late_mac() -> tuple[int, ...]:
+            # Model delayed signal delivery or a tool that returns after swallowing the first alarm.
+            clock.monotonic.return_value = elapsed
+            return 17, 34, 51, 68, 85, 102
+
+        self.rom.read_mac.side_effect = late_mac
+        timer: mock.Mock
+        for elapsed in (19.75, 20.0):
+            with self.subTest(elapsed=elapsed), mock.patch.object(serial_dut, "time", clock), \
+                    mock.patch.object(signal, "setitimer") as timer:
+                serial.reset_mock()
+                self.rom.hard_reset.reset_mock()
+                clock.monotonic.return_value = 0.0
+                with self.assertRaisesRegex(InvalidSetup, "timed out during ROM exchange"):
+                    transport.capture(self.port, self.evidence)
+                if elapsed < 20.0:
+                    self.rom.hard_reset.assert_called_once_with()
+                    self.assertIn(mock.call(signal.ITIMER_REAL, 0.25), timer.call_args_list)
+                else:
+                    self.rom.hard_reset.assert_not_called()
+                    self.assertIn("timed out during hard_reset", self.evidence.entries[-1][1].stderr)
+                serial.read.assert_not_called()
+                serial.close.assert_called_once_with()
+
+    def test_slow_hard_reset_after_successful_mac_read_is_not_retried(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
+        self.rom.hard_reset.side_effect = lambda: time.sleep(1.0)
+        with mock.patch.object(serial_dut, "HARD_RESET_TIMEOUT_SECONDS", 0.1), \
+                self.assertRaisesRegex(InvalidSetup, "timed out during hard_reset"):
+            transport.capture(self.port, self.evidence)
+        self.rom.hard_reset.assert_called_once_with()
+        serial.close.assert_called_once_with()
+        serial.read.assert_not_called()
+        result: serial_dut.SerialCommandResult = self.evidence.entries[-1][1]
+        self.assertIn("MAC: 11:22:33:44:55:66", result.stdout)
+        self.assertIsNone(result.return_code)
+        self.assertEqual((0.0, 0.0), signal.getitimer(signal.ITIMER_REAL))
 
     def test_reset_errors_prevent_open_and_preserve_command_output(self) -> None:
         error: Exception
