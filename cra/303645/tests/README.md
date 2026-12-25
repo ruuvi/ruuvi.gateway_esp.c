@@ -241,6 +241,12 @@ Keep the CRA configuration in `.env`. For radio sessions the client reads the se
 `wifi_adapter` from `integration_tests/.test_results/secrets.json` in the same checkout.
 Keep both files private and use the same Gateway for the service and the test.
 
+Runners that need boot-time DHCP evidence use the [shared DHCP capture helper](lib/README.md#dhcp-capture).
+The service checks the installed Gateway and selects its LAN interface. The runner waits for
+capture readiness before it starts a reset or UART observation. It decides when to stop capture
+and how to interpret the returned data. Full, LAN-only and DHCP-only installations support this
+operation when the Gateway hostname is configured.
+
 ### Validate the CRA bench client
 
 Use [validate_bench_service_client.py](validate_bench_service_client.py) to check the shared
@@ -259,7 +265,9 @@ validator. They use simulated sockets, routes, HTTP responses and clocks.
 To check the installed socket, use the following command. It verifies the root peer, protocol
 handshake, acknowledged close and synthetic DHCP check on a fresh connection. It requires a
 running service with DHCP enabled. It needs no private files, makes no Gateway requests and
-leaves the adapter alone.
+leaves the adapter alone. Both validator modes use synthetic data for the DHCP tool check.
+Neither mode captures boot traffic or resets the Gateway. The live hotspot case separately
+checks the station's DHCP lease.
 
 ```bash
 .venv/bin/python validate_bench_service_client.py --check
@@ -308,9 +316,11 @@ compares both device identifiers.
    path, neighbor and HTTP status. Interrupted scans do not establish absence.
 
 To repeat a single case, append `--case cancel` or `--case hotspot` to `--live`. A hotspot-only
-run still checks initial absence. Ctrl+C cancels the run. After an interrupted exchange or
-unconfirmed cleanup, check NetworkManager, host routes and Gateway forwarding, and allow the
-hotspot to expire before retrying. See the [service recovery checks](../../../integration_tests/bench_service.md#evaluate-the-result).
+run still checks initial absence. Ctrl+C cancels the run. A lost or interrupted reservation
+reply can leave the reservation status unknown even before the station is taken over. The
+client rechecks the original LAN route and reports unverified restoration. After an interrupted
+exchange or unconfirmed cleanup, check NetworkManager, host routes and Gateway forwarding,
+and allow the hotspot to expire before retrying. See the [service recovery checks](../../../integration_tests/bench_service.md#evaluate-the-result).
 
 The validator streams the LAN `/auth` and hotspot `/info.json` and `/` responses. Each body must
 fit within 1 MiB on the wire and 1 MiB after decoding. Only identity encoding and a single

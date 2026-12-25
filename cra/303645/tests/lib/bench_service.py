@@ -111,33 +111,41 @@ class BenchClient:
             raise InvalidSetup("bench service disconnected or sent an oversized response")
         try:
             response: Any = json.loads(reply, object_pairs_hook=_unique_fields)
-        except ValueError as invalid:
-            invalid: ValueError
+        except (ValueError, RecursionError) as invalid:
+            invalid: ValueError | RecursionError
             raise InvalidSetup(f"Invalid bench service JSON during {operation}") from invalid
         if not isinstance(response, dict):
             raise InvalidSetup("invalid bench service response")
-        if self.radio_assessment and set(response) == {"error", "restored"}:
-            if type(response["restored"]) is not bool or not isinstance(response["error"], str):
-                raise InvalidSetup("Invalid radio restoration reply")
-            self.radio_restored = response.pop("restored")
-        if set(response) == {"error"} and isinstance(response["error"], str):
-            rejected: bool = operation == "join" and response["error"] == "association not verified"
-            # Only the original v3 station protocol replaces this specific rejection
-            # with a different error on cleanup failure. Assessments require explicit proof.
-            if rejected and not self.radio_assessment:
+        if "error" in response:
+            detail: Any = response["error"]
+            if not isinstance(detail, str) or not detail.strip():
+                raise InvalidSetup("Invalid bench service error")
+            if self.radio_assessment and set(response) == {"error", "restored"}:
+                if type(response["restored"]) is not bool:
+                    raise InvalidSetup("Invalid radio restoration reply")
+                self.radio_restored = response["restored"]
+            elif set(response) != {"error"}:
+                raise InvalidSetup("invalid bench service response")
+            rejected: bool = operation == "join" and detail == "association not verified"
+            # The v3 worker sends a rejection only after cleanup. A cleanup failure
+            # replaces that rejection with this dedicated error. V7 requires explicit proof.
+            if not self.radio_assessment and operation == "reserve":
+                self.radio_restored = detail.strip() != "bench service could not verify radio restoration"
+            elif rejected and not self.radio_assessment:
                 self.radio_restored = True
             if rejected and self.radio_restored is True:
                 raise AssociationFailed("bench service: association not verified")
-            raise InvalidSetup(f"bench service: {response['error']}")
+            raise InvalidSetup(f"bench service: {detail}")
         if operation == "scan" and set(response) == {"scan_error"} and isinstance(response["scan_error"], str):
             raise ScanInterrupted(response["scan_error"])
         if set(response) != {"ok"}:
             raise InvalidSetup("invalid bench service response")
         return response["ok"]
 
-    def read_block(self, size: int, limit: int) -> bytes:
-        """Read one counted block, rejecting truncated or oversized sequenced packets."""
-        if type(size) is not int or not 0 <= size <= limit:
+    def read_block(self, size: int, limit: int, *, single_record: bool = False) -> bytes:
+        """Read a counted block. A DHCP capture must fit in one nonempty packet."""
+        minimum: int = 1 if single_record else 0
+        if type(size) is not int or not minimum <= size <= limit:
             raise InvalidSetup("Invalid bench evidence size")
         data: bytearray = bytearray()
         with self._transfer():
@@ -146,7 +154,7 @@ class BenchClient:
                     # DHCP uses one record of up to 64 KiB. Assessments can send smaller chunks.
                     count: int = min(MAX_EVIDENCE_RECORD, size - len(data))
                     chunk: bytes = self.channel.recv(count + 1)
-                    if not chunk or len(chunk) > count:
+                    if not chunk or len(chunk) > count or (single_record and len(chunk) != size):
                         raise InvalidSetup("Invalid or incomplete bench evidence")
                     data.extend(chunk)
             except OSError as error:
@@ -205,6 +213,54 @@ def bench_connection(
         yield client
 
 
+def _lan_neighbor(mac: Any, gateway: str) -> str:
+    if (not isinstance(mac, str) or not OCTETS_6_RE.fullmatch(mac) or mac.upper() == gateway.upper()
+            or not int(mac.replace(":", ""), 16) or int(mac[:2], 16) & 1):
+        raise InvalidSetup("Invalid Gateway LAN neighbor")
+    return mac.lower()
+
+
+class ServiceDhcpCapture:
+    """One service-owned capture. Only the runner decides when to stop and interpret it."""
+
+    def __init__(self, client: BenchClient, address: str, interface: str, ethernet_mac: str) -> None:
+        self._client: BenchClient | None = client
+        self.address: str = address
+        self.interface: str = interface
+        self.ethernet_mac: str = ethernet_mac
+
+    @classmethod
+    @contextmanager
+    def open(cls, *, hostname: str, gw_mac: str) -> Iterator[ServiceDhcpCapture]:
+        """Yield only after verified readiness. Disconnecting aborts an unfinished capture."""
+        if not isinstance(gw_mac, str) or not OCTETS_6_RE.fullmatch(gw_mac) or not int(gw_mac.replace(":", ""), 16):
+            raise InvalidSetup("Invalid Gateway identity MAC")
+        client: BenchClient
+        with bench_connection(dhcp=True) as client:
+            address: str = _lan_address(hostname)
+            ready: Any = client.request("dhcp_start", gw_mac=gw_mac.upper(), ipv4=address)
+            if not isinstance(ready, dict) or set(ready) != {"interface", "ethernet_mac"}:
+                raise InvalidSetup("Bench service did not confirm DHCP capture readiness")
+            interface: Any = ready["interface"]
+            if not isinstance(interface, str) or not INTERFACE.fullmatch(interface) or interface in ("any", "lo"):
+                raise InvalidSetup("Invalid DHCP capture interface")
+            capture: ServiceDhcpCapture = cls(client, address, interface, _lan_neighbor(ready["ethernet_mac"], gw_mac))
+            try:
+                yield capture
+            finally:
+                capture._client = None
+
+    def stop(self) -> bytes:
+        """Stop exactly once and return the complete, bounded binary record."""
+        client: BenchClient | None = self._client
+        if client is None:
+            raise InvalidSetup("No active bench DHCP capture")
+        # A lost reply must never cause a second stop or a read from the wrong record.
+        self._client = None
+        size: Any = client.request("dhcp_stop")
+        return client.read_block(size, MAX_EVIDENCE_RECORD, single_record=True)
+
+
 @dataclass(frozen=True)
 class BenchLan:
     """Use a fresh, policy-bound connection for each privileged LAN operation."""
@@ -228,10 +284,7 @@ class BenchLan:
         client: BenchClient
         with self.connection() as client:
             mac: Any = client.request("target", ipv4=address)
-        if (not isinstance(mac, str) or not OCTETS_6_RE.fullmatch(mac) or mac.upper() == self.gateway.upper()
-                or not int(mac.replace(":", ""), 16) or int(mac[:2], 16) & 1):
-            raise InvalidSetup("Invalid Gateway LAN neighbor")
-        return mac.lower()
+        return _lan_neighbor(mac, self.gateway)
 
     def udp(
         self, command: list[str], transport: str | None, link_mac: str | None, evidence: EvidenceLog,
@@ -349,11 +402,22 @@ def _lan_address(hostname: str) -> str:
         records: ResolveRecords = system_resolver(hostname, None, family=socket.AF_INET, type=socket.SOCK_STREAM)
     except OSError as error:
         error: OSError
-        raise InvalidSetup("Cannot resolve the LAN Gateway for radio preflight") from error
+        raise InvalidSetup("Cannot resolve the LAN Gateway") from error
     addresses: set[str] = {str(address[0]) for _, _, _, _, address in records}
     if len(addresses) != 1:
-        raise InvalidSetup("Radio preflight requires one Gateway LAN IPv4 address")
-    return addresses.pop()
+        raise InvalidSetup("Expected one Gateway LAN IPv4 address")
+    return _checked_lan_address(addresses.pop())
+
+
+def _checked_lan_address(address: str) -> str:
+    try:
+        ip: ipaddress.IPv4Address = ipaddress.IPv4Address(address)
+    except ipaddress.AddressValueError as error:
+        error: ipaddress.AddressValueError
+        raise InvalidSetup("Invalid Gateway LAN IPv4 address") from error
+    if ip in SETUP_NETWORK or ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+        raise InvalidSetup("Expected a unicast Gateway address outside the setup network")
+    return str(ip)
 
 
 def _route(address: str) -> Route:
@@ -386,10 +450,7 @@ def _route(address: str) -> Route:
 def radio_target(settings: Path, config: DutConfig, *, previous: RadioTarget | None = None) -> RadioTarget:
     """Pin the LAN path before addressing the Gateway. Recheck it without DNS during a hotspot visit."""
     adapter: str = saved_adapter(settings)
-    address: str = _lan_address(config.gw_hostname) if previous is None else previous.address
-    ip: ipaddress.IPv4Address = ipaddress.IPv4Address(address)
-    if ip in SETUP_NETWORK or ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
-        raise InvalidSetup("Expected a unicast Gateway address outside the setup network")
+    address: str = _lan_address(config.gw_hostname) if previous is None else _checked_lan_address(previous.address)
     route: Route = _route(address)
     if route.interface == adapter:
         raise InvalidSetup("Hotspot requires an independent LAN route to the Gateway and HTTP fixture")
@@ -539,8 +600,9 @@ def open_radio(
             raise InvalidSetup("Hotspot requires an independent LAN route to the Gateway and HTTP fixture")
         adapter: str = current.adapter
         suffix: str = config.gw_mac.replace(":", "")[-4:].upper()
-        reserved: Any = client.request("reserve", adapter=adapter, suffix=suffix, ssid=ssid)
+        # The worker may already hold the reservation if its reply never arrives.
         try:
+            reserved: Any = client.request("reserve", adapter=adapter, suffix=suffix, ssid=ssid)
             if reserved != adapter:
                 raise InvalidSetup("Unexpected reserved Wi-Fi adapter")
             _probe_interface_binding(adapter)

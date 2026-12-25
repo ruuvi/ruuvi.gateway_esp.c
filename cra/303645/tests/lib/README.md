@@ -254,9 +254,9 @@ For permission errors, check the operator’s
   declared size and reads exactly that many bytes across sequenced packets. It accepts a
   single DHCP record of up to 65,536 bytes or multiple smaller assessment records. A packet
   that exceeds the record limit or the remaining byte count raises `InvalidSetup`.
-- `bench_connection(dhcp=True)` selects the DHCP timeout and installation guidance. The
-  runner requests capture, checks readiness, stops capture and validates the separate binary
-  record. A DHCP-only installation supports this operation.
+- `bench_connection(dhcp=True)` selects the DHCP timeout and installation guidance.
+  `dhcp_check` tests the service tool with synthetic input and ends that connection.
+  Use [`ServiceDhcpCapture.open()`](#dhcp-capture) for an actual capture.
 - `BenchLan(gateway, lan_only=True)` uses the Gateway's nRF52 MAC to negotiate LAN v6 on
   a LAN-only or full installation. After verifying the Gateway identity, use `target(ipv4)`
   to obtain its on-link MAC. With `lan_only=False`, the client negotiates full assessment v7
@@ -270,6 +270,28 @@ For permission errors, check the operator’s
   Wait for that confirmation before changing Gateway settings. `collect(25)` uses the supplied
   parser and returns a `netscan.NtpCaptureResult` with the source port, stdout and stderr.
   Call `stop()` in a `finally` block even if startup fails.
+
+#### DHCP capture
+
+Use `ServiceDhcpCapture.open(hostname=config.gw_hostname, gw_mac=config.gw_mac)` as a context
+manager after verifying the Gateway. It works with a full, LAN-only or DHCP-only installation
+that has a Gateway hostname. Each capture owns a fresh protocol v3 connection.
+
+1. The client checks the root peer and resolves one Gateway LAN IPv4 address. It sends only
+   that address and the configured nRF52 identity MAC with `dhcp_start`. The service checks
+   the installed policy and selects the on-link interface and Ethernet MAC.
+2. The context yields `capture` only after the service confirms readiness and the client
+   validates the interface name and a nonzero unicast Ethernet MAC distinct from the nRF52
+   identity. The runner can record `capture.address`, `capture.interface` and
+   `capture.ethernet_mac` before performing its own reset or UART observation.
+3. Call `capture.stop()` once inside the context. It sends `dhcp_stop` and returns raw bytes
+   only if one complete record matches the declared size of 1 to 65,536 bytes. A split,
+   truncated or oversized record raises `InvalidSetup`. Parsing and verdicts belong to the
+   runner.
+
+Leaving the context without stopping closes the socket and aborts the capture, including
+on cancellation or a runner exception. A failed stop cannot be retried. The handle cannot
+be used to collect data after exit. The service limits an active capture to 60 seconds.
 
 #### Radio sessions and recovery
 
@@ -300,12 +322,16 @@ sessions after 15 minutes and limits each worker to 65 minutes.
   the client stops using that connection. A pending reply cannot confirm cleanup.
   `open_radio()` still checks the LAN route and raises `RadioCleanupError` with the
   original `KeyboardInterrupt` as its cause. Verify host networking before retrying.
-- After a successful `reserve`, `open_radio()` requests closure on exit and checks the original
-  LAN route even if the returned adapter is unexpected or the host bind probe fails before
-  `take`. Verified cleanup preserves the original failure. A terminal v7 error must explicitly
-  confirm restoration. A lost acknowledgement or changed route raises `RadioCleanupError`.
-  Only retry an `AssociationFailed` after exiting the context with verified cleanup.
-  Restore any Gateway settings separately in the runner.
+- `open_radio()` checks the original LAN route on exit from the first `reserve` attempt.
+  If the reply is lost, malformed or interrupted, the worker may already hold the lock.
+  The client discards that connection without sending `close` or reading a pending reply
+  and raises `RadioCleanupError`. After a successful reservation it requires an acknowledged
+  close even if the adapter name or bind probe fails before `take`.
+- An explicit v3 reservation rejection preserves the service diagnostic. The v3 worker
+  reports cleanup failure separately. A terminal v7 error must explicitly confirm restoration.
+  A changed or unverifiable route also raises `RadioCleanupError`. Only retry an
+  `AssociationFailed` after exiting the context with verified cleanup. Restore any Gateway
+  settings separately in the runner.
 
 ### LAN scan acquisition
 
