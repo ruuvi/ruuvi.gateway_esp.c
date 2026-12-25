@@ -293,7 +293,8 @@ A missing or invalid file stops the client before it contacts the Gateway or res
 Check the path printed by the validator and use the [DUT configuration](#dut-configuration)
 for the same Gateway.
 
-Run both live cases from an interactive terminal.
+Run all three live cases from an interactive terminal. Only the hotspot case needs a
+CONFIGURE press.
 
 ```bash
 .venv/bin/python validate_bench_service_client.py --live
@@ -304,10 +305,12 @@ route, the installed Gateway's on-link neighbor and the unauthenticated `GET /au
 A baseline of 200, 401 or 403 measures reachability. The separate hotspot identity check
 compares both device identifiers.
 
-1. During **cancellation**, leave CONFIGURE alone. The client reserves the station, confirms
+1. During **[pre-take](#pre-take-checks)**, leave CONFIGURE alone. The client exercises
+   three separate reservations without taking control of the station.
+2. During **cancellation**, leave CONFIGURE alone. The client reserves the station, confirms
    the hotspot is absent and simulates a `KeyboardInterrupt` between operations. It verifies
    closure and LAN recovery.
-2. For the **hotspot** case, the client releases the station before the prompt. Short-press
+3. For the **hotspot** case, the client releases the station before the prompt. Short-press
    CONFIGURE once for about a second, release it and press Enter. The client reserves the same station again,
    joins the hotspot and checks the DHCP lease. It binds HTTP to the leased address and USB
    interface, checks `DEVICE_ADDR` and `DEVICE_ID` in `/info.json`, and verifies the decoded setup
@@ -315,12 +318,41 @@ compares both device identifiers.
    requires two completed scans with the hotspot absent. Finally it rechecks the original LAN
    path, neighbor and HTTP status. Interrupted scans do not establish absence.
 
-To repeat a single case, append `--case cancel` or `--case hotspot` to `--live`. A hotspot-only
-run still checks initial absence. Ctrl+C cancels the run. A lost or interrupted reservation
-reply can leave the reservation status unknown even before the station is taken over. The
-client rechecks the original LAN route and reports unverified restoration. After an interrupted
-exchange or unconfirmed cleanup, check NetworkManager, host routes and Gateway forwarding,
-and allow the hotspot to expire before retrying. See the [service recovery checks](../../../integration_tests/bench_service.md#evaluate-the-result).
+To repeat just one case, add `--case pre-take`, `--case cancel` or `--case hotspot` to `--live`.
+The hotspot case still checks initial absence. Ctrl+C cancels the run.
+
+#### Pre-take checks
+
+Run the three pre-take visits together as the ordinary bench operator. This command needs
+the same full service, LAN, adapter and local settings as the complete live run. It runs
+without an interactive terminal, button presses or UART access.
+
+```bash
+.venv/bin/python validate_bench_service_client.py --live --case pre-take
+```
+
+The client contacts the installed service and reserves the physical USB station. The
+faults are local to the validator. It blocks `take` before transmission and performs no
+scan or association during these visits.
+
+| Visit | Expected result |
+| --- | --- |
+| Simulated bind failure | The service confirms `reserve`. The client fails its local bind probe and requires an acknowledged `close`. |
+| Simulated lost reply | After verifying the reservation reply names the selected adapter, the client simulates a timeout. It reports unverified restoration and discards the connection without sending `close`. |
+| Fresh reservation | A new connection must reserve the same adapter. The simulated bind failure must again end with an acknowledged `close`. |
+
+The validator records a station baseline before the first visit. After every visit, including
+a failed one, it reuses the [service validator's restoration checks](../../../integration_tests/bench_service.md#evaluate-the-result)
+for adapter identity, link state, NetworkManager, routes and monitor cleanup. It also checks
+the pinned Gateway LAN route. After all three visits it verifies the on-link neighbor and
+`/auth` status before continuing. A standalone run ends with `PASS  Validation complete`.
+
+Only the deliberately lost reply is an expected error. A real timeout, a missing close
+acknowledgement, a changed route or a failed station check stops the remaining cases.
+Check NetworkManager, host routes and Gateway forwarding before retrying. If a hotspot
+was opened, allow it to expire first.
+
+#### HTTP checks and results
 
 The validator streams the LAN `/auth` and hotspot `/info.json` and `/` responses. Each body must
 fit within 1 MiB on the wire and 1 MiB after decoding. Only identity encoding and a single

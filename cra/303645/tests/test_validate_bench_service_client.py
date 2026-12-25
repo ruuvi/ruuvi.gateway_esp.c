@@ -10,10 +10,10 @@ import struct
 import subprocess
 import tempfile
 import unittest
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from unittest import mock
 
 import requests
@@ -67,6 +67,33 @@ class Clock:
         self.elapsed += seconds
 
 
+class StationVerifierTests(unittest.TestCase):
+    def test_host_check_uses_the_same_adapter_and_baseline_on_each_visit(self) -> None:
+        radio: mock.Mock = mock.Mock()
+        host: mock.Mock = mock.Mock()
+        config: validator.DutConfig = validator.DutConfig(DEVICE, MAC, "gateway.local", wifi_ssid="Lab")
+        target: bench_service.RadioTarget = bench_service.RadioTarget(
+            "wlx1122", "192.0.2.1", bench_service.Route("eth0", "192.0.2.5"),
+        )
+        paths: list[str] = validator.sys.path.copy()
+        with mock.patch.dict("sys.modules", {"configure_radio": radio, "validate_bench_service": host}):
+            verify: Callable[[], None] = validator.station_verifier(config, target)
+        self.assertEqual(paths, validator.sys.path)
+        radio.RadioConfig.assert_called_once_with("wlx1122", "Configure Ruuvi Gateway EEFF", "Lab")
+        host.snapshot.assert_called_once_with(radio.RadioConfig.return_value)
+        host.check_restoration.assert_not_called()
+        verify()
+        verify()
+        self.assertEqual([mock.call(radio.RadioConfig.return_value, host.snapshot.return_value)] * 2,
+                         host.check_restoration.call_args_list)
+
+    def test_missing_host_helper_restores_import_path(self) -> None:
+        paths: list[str] = validator.sys.path.copy()
+        with mock.patch.dict("sys.modules", {"configure_radio": None}), self.assertRaises(ImportError):
+            validator.station_verifier(mock.Mock(), mock.Mock())
+        self.assertEqual(paths, validator.sys.path)
+
+
 class ClientValidationTests(unittest.TestCase):
     def setUp(self) -> None:
         stack: ExitStack = ExitStack()
@@ -106,6 +133,8 @@ class ClientValidationTests(unittest.TestCase):
         self.terminal.isatty.return_value = True
         stack.enter_context(mock.patch.object(validator, "time", self.clock))
         stack.enter_context(mock.patch.object(socket, "socket", side_effect=self.make_socket))
+        self.station: mock.Mock = stack.enter_context(mock.patch.object(validator, "station_verifier"))
+        self.restored: mock.Mock = self.station.return_value
         self.resolve: mock.Mock = stack.enter_context(mock.patch.object(bench_service, "system_resolver"))
         self.resolve.return_value = [(2, 1, 6, "", ("192.0.2.1", 0))]
         self.routes: mock.Mock = stack.enter_context(mock.patch.object(subprocess, "run", side_effect=self.route))
@@ -180,7 +209,8 @@ class ClientValidationTests(unittest.TestCase):
 
     def test_requires_explicit_mode_and_rejects_case_in_check(self) -> None:
         args: list[str]
-        for args in ([], ["--check", "--live"], ["--check", "--case", "cancel"], ["--liv"]):
+        for args in ([], ["--check", "--live"], ["--check", "--case", "cancel"], ["--liv"],
+                     ["--check", "--case", "pre-take"], ["--case", "pre-take"]):
             with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.execute(*args)
         self.assertFalse(self.channels)
@@ -216,6 +246,7 @@ class ClientValidationTests(unittest.TestCase):
         self.assertEqual(0, self.execute("--check"))
         self.assertEqual(["hello", "close", "hello", "dhcp_check"], self.operations())
         self.assertEqual(2, len(self.channels))
+        self.station.assert_not_called()
         self.resolve.assert_not_called()
         self.routes.assert_not_called()
         self.prompt.assert_not_called()
@@ -290,6 +321,163 @@ class ClientValidationTests(unittest.TestCase):
         self.assertNotIn("reserve", self.operations())
         self.prompt.assert_not_called()
 
+    def test_pre_take_runs_three_fresh_reservations_without_take_or_operator(self) -> None:
+        self.terminal.isatty.return_value = False
+        self.assertEqual(0, self.execute("--live", "--case", "pre-take"), self.output)
+        neighbor: list[str] = ["hello", "lan_assessment", "target"]
+        sessions: list[str] = ["hello", "reserve", "close", "hello", "reserve", "hello", "reserve", "close"]
+        self.assertEqual(["hello", "close", "hello", "dhcp_check", "hello", "assessment", "close"] +
+                         neighbor + sessions + neighbor, self.operations())
+        self.assertEqual([LAN, LAN], [request.url for request in self.requests])
+        self.assertEqual([3, 2, 3], [channel.recv.call_count for channel in self.channels[4:7]])
+        self.assertTrue(all(channel.__exit__.called for channel in self.channels))
+        self.assertEqual([{"op": "reserve", "adapter": "wlx1122", "ssid": "Lab", "suffix": "EEFF"}] * 3,
+                         [packet for packet in self.packets if packet["op"] == "reserve"])
+        self.station.assert_called_once()
+        self.assertEqual(3, self.restored.call_count)
+        self.resolve.assert_called_once()
+        self.prompt.assert_not_called()
+        self.assertFalse(self.clock.sleeps)
+        log: str = self.evidence()
+        self.assertIn("PASS  Bind failure", log)
+        self.assertIn("PASS  Simulated lost", log)
+        self.assertIn("PASS  Fresh reservation", log)
+        self.assertIn("OVERALL VERDICT: PASS", log)
+        self.assertNotIn("never-share", log)
+        self.assertNotIn("private-settings", log)
+
+    def test_pre_take_unavailable_station_stops_before_reservation(self) -> None:
+        self.station.side_effect = OSError("private failure")
+        self.assertEqual(2, self.execute("--live"))
+        self.assertNotIn("reserve", self.operations())
+        self.assertNotIn("private failure", str(self.output))
+        self.prompt.assert_not_called()
+
+    def test_pre_take_checks_host_on_failure_and_stops_on_changed_station(self) -> None:
+        self.restored.side_effect = [None, OSError("station changed")]
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(2, self.operations().count("reserve"))
+        self.assertEqual("reserve", self.operations()[-1])
+        self.assertNotIn("take", self.operations())
+        self.assertNotIn("PASS  Simulated lost", self.evidence())
+        self.assertIn("station changed", self.evidence())
+        self.prompt.assert_not_called()
+
+    def test_pre_take_lost_reply_cannot_hide_a_real_route_change(self) -> None:
+        receive: Callable[[int], bytes] = self.receive
+
+        def move_route(count: int) -> bytes:
+            if self.operations()[-1] == "reserve" and self.operations().count("reserve") == 2:
+                self.lan_route["table"] = 123
+            return receive(count)
+
+        with mock.patch.object(self, "receive", side_effect=move_route):
+            self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(2, self.restored.call_count)
+        self.assertEqual(2, self.operations().count("reserve"))
+        self.assertNotIn("take", self.operations())
+        self.assertIn("route changed", self.evidence())
+        self.assertNotIn("PASS  Simulated lost", self.evidence())
+
+    def test_pre_take_unverified_route_cannot_be_hidden_by_a_later_successful_recheck(self) -> None:
+        interrupted: bool = False
+
+        def fail_cleanup(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal interrupted
+            if not interrupted and self.operations().count("reserve") == 2:
+                interrupted = True
+                raise subprocess.TimeoutExpired("ip", 5)
+            return self.route(command, **kwargs)
+
+        self.routes.side_effect = fail_cleanup
+        self.assertEqual(2, self.execute("--live"))
+        self.assertTrue(interrupted)
+        self.assertEqual(2, self.restored.call_count)
+        self.assertEqual(2, self.operations().count("reserve"))
+        self.assertIn("Cannot verify host IPv4 route", self.evidence())
+        self.assertNotIn("PASS  Simulated lost", self.evidence())
+        self.assertNotIn("take", self.operations())
+
+    def test_pre_take_guard_rejects_take_before_the_request_reaches_the_service(self) -> None:
+        @contextmanager
+        def unexpected_take(*_args: Any, **_kwargs: Any) -> Iterator[None]:
+            client: bench_service.BenchClient
+            with bench_service.bench_connection() as client:
+                client.confirm("take")
+                yield
+
+        with mock.patch.object(validator, "open_radio", unexpected_take):
+            self.assertEqual(2, self.execute("--live", "--case", "pre-take"))
+        self.assertNotIn("take", self.operations())
+        self.assertIn("Unexpected request before takeover", self.evidence())
+        self.restored.assert_called_once()
+
+    def test_pre_take_unexpected_success_is_an_error_and_cannot_reach_cancellation(self) -> None:
+        with mock.patch.object(validator, "open_radio", return_value=nullcontext()):
+            self.assertEqual(2, self.execute("--live"))
+        self.assertIn("Unexpected station takeover", self.evidence())
+        self.assertNotIn("RUN   cancellation", self.evidence())
+        self.restored.assert_called_once()
+
+    def test_pre_take_only_the_injected_timeout_can_pass(self) -> None:
+        error: Any
+
+        def fail_second() -> None:
+            self.responses["reserve"] = error
+
+        for error in (TimeoutError(), KeyboardInterrupt(), {"error": "busy"}, "different-adapter"):
+            with self.subTest(error=error):
+                self.responses["reserve"] = "wlx1122"
+                self.packets.clear()
+                self.restored.reset_mock()
+                self.restored.side_effect = fail_second
+                self.output.clear()
+                self.assertEqual(2, self.execute("--live"), self.output)
+                self.assertEqual(2, self.restored.call_count)
+                self.assertEqual(2, self.operations().count("reserve"))
+                self.assertNotIn("take", self.operations())
+                self.assertNotIn("PASS  Simulated lost", str(self.output))
+                self.prompt.assert_not_called()
+
+    def test_pre_take_requires_close_acknowledgement_before_loss_simulation(self) -> None:
+        def reject_close(*_args: Any) -> mock.Mock:
+            self.responses["close"] = False
+            return self.restored
+
+        self.station.side_effect = reject_close
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(["hello", "reserve", "close"], self.operations()[-3:])
+        self.assertEqual(1, self.operations().count("reserve"))
+        self.restored.assert_called_once()
+        self.assertIn("radio restoration unverified", self.output[-2])
+        self.assertNotIn("PASS  Bind failure", self.evidence())
+
+    def test_pre_take_reacquisition_must_succeed_after_dropped_reply(self) -> None:
+        def keep_lock() -> None:
+            if self.restored.call_count == 2:
+                self.responses["reserve"] = {"error": "USB station reservation unavailable"}
+
+        self.restored.side_effect = keep_lock
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(3, self.operations().count("reserve"))
+        self.assertEqual(3, self.restored.call_count)
+        self.assertNotIn("take", self.operations())
+        self.assertIn("PASS  Simulated lost", self.evidence())
+        self.assertNotIn("PASS  Fresh reservation", self.evidence())
+        self.assertIn("OVERALL VERDICT: ERROR", self.evidence())
+
+    def test_pre_take_changed_neighbor_blocks_remaining_live_cases(self) -> None:
+        def change_neighbor() -> None:
+            self.responses["target"] = "02:aa:bb:cc:dd:ef"
+
+        self.restored.side_effect = change_neighbor
+        self.assertEqual(2, self.execute("--live", "--case", "all"))
+        self.assertEqual(3, self.restored.call_count)
+        self.assertNotIn("take", self.operations())
+        self.assertIn("neighbor changed", self.evidence())
+        self.assertNotIn("PASS  Validation complete", self.evidence())
+        self.prompt.assert_not_called()
+
     def test_cancel_unwinds_an_active_reservation_then_rechecks_lan(self) -> None:
         self.terminal.isatty.return_value = False
         self.assertEqual(0, self.execute("--live", "--case", "cancel"))
@@ -298,6 +486,7 @@ class ClientValidationTests(unittest.TestCase):
                           "hello", "lan_assessment", "target"], self.operations())
         self.assertEqual([LAN, LAN], [request.url for request in self.requests])
         self.assertIn("Cancellation and radio cleanup", self.evidence())
+        self.station.assert_not_called()
         self.prompt.assert_not_called()
 
     def test_operator_interrupt_is_not_mistaken_for_the_simulation(self) -> None:
@@ -318,11 +507,12 @@ class ClientValidationTests(unittest.TestCase):
         self.assertEqual(0, self.execute("--live"), self.output)
         self.prompt.assert_called_once()
         lan: Request = Request("GET", LAN, None, None, None)
-        self.assertEqual([lan, lan, Request("GET", INFO, None, ("10.10.0.3", 0), b"wlx1122\0"),
+        self.assertEqual([lan, lan, lan, Request("GET", INFO, None, ("10.10.0.3", 0), b"wlx1122\0"),
                           Request("GET", WIZARD, None, ("10.10.0.3", 0), b"wlx1122\0"), lan], self.requests)
         visit: list[str] = ["hello", "reserve", "take", "scan"]
         neighbor: list[str] = ["hello", "lan_assessment", "target"]
         self.assertEqual(["hello", "close", "hello", "dhcp_check", "hello", "assessment", "close"] + neighbor +
+                         ["hello", "reserve", "close", "hello", "reserve", "hello", "reserve", "close"] + neighbor +
                          visit + ["close"] + neighbor + visit + ["join", "lease", "lease", "lease", "leave", "close"] +
                          visit + ["scan", "close"] + neighbor, self.operations())
         self.assertEqual({"op": "reserve", "adapter": "wlx1122", "ssid": "Lab", "suffix": "EEFF"},
@@ -333,15 +523,15 @@ class ClientValidationTests(unittest.TestCase):
         log: str = self.evidence()
         self.assertIn("LAN BASELINE", log)
         self.assertIn('"neighbor": "02:aa:bb:cc:dd:ee"', log)
-        self.assertEqual([True] * 5, self.streaming)
-        self.assertEqual(["gzip, identity"] * 5, self.accept_encoding)
+        self.assertEqual([True] * 6, self.streaming)
+        self.assertEqual(["gzip, identity"] * 6, self.accept_encoding)
         self.assertIn('"encoding": "gzip"', log)
         self.assertIn(f'"decoded_bytes": {len(self.wizard)}', log)
         self.assertNotIn("Ruuvi Gateway Setup Wizard", log)
         self.assertNotIn(DEVICE, log)
         self.assertIn("OVERALL VERDICT: PASS", log)
-        self.assertEqual(5, log.count("HTTP REQUEST BEGIN"))
-        self.assertEqual(5, log.count("HTTP RESPONSE:"))
+        self.assertEqual(6, log.count("HTTP REQUEST BEGIN"))
+        self.assertEqual(6, log.count("HTTP RESPONSE:"))
         private: str
         for private in ("never-share", "private-settings"):
             self.assertNotIn(private, log + str(self.output) + str(self.packets))
@@ -373,7 +563,7 @@ class ClientValidationTests(unittest.TestCase):
         self.assertEqual(2, self.execute("--live"))
         self.assertEqual(BODY_LIMIT + 1, self.info.raw.tell())
         self.assertTrue(self.info.raw.closed)
-        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+        self.assertEqual([LAN, LAN, LAN, INFO, LAN], [request.url for request in self.requests])
         self.assertIn("leave", self.operations())
         self.assertIn("on the wire", self.evidence())
         self.assertLess(len(self.evidence()), 16 * 1024)
@@ -407,7 +597,7 @@ class ClientValidationTests(unittest.TestCase):
         self.info = streamed(200, gzip.compress(body), {"Content-Encoding": "gzip"})
         self.assertEqual(2, self.execute("--live"))
         self.assertTrue(self.info.raw.closed)
-        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+        self.assertEqual([LAN, LAN, LAN, INFO, LAN], [request.url for request in self.requests])
         self.assertIn("decoded", self.output[-2])
         self.assertIn("leave", self.operations())
 
@@ -456,7 +646,7 @@ class ClientValidationTests(unittest.TestCase):
         with mock.patch.object(self.info.raw, "read", side_effect=OSError("failed read")):
             self.assertEqual(2, self.execute("--live"))
         self.assertTrue(self.info.raw.closed)
-        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+        self.assertEqual([LAN, LAN, LAN, INFO, LAN], [request.url for request in self.requests])
         self.assertIn("leave", self.operations())
         self.assertEqual("target", self.operations()[-1])
 
@@ -481,7 +671,7 @@ class ClientValidationTests(unittest.TestCase):
     def test_wrong_gateway_stops_before_wizard_and_still_releases_and_recovers(self) -> None:
         self.info = identity_response(device_id="00:11:22:33:44:55:66:78")
         self.assertEqual(2, self.execute("--live"))
-        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+        self.assertEqual([LAN, LAN, LAN, INFO, LAN], [request.url for request in self.requests])
         self.assertEqual(1, self.operations().count("leave"))
         self.assertEqual([], self.scans)
         self.assertIn("DEVICE_ID", "\n".join(self.output))
@@ -490,7 +680,7 @@ class ClientValidationTests(unittest.TestCase):
     def test_redirect_is_never_followed_and_cleanup_still_runs(self) -> None:
         self.info = streamed(302, headers={"Location": "https://example.invalid/"})
         self.assertEqual(2, self.execute("--live"))
-        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+        self.assertEqual([LAN, LAN, LAN, INFO, LAN], [request.url for request in self.requests])
         self.assertIn("leave", self.operations())
         self.assertIn("302", self.evidence())
 
@@ -498,7 +688,7 @@ class ClientValidationTests(unittest.TestCase):
         self.info = identity_response(mac="aa:bb:cc:dd:ee:01")
         self.assertEqual(2, self.execute("--live"))
         self.assertIn("DEVICE_ADDR", self.evidence())
-        self.assertEqual([LAN, LAN, INFO, LAN], [request.url for request in self.requests])
+        self.assertEqual([LAN, LAN, LAN, INFO, LAN], [request.url for request in self.requests])
 
     def test_bad_wizard_status_fails_even_if_the_title_is_present(self) -> None:
         self.wizard_status = 503
@@ -525,7 +715,7 @@ class ClientValidationTests(unittest.TestCase):
 
         with mock.patch.object(validator.EvidenceLog, "write_http_request", new=write):
             self.assertEqual(2, self.execute("--live"))
-        self.assertEqual([LAN, LAN, LAN], [request.url for request in self.requests])
+        self.assertEqual([LAN, LAN, LAN, LAN], [request.url for request in self.requests])
         self.assertIn("leave", self.operations())
         self.assertIn("Two completed scans", self.evidence())
         self.assertIn("OVERALL VERDICT: ERROR", self.evidence())
@@ -541,13 +731,13 @@ class ClientValidationTests(unittest.TestCase):
     def test_changed_lease_blocks_hotspot_traffic(self) -> None:
         self.responses["lease"] = "10.10.0.4"
         self.assertEqual(2, self.execute("--live"))
-        self.assertEqual([LAN, LAN, LAN], [request.url for request in self.requests])
+        self.assertEqual([LAN, LAN, LAN, LAN], [request.url for request in self.requests])
         self.assertIn("leave", self.operations())
         self.assertIn("lease changed", self.evidence())
 
     def test_interrupted_reservation_reports_unverified_cleanup_before_prompt(self) -> None:
         self.responses["reserve"] = KeyboardInterrupt()
-        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(2, self.execute("--live", "--case", "cancel"))
         self.assertEqual(["hello", "reserve"], self.operations()[-2:])
         self.assertEqual(3, self.routes.call_count)  # Baseline, reservation preflight and cleanup.
         self.channels[-1].__exit__.assert_called_once()
@@ -562,7 +752,7 @@ class ClientValidationTests(unittest.TestCase):
             return ""
 
         self.prompt.side_effect = lose_reservation
-        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual(2, self.execute("--live", "--case", "hotspot"))
         self.assertEqual(["hello", "reserve"], self.operations()[-2:])
         self.assertEqual(2, self.operations().count("reserve"))
         self.assertEqual(1, self.operations().count("take"))
@@ -610,6 +800,7 @@ class ClientValidationTests(unittest.TestCase):
     def test_interrupted_scan_resets_closure_count_and_absent_scan_retries_before_join(self) -> None:
         self.scans = [None, None, MATCH, None, {"scan_error": "incomplete"}, None, None]
         self.assertEqual(0, self.execute("--live", "--case", "hotspot"))
+        self.station.assert_not_called()
         self.assertEqual(7, self.operations().count("scan"))
         self.assertNotIn("Cancellation and radio cleanup", self.evidence())
         self.assertEqual([], self.scans)
@@ -647,7 +838,7 @@ class ClientValidationTests(unittest.TestCase):
         self.prompt.side_effect = interrupt_lan
         self.assertEqual(0, self.execute("--live"))
         self.assertEqual([65, 1, 1, 1], self.clock.sleeps)
-        self.assertEqual(5, [request.url for request in self.requests].count(LAN))
+        self.assertEqual(6, [request.url for request in self.requests].count(LAN))
 
     def test_lan_recovery_timeout_is_bounded_and_prevents_pass(self) -> None:
         def lose_lan(_message: str) -> str:

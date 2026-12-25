@@ -2442,9 +2442,12 @@ class BenchServiceTests(unittest.TestCase):
                 self.channel.recv.side_effect = [b'{"ok":3}', reply, b'{"ok":true}']
                 self.routes.side_effect = [mock.Mock(stdout=self.route),
                                            mock.Mock(stdout=self.route.replace(b"eth0", b"eth1"))]
-                with self.assertRaisesRegex(bench_service.RadioCleanupError, "Unverified restoration.*route changed"), \
+                caught: unittest.case._AssertRaisesContext
+                with self.assertRaisesRegex(bench_service.RadioCleanupError, "Unverified restoration") as caught, \
                         bench_service.open_radio(self.settings, self.config, self.lan):
                     self.fail("ambiguous reservation exposed the station")
+                self.assertIn("route changed", str(caught.exception))
+                self.assertFalse(caught.exception.route_verified)
                 self.assertEqual(["hello", "reserve"],
                                  [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
                 self.assertEqual(2, self.channel.recv.call_count)
@@ -2486,9 +2489,11 @@ class BenchServiceTests(unittest.TestCase):
 
         self.channel.send.side_effect = fail_send
         self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":true}']
-        with self.assertRaisesRegex(bench_service.RadioCleanupError, "reserve .*BrokenPipeError"), \
+        caught: unittest.case._AssertRaisesContext
+        with self.assertRaisesRegex(bench_service.RadioCleanupError, "reserve .*BrokenPipeError") as caught, \
                 bench_service.open_radio(self.settings, self.config, self.lan):
             self.fail("failed reservation exposed the station")
+        self.assertTrue(caught.exception.route_verified)
         self.channel.recv.assert_called_once()
         self.assertEqual(["hello", "reserve"], [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
         self.assertEqual(2, self.routes.call_count)

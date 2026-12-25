@@ -48,6 +48,10 @@ class AssociationFailed(InvalidSetup):
 class RadioCleanupError(InvalidSetup):
     """The radio restoration or the independent LAN route check failed."""
 
+    def __init__(self, *args: str, route_verified: bool = False) -> None:
+        super().__init__(*args)
+        self.route_verified: bool = route_verified
+
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     fields: dict[str, Any] = dict(pairs)
@@ -561,17 +565,19 @@ def _finish_radio(client: BenchClient, target: RadioTarget) -> None:
     elif client.radio_restored is None:
         problems.append(f"Unverified restoration after service error: {client.terminal_error}")
 
+    route_verified: bool = False
     try:
-        if _route(target.address) != target.route:
+        route_verified = _route(target.address) == target.route
+        if not route_verified:
             problems.append("Host LAN route changed during hotspot access")
     except InvalidSetup as route_error:
         route_error: InvalidSetup
         problems.append(str(route_error))
     if cancelled is not None:
         problems.insert(0, "Unverified restoration after an interrupted bench service exchange")
-        raise RadioCleanupError(". ".join(problems)) from cancelled
+        raise RadioCleanupError(". ".join(problems), route_verified=route_verified) from cancelled
     if problems:
-        raise RadioCleanupError(". ".join(problems))
+        raise RadioCleanupError(". ".join(problems), route_verified=route_verified)
 
 
 def _probe_interface_binding(adapter: str) -> None:
