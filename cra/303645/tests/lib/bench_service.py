@@ -71,11 +71,19 @@ class BenchClient:
     def _transfer(self) -> Iterator[None]:
         if self.terminal_error is not None:
             raise InvalidSetup("Bench service session already ended")
+        # Only a reply to this transfer can establish restoration. Unread evidence
+        # or a pending reply could otherwise be mistaken for a close acknowledgement.
+        self.radio_restored = None
         try:
             yield
+        except ScanInterrupted:
+            raise  # The service explicitly permits a fresh scan on this session.
+        except InvalidSetup as failure:
+            failure: InvalidSetup
+            self.terminal_error = failure
+            raise
         except KeyboardInterrupt as interrupt:
             interrupt: KeyboardInterrupt
-            # Replies have no request ID. A pending acknowledgement could be mistaken for close.
             self.terminal_error = interrupt
             self.radio_restored = None
             raise
@@ -98,17 +106,10 @@ class BenchClient:
                 return self._decode_reply(operation, reply)
             except OSError as error:
                 error: OSError
-                self.terminal_error = InvalidSetup(
+                raise InvalidSetup(
                     f"Bench service I/O failed during {operation} ({type(error).__name__}). "
                     "Check journalctl -u 'ruuvi-bench@*.service' for a timeout or restart."
-                )
-                raise self.terminal_error from error
-            except ScanInterrupted:
-                raise  # The service explicitly permits a fresh scan on this session.
-            except InvalidSetup as failure:
-                failure: InvalidSetup
-                self.terminal_error = failure
-                raise
+                ) from error
 
     def _decode_reply(self, operation: str, reply: bytes) -> Any:
         if not reply or len(reply) > 1024:
@@ -148,11 +149,11 @@ class BenchClient:
 
     def read_block(self, size: int, limit: int, *, single_record: bool = False) -> bytes:
         """Read a counted block. A DHCP capture must fit in one nonempty packet."""
-        minimum: int = 1 if single_record else 0
-        if type(size) is not int or not minimum <= size <= limit:
-            raise InvalidSetup("Invalid bench evidence size")
         data: bytearray = bytearray()
         with self._transfer():
+            minimum: int = 1 if single_record else 0
+            if type(size) is not int or not minimum <= size <= limit:
+                raise InvalidSetup("Invalid bench evidence size")
             try:
                 while len(data) < size:
                     # DHCP uses one record of up to 64 KiB. Assessments can send smaller chunks.

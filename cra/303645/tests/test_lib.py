@@ -1934,21 +1934,73 @@ class BenchServiceTests(unittest.TestCase):
         self.assertEqual(b"a" * 32768 + b"b", client.read_block(32769, 32769))
         self.assertTrue(client.receive("udp"))
         self.assertEqual(b"", client.read_block(0, 32))
-        size: int
-        for size in (True, -1, 33):
-            with self.assertRaises(InvalidSetup):
-                client.read_block(size, 32)
-        self.channel.recv.side_effect = [b"", b"abc", OSError()]
-        attempt: int
-        for attempt in range(3):
-            with self.subTest(attempt=attempt), self.assertRaises(InvalidSetup):
-                client.read_block(2, 32)
         self.channel.recv.side_effect = [b'{"ok":true}', OSError()]
         self.assertTrue(client.request("udp", ports="1" * 3050))
         with self.assertRaisesRegex(InvalidSetup, "oversized"):
             client.request("udp", ports="1" * 4096)
         with self.assertRaisesRegex(InvalidSetup, "during udp"):
             client.receive("udp")
+
+    def assert_evidence_session_ended(
+        self, client: bench_service.BenchClient, failure: InvalidSetup | KeyboardInterrupt,
+    ) -> None:
+        with self.assertRaisesRegex(InvalidSetup, "already ended"):
+            client.confirm("close")
+        with self.assertRaisesRegex(InvalidSetup, "already ended"):
+            client.receive("next")
+        with self.assertRaisesRegex(InvalidSetup, "already ended"):
+            client.read_block(1, 1)
+        self.channel.send.assert_not_called()
+        self.assertIs(client.terminal_error, failure)
+        self.assertIsNone(client.radio_restored)
+
+    def test_invalid_evidence_size_ends_session_before_reading(self) -> None:
+        size: int
+        single_record: bool
+        for size, single_record in ((True, False), (-1, False), (33, False), (0, True)):
+            with self.subTest(size=size, single_record=single_record):
+                client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+                client.radio_restored = True
+                self.channel.recv.side_effect = [b'{"ok":true}']
+                caught: unittest.case._AssertRaisesContext
+                with self.assertRaisesRegex(InvalidSetup, "evidence size") as caught:
+                    client.read_block(size, 32, single_record=single_record)
+                self.assert_evidence_session_ended(client, caught.exception)
+                self.channel.recv.assert_not_called()
+
+    def test_invalid_evidence_record_or_io_failure_ends_session(self) -> None:
+        record: bytes | OSError
+        single_record: bool
+        for record, single_record in ((b"", False), (b"abc", False), (b"a", True), (ConnectionResetError(), False)):
+            with self.subTest(record=record, single_record=single_record):
+                client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
+                client.radio_restored = True
+                self.channel.recv.reset_mock()
+                self.channel.recv.side_effect = [record, b'{"ok":true}']
+                caught: unittest.case._AssertRaisesContext
+                with self.assertRaises(InvalidSetup) as caught:
+                    client.read_block(2, 32, single_record=single_record)
+                if isinstance(record, OSError):
+                    self.assertIs(caught.exception.__cause__, record)
+                self.assert_evidence_session_ended(client, caught.exception)
+                self.channel.recv.assert_called_once_with(3)
+
+    def test_timeout_during_evidence_transfer_cannot_confirm_radio_cleanup(self) -> None:
+        # The remaining evidence bytes happen to look like a successful close reply.
+        pending: bytes = b'{"ok":true}'
+        timeout: socket.timeout = socket.timeout()
+        radio: bench_service.BenchRadio = self.assessment_visit(b"part", timeout, pending)
+        caught: unittest.case._AssertRaisesContext
+        with self.assertRaisesRegex(InvalidSetup, "transfer interrupted") as caught:
+            radio.client.read_block(4 + len(pending), 32)
+        self.assertIs(caught.exception.__cause__, timeout)
+        with self.assertRaisesRegex(bench_service.RadioCleanupError, "Unverified restoration.*transfer interrupted"):
+            self.reservations.close()
+        self.assertEqual(["hello", "assessment", "reserve", "take", "reference"],
+                         [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+        self.assertEqual(7, self.channel.recv.call_count)
+        self.assertEqual(2, self.routes.call_count)
+        self.bench.__exit__.assert_called_once()
 
     def test_large_dhcp_record_is_received_intact_without_reading_the_next_packet(self) -> None:
         size: int
@@ -1972,12 +2024,10 @@ class BenchServiceTests(unittest.TestCase):
     def test_interrupted_evidence_read_disables_further_transfers(self) -> None:
         client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
         self.channel.recv.side_effect = [b"part", KeyboardInterrupt(), b'{"ok":true}']
-        with self.assertRaises(KeyboardInterrupt):
+        caught: unittest.case._AssertRaisesContext
+        with self.assertRaises(KeyboardInterrupt) as caught:
             client.read_block(8, 8)
-        with self.assertRaisesRegex(InvalidSetup, "already ended"):
-            client.receive("close")
-        with self.assertRaisesRegex(InvalidSetup, "already ended"):
-            client.read_block(4, 8)
+        self.assert_evidence_session_ended(client, caught.exception)
         self.assertEqual(2, self.channel.recv.call_count)
 
     def test_block_transfer_rejects_a_missing_or_oversized_final_packet(self) -> None:
@@ -1986,10 +2036,12 @@ class BenchServiceTests(unittest.TestCase):
         for final in (b"", b"bc", TimeoutError("interrupted")):
             with self.subTest(final=final):
                 self.channel.recv.reset_mock()
-                self.channel.recv.side_effect = [first, final]
+                self.channel.recv.side_effect = [first, final, b'{"ok":true}']
                 client: bench_service.BenchClient = bench_service.BenchClient(self.channel)
-                with self.assertRaises(InvalidSetup):
+                caught: unittest.case._AssertRaisesContext
+                with self.assertRaises(InvalidSetup) as caught:
                     client.read_block(len(first) + 1, 65537)
+                self.assert_evidence_session_ended(client, caught.exception)
                 # One extra byte on each read makes oversized sequenced packets detectable.
                 self.assertEqual([mock.call(65537), mock.call(2)], self.channel.recv.call_args_list)
 
