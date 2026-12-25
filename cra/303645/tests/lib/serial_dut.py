@@ -30,6 +30,7 @@ UART_BAUD: int = 115200
 ESPTOOL_BAUD: int = 460800
 TOOL_VERSION_TIMEOUT: float = 10.0
 RESET_TIMEOUT_SECONDS: float = 20.0
+HARD_RESET_TIMEOUT_SECONDS: float = 2.0
 CONNECT_ATTEMPTS: int = 3
 MODULE_SOURCE: str = "Python module: esptool"
 
@@ -121,19 +122,55 @@ def _check_reset_timer() -> None:
 
 
 @contextmanager
-def _reset_deadline() -> Iterator[None]:
-    """Bound the ROM exchange without a worker that could keep driving a released port."""
+def _reset_deadline(deadline: float, phase: str) -> Iterator[None]:
+    """Arm a fresh one-shot alarm for this phase, capped by the absolute reset deadline."""
+    message: str = f"esptool reset timed out during {phase}"
+
     def expired(_signum: int, _frame: FrameType | None) -> None:
-        raise InvalidSetup(f"esptool reset timed out after {RESET_TIMEOUT_SECONDS:g} seconds")
+        raise InvalidSetup(message)
 
     previous: int | Callable[[int, FrameType | None], None] | None = signal.signal(signal.SIGALRM, expired)
     try:
-        signal.setitimer(signal.ITIMER_REAL, RESET_TIMEOUT_SECONDS)
+        remaining: float = deadline - time.monotonic()
+        if remaining <= 0:
+            # A zero interval would disable the alarm and leave the operation unbounded.
+            raise InvalidSetup(message)
+        signal.setitimer(signal.ITIMER_REAL, remaining)
         yield
+        if time.monotonic() >= deadline:
+            raise InvalidSetup(message)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         if previous is not None:
             signal.signal(signal.SIGALRM, previous)
+
+
+def _reset_rom(connection: SerialConnection, factory: RomFactory) -> None:
+    deadline: float = time.monotonic() + RESET_TIMEOUT_SECONDS
+    reserve: float = min(HARD_RESET_TIMEOUT_SECONDS, RESET_TIMEOUT_SECONDS / 2)
+    rom: Esp32Rom | None = None
+    exchange_complete: bool = False
+    try:
+        with _reset_deadline(deadline - reserve, "ROM exchange"):
+            rom = factory(connection, UART_BAUD)
+            rom.connect(mode="default_reset", attempts=CONNECT_ATTEMPTS)
+            mac: tuple[int, ...] = rom.read_mac()
+            if len(mac) != 6:
+                raise InvalidSetup("invalid ESP32 read_mac result")
+            print("MAC:", bytes(mac).hex(":"))
+        exchange_complete = True
+    finally:
+        if rom is not None:
+            # Even if the ROM alarm fired, try to leave the downloader within the original budget.
+            try:
+                with _reset_deadline(min(deadline, time.monotonic() + reserve), "hard_reset"):
+                    rom.hard_reset()
+            except (Exception, SystemExit, KeyboardInterrupt) as recovery_error:
+                recovery_error: BaseException
+                if exchange_complete:
+                    raise
+                # Keep the original exception (including Ctrl+C) and record the secondary failure.
+                print(f"Recovery failed: {type(recovery_error).__name__}: {recovery_error}", file=sys.stderr)
 
 
 def preflight_serial(
@@ -347,17 +384,8 @@ class SerialTransport:
         stdout: io.StringIO = io.StringIO()
         stderr: io.StringIO = io.StringIO()
         try:
-            with redirect_stdout(stdout), redirect_stderr(stderr), _reset_deadline():
-                rom: Esp32Rom = factory(connection, UART_BAUD)
-                try:
-                    rom.connect(mode="default_reset", attempts=CONNECT_ATTEMPTS)
-                    mac: tuple[int, ...] = rom.read_mac()
-                    if len(mac) != 6:
-                        raise InvalidSetup("invalid ESP32 read_mac result")
-                    print("MAC:", bytes(mac).hex(":"))
-                finally:
-                    # Also leave the downloader on a failed read. Boot output starts here.
-                    rom.hard_reset()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                _reset_rom(connection, factory)
         except (Exception, SystemExit, KeyboardInterrupt) as error:
             error: Exception | SystemExit | KeyboardInterrupt
             evidence.write("ESPTOOL RESET RESULT", SerialCommandResult(
