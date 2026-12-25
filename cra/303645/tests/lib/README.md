@@ -134,7 +134,11 @@ bodies. Store and share them with the same care as DUT credentials.
   `authenticate_interactive()` implement the gateway interactive authentication sequence and ECDH
   key derivation. Gateway ECDH public keys at the point at infinity are rejected with
   `GatewayProtocolError` before deriving shared key material.
-
+- `GatewayClient.derive_ecdh(request, response)` validates the Gateway public key and returns
+  the same `EcdhEvidence` used by interactive login. A setup hotspot can return the key without
+  a LAN login challenge or session cookie. The [uplink fixture](../uplink_bench.py) uses this
+  helper only after checking identity. It sends the encrypted provisioning body through the
+  same bound session. Keep the plaintext, derived key and shared secret out of setup evidence.
 - `build_encrypted_json(aes_key, payload, iv_generate=secrets.token_bytes)` returns an immutable
   `EncryptedJsonEnvelope` containing the exact UTF-8 plaintext and the Base64 `encrypted`, `iv`,
   and `hash` fields. It uses compact JSON, AES-256-CBC/PKCS7 and SHA-256 of the plaintext, matching
@@ -274,7 +278,8 @@ For permission errors, check the operator’s
   progress through the callback. `netscan.parse_progress_tail()` returns a `ScanProgress`
   for the latest complete record or `None` if it cannot be parsed. An incomplete final tag
   is ignored. Progress alone cannot establish coverage.
-- `ServiceNtpCapture(lan, link_mac, parse_port)` confirms readiness in `start(dut_ip, host_ip)`.
+- `ServiceNtpCapture(lan, link_mac, parse_port)` implements the `netscan.NtpCapture` protocol.
+  It confirms readiness in `start(dut_ip, host_ip)`.
   Wait for that confirmation before changing Gateway settings. `collect(25)` uses the supplied
   parser and returns a `netscan.NtpCaptureResult` with the source port, stdout and stderr.
   Call `stop()` in a `finally` block even if startup fails.
@@ -342,6 +347,12 @@ sessions after 15 minutes and limits each worker to 65 minutes.
   about service restoration. Only retry an `AssociationFailed` after exiting the context
   with verified cleanup. Restore any Gateway settings separately in the runner.
 
+The [shared uplink workflow](../README.md#shared-ethernet-and-wi-fi-tests) pins the adapter,
+LAN route and reference access point across setup visits. The service checks the reference
+during each full observation. A miss on one channel or an interrupted observation cannot
+establish closure. Require two consecutive completed full observations with the hotspot absent
+before returning to LAN measurements. A changed setup BSSID blocks further writes.
+
 ### LAN scan acquisition
 
 `lib.netscan` provides verdict-free network acquisition for full-range interface tests.
@@ -378,6 +389,18 @@ be finite, positive `int` or `float` values; booleans and other types raise `Sca
 opening a socket, as do non-finite or nonpositive values. Malformed non-ASCII DNS labels
 also raise `ScanError`. Socket creation and I/O failures become `ScanError`, and opened sockets
 are closed even on timeout or failure. Its socket factory is injectable.
+
+`duration_text(seconds)` formats elapsed time as `HH:MM:SS`. Use
+`scan_progress_text(label, status, elapsed)` with `parse_progress_tail()` to show a known phase
+and a local finish estimate when available. Missing progress and unrecognized phases have
+generic messages. Progress does not establish coverage.
+
+`WifiRecheckPolicy.remaining_counts(transport, pending, records)` summarizes completed
+Wi-Fi evidence without running external tools. It returns the unresolved count after each
+record, considers at most two rounds and stops at zero. Only definite observations reduce
+the count. The input records are unchanged. An empty tuple means there was no applicable
+record, including for Ethernet, empty inputs or a batch above the limit of 512.
+
 The library does not map findings to IXIT entries or decide a case verdict. Direct helper contracts
 are tested in `test_lib.py` without launching nmap or contacting the network.
 
@@ -642,7 +665,7 @@ committed.
 The GitHub Actions workflow [`../../../../.github/workflows/cra-python-tests.yml`](../../../../.github/workflows/cra-python-tests.yml)
 runs branch coverage and applies `coverage report --fail-under=95`. `coverage.py` exits with a
 nonzero status if total coverage is below 95%, so the workflow job and its required status check
-fail. The current dedicated library suite reports 97% total branch-aware coverage.
+fail.
 
 The threshold is a guardrail rather than a substitute for useful assertions. New tests should
 exercise behavior and failure handling rather than adding calls solely to execute lines.

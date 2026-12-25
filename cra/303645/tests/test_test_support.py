@@ -19,6 +19,7 @@ from lib.gateway import GatewayApi, GatewayCfgDesc, GatewayCfgLanAuthType, Gatew
 from lib.http_api import HttpAuthScheme, HttpHeader, HttpMethod, HttpStatus
 from lib.models import DutConfig
 from test_support.fake_gateway import DefaultAuthGateway, FakeGateway, FakeResponse, FakeSession
+from test_support.uplink_gateway import BenchGateway, BenchSession, SetupAdapter
 
 CONFIG: DutConfig = DutConfig("00:11:22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF", "gateway.local")
 
@@ -26,6 +27,43 @@ CONFIG: DutConfig = DutConfig("00:11:22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF", "g
 def login_body(config: DutConfig, challenge: str) -> dict[str, str]:
     ha1: str = hashlib.md5(f"Admin:Ruuvi Gateway:{config.gw_id}".encode()).hexdigest()
     return {"login": "Admin", "password": hashlib.sha256(f"{challenge}:{ha1}".encode()).hexdigest()}
+
+
+class UplinkFixtureTests(unittest.TestCase):
+    def test_setup_requires_scoped_session_and_reuses_only_matching_saved_profile(self) -> None:
+        gateway: BenchGateway = BenchGateway(CONFIG, ("scan_default",))
+        session: BenchSession = BenchSession(gateway)
+        url: str = "http://10.10.0.1/connect.json"
+        body: dict[str, str | None] = {"ssid": "Test:AP", "password": None}
+        session.trust_env = False
+        with self.assertRaisesRegex(AssertionError, "dedicated adapter"):
+            session.post(url, json=body, allow_redirects=False)
+        session.mount("http://", SetupAdapter("other0"))
+        with self.assertRaisesRegex(AssertionError, "dedicated adapter"):
+            session.post(url, json=body, allow_redirects=False)
+        session.mount("http://", SetupAdapter("test0"))
+        with self.assertRaisesRegex(AssertionError, "saved-profile"):
+            session.post(url, json=body, allow_redirects=False)
+        self.assertFalse(gateway.wifi)
+        gateway.fields["wifi_sta_config"] = {"ssid": "Test:AP"}
+        self.assertEqual(200, session.post(url, json=body, allow_redirects=False).status_code)
+        self.assertTrue(gateway.wifi)
+        self.assertEqual("192.0.2.12", gateway.status().json()["ip"])
+        self.assertIsNone(gateway.payload)
+
+    def test_lost_station_response_preserves_applied_change_for_recovery(self) -> None:
+        gateway: BenchGateway = BenchGateway(CONFIG, ("scan_default",))
+        gateway.fields["wifi_sta_config"] = {"ssid": "Test:AP"}
+        gateway.lost = "/connect.json"
+        session: BenchSession = BenchSession(gateway)
+        session.trust_env = False
+        session.mount("http://", SetupAdapter("test0"))
+        with self.assertRaises(requests.Timeout):
+            session.post("http://10.10.0.1/connect.json", json={"ssid": "Test:AP", "password": None},
+                         allow_redirects=False)
+        self.assertFalse(gateway.fields["use_eth"])
+        self.assertTrue(gateway.wifi)
+        self.assertEqual([("POST", "/connect.json")], gateway.hotspot_calls)
 
 
 class ResponseTestCase(unittest.TestCase):
