@@ -400,58 +400,80 @@ Imports are deferred until use, so importing the helper never touches a DUT.
 zero or multiple matches raise `InvalidSetup` listing the matches and all enumerated ports.
 The default enumerator uses `serial.tools.list_ports.comports()`.
 
-`SerialTransport` injects enumeration, serial opening, preflight, monotonic time, subprocess execution,
-and the Python executable. The legacy `sleep` argument is retained but no longer used.
-Its `preflight()` caches the tool selection and `discover()` exposes port discovery.
-`capture(port, evidence, duration=30.0, *, stop_when=None)` first invokes the preflight-selected tool with
-`--port <discovered-port> --baud 460800 --before default_reset --after hard_reset read_mac`.
-An imported package runs as `[sys.executable, "-m", "esptool", ...]`; a PATH tool runs by its resolved
-path, including ESP-IDF's `esptool.py`. The subprocess has a 20-second timeout and no shell.
-Evidence records the command before execution and `SerialCommandResult` (return code, stdout,
-stderr) afterward, including partial output on timeout. Execution failure prevents UART capture.
-This command enters the downloader to read the MAC, then hard-resets into the application; it
-does not flash, erase, or write partitions. Only after the tool exits successfully does capture
-open UART at `UART_BAUD = 115200` and read immediately, without an extra reset, sleep, or input flush.
-The optional `stop_when: Callable[[str], bool]` receives all decoded text accumulated after each
-read; returning true stops capture immediately, with no fixed wait afterward. Without a callback,
-capture reads until the duration expires. Callers choose the duration and completion predicate for
-their required observations. A predicate that parses lines should require complete lines so a
-partial serial chunk cannot truncate a value.
-The prepared bench must support esptool reset wiring. Both `capture()` and `observe()` require a
-finite, positive `int` or `float` duration; booleans and other types raise `InvalidSetup` before
-resetting or opening UART. Each read timeout is at most 250 ms and is capped to the remaining
-window. The raw captured text is recorded even after
-a partial read failure, and the port closes on success or failure. Exceptions propagate to the
-runner for ERROR classification. Banner interpretation and all compliance assertions stay in runners.
+`SerialTransport.preflight()` also checks that the selected tool exposes the Python
+`ESP32ROM` API and caches its constructor. The PATH fallback loads the selected standalone
+Python script (such as ESP-IDF 4.2.5's `esptool.py`) without invoking its CLI entry point.
+A launcher that only exposes a command cannot share a serial connection. If preflight
+reports this error, install the [project requirements](../requirements.txt) in the active
+interpreter. Run boot capture in the main thread on a POSIX host with `ITIMER_REAL` free.
+The transport uses that timer for the reset deadline and restores the previous alarm handler.
 
-`SerialTransport.reset(port, evidence)` exposes the same bounded esptool reset as a standalone
-operation for callers that need another observer, such as `tcpdump`, listening before reboot. It
-records the command and result without opening UART or capturing console output. Discover the
-single CH340 port and verify DUT identity before using it; its `read_mac` output is an ESP32 MAC,
-not `.env` `gw_mac`.
+#### Reset and capture
 
-The capture duration bounds UART reads, not the entire reset-and-capture operation. A successful
-esptool process is only an acquisition prerequisite: callers still need to validate the captured
-output against their required observations. Increasing the read window does not resolve a chip
-waiting for a download command. Keep reset and port handoff behavior covered by offline tests.
+Verify the task's identity and baseline requirements, use `discover()` to select the single
+CH340 and start any packet capture or other observers first. The bench must support
+esptool reset wiring. Call `capture(port, evidence, duration=30.0, *, stop_when=None)`
+for the entire operation.
 
-`SerialCommandResult(return_code, stdout, stderr)` is immutable. On launch/timeout errors the
-return code can be `None`; partial byte output is decoded with `backslashreplace`. The esptool
-command may report uploading a RAM stub, which is not a partition flash operation. Its `read_mac`
-output describes the ESP32 MAC; it must not replace the HTTP `gw_mac` identity gate, whose value
-comes from the nRF52 address in `gw_cfg_json_add_items_device_info()`.
+1. `open_serial(port, baud, timeout)` opens the UART once at 115200 baud. On Linux the port
+   is exclusive. During open the pySerial 3.5 control hooks clear DTR and RTS together
+   with one `TIOCMBIC`. Releasing DTR alone while RTS is active can briefly pull EN low.
+   Driver transitions at open remain possible. A control-line error or a reconnect attempt
+   aborts acquisition.
+2. The transport passes the open connection to esptool's `ESP32ROM`. It connects with
+   `default_reset` (up to three attempts), reads the ESP32 MAC and calls `hard_reset()`
+   to start the application. The 20-second reset budget reserves two seconds for
+   `hard_reset()`. ROM setup, connection and the MAC read share the first 18 seconds.
+   Once the ROM object exists, the transport also attempts to leave download mode after
+   an error, timeout or cancellation. It arms a fresh alarm for at most two seconds,
+   limited to the time left before the original deadline. If no time remains, it skips
+   the reset attempt and reports that recovery timed out.
+   It never flashes or erases a partition. The ESP32 MAC cannot replace the nRF52
+   `gw_mac` from the authenticated HTTP identity check.
+3. Read the same UART immediately after the hard reset. There is no reopen, additional
+   reset, sleep or receive-buffer flush. pySerial clears queued input during open, which
+   is why opening a new reader at this point could lose the first boot banner.
 
-`SerialTransport.observe(port, evidence, duration=30.0, *, stop_when=None)` opens UART immediately
-after a caller-controlled reset, reads for a finite duration or until `stop_when` accepts the
-cumulative text, records the raw console, and closes the port. `capture()` delegates to this method
-after resetting. Callers can use `observe()` while a separate packet capture remains active
-to correlate a task-defined startup marker with network traffic; the task owns the marker,
-capture deadline and interpretation.
+`ESPTOOL RESET TOOL` and `ESPTOOL RESET COMMAND` identify the source, API operations,
+port, baud rate and attempt limit before acquisition. `ESPTOOL RESET RESULT` records
+`SerialCommandResult(return_code, stdout, stderr)`. For the in-process API, zero means
+the reset sequence completed. A failure records `None`, partial output and the error.
+If recovery also fails, the log records both errors and the caller receives the original
+failure or cancellation. Check that the Gateway has resumed normal operation before retrying.
+The caller must still verify the required boot evidence. Treat missing or incomplete
+startup evidence as an acquisition error. Waiting longer cannot fix ROM download mode.
 
-`SerialTransport` returns captured text without interpreting banners or comparing versions.
-Runners implement the parsing and verdict rules defined by their task specifications. Direct
-early-stop, cumulative-buffer, deadline, callback-error, and port-cleanup tests belong in
-`test_lib.py`; observation parsing and comparison regressions belong in the paired runner tests.
+#### Standalone operations and read limits
+
+- `observe(port, evidence, duration=30.0, *, stop_when=None)` opens the port for passive
+  observation and issues no esptool reset.
+- `reset(port, evidence)` is a reset-only subprocess for callers that need no console.
+  It runs the selected PATH executable or `sys.executable -m esptool` with
+  `--port <port> --baud 460800 --before default_reset --after hard_reset read_mac`,
+  without a shell, with a 20-second timeout. Evidence includes the exact command, exit
+  code and output, including partial output on error. Use `capture()` whenever the boot
+  console matters.
+
+Both reading methods validate a finite positive numeric duration before opening the
+port or resetting. Each read is bounded by 250 ms and the remaining window.
+`stop_when` receives cumulative decoded text after each read. Check complete lines to
+avoid truncating a value split across chunks. A true result ends capture immediately.
+Without a predicate, reads continue until the deadline. The transport logs
+`RAW BOOT CONSOLE` even after a partial read failure and closes the port on every exit.
+Runners interpret banners, compare versions and decide verdicts.
+
+Enumeration, serial opening, tool preflight, the ROM loader (`rom_loader`), monotonic
+time, subprocess execution and the Python executable are injectable. The legacy `sleep`
+parameter remains unused. `PortInfo`, `SerialConnection` and `Esp32Rom` describe the
+interfaces. Direct tests in [test_lib.py](../test_lib.py) use fake ROM calls and private
+pseudo-terminals with mocked control lines to check reset order, the first boot bytes,
+timeouts, evidence and cleanup. Runner tests cover their own observations and verdicts.
+
+For a hardware check, follow the [UART validation procedure](../README.md#validating-uart-boot-capture).
+[validate_uart_boot_capture.py](../validate_uart_boot_capture.py) exercises the public
+`SerialTransport` methods, including interrupted capture and reacquisition. Its
+[offline tests](../test_validate_uart_boot_capture.py) drive the same transport with
+simulated ROM calls, USB discovery and serial reads.
 
 ### ESP32 flash access
 
@@ -500,11 +522,6 @@ CRC-valid sequence zero is accepted; subtracting one wraps as a 32-bit unsigned 
 selects `ota_1` in this two-slot layout. Sequence `UINT32_MAX` and INVALID/ABORTED states remain invalid.
 Equal valid sequences select the same OTA slot. No valid entry raises `InvalidSetup`. Direct parser and tool tests
 live in `test_lib.py`.
-
-`open_serial(port, baud, timeout)` initializes inactive DTR/RTS before opening.
-Both default port enumeration and serial opening accept an optional injected module importer.
-`PortInfo` and `SerialConnection` describe the narrow injectable port and serial interfaces.
-Direct helper tests are in `test_lib.py`; no live hardware is needed for library validation.
 
 ### HTTP inventory and errors
 

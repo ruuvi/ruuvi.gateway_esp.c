@@ -9,9 +9,11 @@ import http.client
 import io
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -2672,6 +2674,10 @@ class SerialDutTests(unittest.TestCase):
     def setUp(self) -> None:
         self.evidence: RecordingEvidence = RecordingEvidence()
         self.port: serial_dut.SerialPort = serial_dut.SerialPort("/dev/ttyUSB0", 0x1A86, 0x7523)
+        self.rom: mock.Mock = mock.Mock(spec=serial_dut.Esp32Rom)
+        self.rom.read_mac.return_value = (17, 34, 51, 68, 85, 102)
+        self.factory: mock.Mock = mock.Mock(return_value=self.rom)
+        self.loader: mock.Mock = mock.Mock(return_value=self.factory)
 
     def test_discovery_selects_only_one_matching_vid(self) -> None:
         other: serial_dut.SerialPort = serial_dut.SerialPort("/dev/ttyACM0", 0x1234, 0x9999)
@@ -2793,7 +2799,7 @@ class SerialDutTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidSetup, "produced no version"):
             serial_dut.preflight_serial(importer, finder, command)
 
-    def test_default_open_sets_inactive_lines_before_open(self) -> None:
+    def test_windows_open_sets_both_states_before_open(self) -> None:
         module: mock.Mock = mock.Mock()
         serial: mock.Mock = module.Serial.return_value
 
@@ -2804,50 +2810,106 @@ class SerialDutTests(unittest.TestCase):
 
         serial.open.side_effect = inspect_open
         importer: mock.Mock = mock.Mock(return_value=module)
-        self.assertIs(serial, serial_dut.open_serial("/dev/ttyUSB0", 115200, 0.25, importer))
+        with mock.patch.object(os, "name", "nt"):
+            self.assertIs(serial, serial_dut.open_serial("/dev/ttyUSB0", 115200, 0.25, importer))
         importer.assert_called_once_with("serial")
         module.Serial.assert_called_once_with(port=None, baudrate=115200, timeout=0.25)
         serial.open.assert_called_once_with()
+
+    def test_posix_open_releases_both_lines_once_and_preserves_explicit_control(self) -> None:
+        import fcntl
+        import termios
+
+        master: int
+        slave: int
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        ioctl: mock.Mock
+        with mock.patch.object(fcntl, "ioctl") as ioctl:
+            connection: serial_dut.SerialConnection = serial_dut.open_serial(os.ttyname(slave), 115200, 0.25)
+            self.addCleanup(connection.close)
+            self.assertFalse(connection.dtr or connection.rts)
+            mask: bytes = struct.pack("I", termios.TIOCM_DTR | termios.TIOCM_RTS)
+            ioctl.assert_called_once_with(mock.ANY, termios.TIOCMBIC, mask)
+            descriptor: int = ioctl.call_args.args[0]
+            ioctl.reset_mock()
+            connection.rts = True
+            connection.dtr = True
+            connection.rts = False
+            connection.dtr = False
+            self.assertEqual([
+                mock.call(descriptor, termios.TIOCMBIS, struct.pack("I", termios.TIOCM_RTS)),
+                mock.call(descriptor, termios.TIOCMBIS, struct.pack("I", termios.TIOCM_DTR)),
+                mock.call(descriptor, termios.TIOCMBIC, struct.pack("I", termios.TIOCM_RTS)),
+                mock.call(descriptor, termios.TIOCMBIC, struct.pack("I", termios.TIOCM_DTR)),
+            ], ioctl.call_args_list)
+            connection.close()
+            with self.assertRaisesRegex(InvalidSetup, "disconnected during reset"):
+                connection.open()
+
+    def test_unsupported_line_control_aborts_before_rom_connection(self) -> None:
+        import errno
+        import fcntl
+
+        master: int
+        slave: int
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
+            preflight_fn=lambda: serial_dut.SerialVersions("4.8.1", "3.5"), rom_loader=self.loader,
+        )
+        port: serial_dut.SerialPort = serial_dut.SerialPort(os.ttyname(slave), 0x1A86, 0x7523)
+        with mock.patch.object(fcntl, "ioctl", side_effect=OSError(errno.ENOTTY, "unsupported")), \
+                self.assertRaisesRegex(InvalidSetup, "CH340 DTR/RTS"):
+            transport.capture(port, self.evidence)
+        self.factory.assert_not_called()
 
     def test_reset_sequence_bounded_reads_raw_evidence_and_close(self) -> None:
         serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
         opener: mock.Mock = mock.Mock(return_value=serial)
         clock: mock.Mock = mock.Mock(side_effect=[0.0, 0.0, 0.3, 0.49, 0.5])
         sleep: mock.Mock = mock.Mock()
-        command: mock.Mock = mock.Mock(return_value=subprocess.CompletedProcess(
-            [], 0, stdout="MAC: 11:22:33:44:55:66\nHard resetting via RTS pin...\n", stderr="",
-        ))
+        command: mock.Mock = mock.Mock(side_effect=AssertionError("unexpected subprocess"))
         preflight: mock.Mock = mock.Mock(return_value=serial_dut.SerialVersions("4.8.1", "3.5"))
         order: mock.Mock = mock.Mock()
-        order.attach_mock(command, "command")
         order.attach_mock(opener, "open")
+        order.attach_mock(self.factory, "factory")
+        order.attach_mock(self.rom, "rom")
+        order.attach_mock(serial, "uart")
 
         def read(size: int) -> bytes:
             self.assertEqual(4096, size)
             self.assertGreater(serial.timeout, 0)
             self.assertLessEqual(serial.timeout, 0.25)
             self.assertIn(("ESPTOOL RESET RESULT", serial_dut.SerialCommandResult(
-                0, command.return_value.stdout, "",
+                0, "MAC: 11:22:33:44:55:66\n", "",
             )), self.evidence.entries)
             return b"boot\xff\r\n"
 
         serial.read.side_effect = read
         transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
             open_fn=opener, monotonic=clock, sleep=sleep, preflight_fn=preflight,
-            run_command=command, python_executable="/test/python",
+            run_command=command, rom_loader=self.loader,
         )
         self.assertEqual(serial_dut.SerialVersions("4.8.1", "3.5"), transport.preflight())
         result: str = transport.capture(self.port, self.evidence, duration=0.5)
-        expected_command: list[str] = [
-            "/test/python", "-m", "esptool", "--port", "/dev/ttyUSB0", "--baud", "460800", "--before",
-            "default_reset", "--after", "hard_reset", "read_mac",
-        ]
         self.assertEqual([
-            mock.call.command(expected_command, capture_output=True, text=True, timeout=20.0, check=False),
             mock.call.open("/dev/ttyUSB0", 115200, 0.25),
+            mock.call.factory(serial, 115200),
+            mock.call.rom.connect(mode="default_reset", attempts=3),
+            mock.call.rom.read_mac(),
+            mock.call.rom.hard_reset(),
+            mock.call.uart.read(4096), mock.call.uart.read(4096), mock.call.uart.read(4096),
+            mock.call.uart.close(),
         ], order.mock_calls)
         preflight.assert_called_once_with()
-        self.assertIn(("ESPTOOL RESET COMMAND", tuple(expected_command)), self.evidence.entries)
+        self.loader.assert_called_once_with(preflight.return_value)
+        self.assertIn(("ESPTOOL RESET COMMAND", {
+            "api": "ESP32ROM", "port": "/dev/ttyUSB0", "baud": 115200, "attempts": 3,
+            "sequence": ("default_reset", "read_mac", "hard_reset"),
+        }), self.evidence.entries)
         opener.assert_called_once_with("/dev/ttyUSB0", 115200, 0.25)
         sleep.assert_not_called()
         self.assertEqual("boot\\xff\r\n" * 3, result)
@@ -2856,6 +2918,30 @@ class SerialDutTests(unittest.TestCase):
         serial.close.assert_called_once_with()
         self.assertIn(("RAW BOOT CONSOLE", result), self.evidence.entries)
 
+    def test_first_boot_bytes_queued_by_reset_survive_until_read(self) -> None:
+        import fcntl
+        import termios
+
+        master: int
+        slave: int
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        port: serial_dut.SerialPort = serial_dut.SerialPort(os.ttyname(slave), 0x1A86, 0x7523)
+        banner: bytes = b"rst:0x1 (POWERON_RESET)\r\n"
+        transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
+            preflight_fn=lambda: serial_dut.SerialVersions("4.8.1", "3.5"), rom_loader=self.loader,
+        )
+        self.rom.hard_reset.side_effect = lambda: os.write(master, banner)
+        flush: mock.Mock
+        with mock.patch.object(fcntl, "ioctl"), mock.patch.object(termios, "tcflush", wraps=termios.tcflush) as flush:
+            text: str = transport.capture(port, self.evidence, duration=1.0, stop_when=lambda s: s.endswith("\n"))
+            # Only pySerial's initial open can clear the receive queue.
+            flush.assert_called_once_with(mock.ANY, termios.TCIFLUSH)
+        self.assertEqual(banner.decode(), text)
+        self.rom.hard_reset.assert_called_once_with()
+        self.assertFalse(self.factory.call_args.args[0].is_open)
+
     def test_public_reset_does_not_open_serial_capture(self) -> None:
         command: mock.Mock = mock.Mock(return_value=subprocess.CompletedProcess(
             [], 0, stdout="Hard resetting via RTS pin...\n", stderr="",
@@ -2863,14 +2949,20 @@ class SerialDutTests(unittest.TestCase):
         opener: mock.Mock = mock.Mock()
         transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
             open_fn=opener, preflight_fn=lambda: serial_dut.SerialVersions("4.8.1", "3.5"),
-            run_command=command,
+            run_command=command, python_executable="/test/python", rom_loader=self.loader,
         )
         transport.reset(self.port, self.evidence)
-        self.assertEqual("read_mac", command.call_args.args[0][-1])
+        expected_command: list[str] = [
+            "/test/python", "-m", "esptool", "--port", "/dev/ttyUSB0", "--baud", "460800", "--before",
+            "default_reset", "--after", "hard_reset", "read_mac",
+        ]
+        command.assert_called_once_with(expected_command, capture_output=True, text=True, timeout=20.0, check=False)
+        self.assertIn(("ESPTOOL RESET COMMAND", tuple(expected_command)), self.evidence.entries)
         self.assertIn(("ESPTOOL RESET RESULT", serial_dut.SerialCommandResult(
             0, "Hard resetting via RTS pin...\n", "",
         )), self.evidence.entries)
         opener.assert_not_called()
+        self.loader.assert_not_called()
 
     def test_observe_after_external_reset_reads_without_second_reset(self) -> None:
         serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
@@ -2900,7 +2992,7 @@ class SerialDutTests(unittest.TestCase):
         transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
             open_fn=mock.Mock(return_value=serial), monotonic=lambda: 0.0,
             preflight_fn=lambda: serial_dut.SerialVersions("4.8.1", "3.5"),
-            run_command=mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="reset", stderr="")),
+            rom_loader=self.loader,
         )
         self.assertEqual("first\nsecond\n", transport.capture(self.port, self.evidence, stop_when=stop))
         self.assertEqual([mock.call("first\nsec"), mock.call("first\nsecond\n")], stop.call_args_list)
@@ -2915,7 +3007,7 @@ class SerialDutTests(unittest.TestCase):
         transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
             open_fn=mock.Mock(return_value=serial), monotonic=mock.Mock(side_effect=[0.0, 0.0, 30.0]),
             preflight_fn=lambda: serial_dut.SerialVersions("4.8.1", "3.5"),
-            run_command=mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="reset", stderr="")),
+            rom_loader=self.loader,
         )
         self.assertEqual("partial", transport.capture(self.port, self.evidence, stop_when=stop))
         stop.assert_called_once_with("partial")
@@ -2928,23 +3020,252 @@ class SerialDutTests(unittest.TestCase):
         serial.close.assert_called_once_with()
         self.assertIn(("RAW BOOT CONSOLE", "partial"), self.evidence.entries)
 
-    def test_path_reset_and_read_failure_preserve_partial_log_and_close(self) -> None:
-        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
-        serial.read.side_effect = [b"partial", OSError("read failed")]
+    def test_path_reset_uses_resolved_executable(self) -> None:
         command: mock.Mock = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="reset", stderr=""))
         transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
-            open_fn=mock.Mock(return_value=serial), monotonic=lambda: 0.0,
+            open_fn=mock.Mock(),
             preflight_fn=lambda: serial_dut.SerialVersions("3.1-dev", "3.5", "/opt/esp idf/esptool.py"),
             run_command=command,
         )
-        with self.assertRaisesRegex(OSError, "read failed"):
-            transport.capture(self.port, self.evidence)
+        transport.reset(self.port, self.evidence)
         command.assert_called_once_with([
             "/opt/esp idf/esptool.py", "--port", "/dev/ttyUSB0", "--baud", "460800", "--before", "default_reset",
             "--after", "hard_reset", "read_mac",
         ], capture_output=True, text=True, timeout=20.0, check=False)
+
+    def test_path_capture_uses_standalone_rom_and_preserves_partial_log_on_read_failure(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        serial.read.side_effect = [b"partial", OSError("read failed")]
+        path: str = "/opt/esp idf/esptool.py"
+        transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
+            open_fn=mock.Mock(return_value=serial), monotonic=lambda: 0.0,
+            preflight_fn=lambda: serial_dut.SerialVersions("3.1-dev", "3.5", path),
+        )
+        load: mock.Mock
+        with mock.patch.object(serial_dut.runpy, "run_path", return_value={"ESP32ROM": self.factory}) as load, \
+                self.assertRaisesRegex(OSError, "read failed"):
+            transport.capture(self.port, self.evidence)
+        load.assert_called_once_with(path)
+        self.factory.assert_called_once_with(serial, 115200)
+        self.rom.hard_reset.assert_called_once_with()
         serial.close.assert_called_once_with()
         self.assertIn(("RAW BOOT CONSOLE", "partial"), self.evidence.entries)
+
+    def test_incompatible_path_tool_stops_before_opening_uart(self) -> None:
+        opener: mock.Mock = mock.Mock()
+        transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
+            open_fn=opener, preflight_fn=lambda: serial_dut.SerialVersions("3.1-dev", "3.5", "/opt/esptool"),
+        )
+        namespace: dict[str, None]
+        for namespace in ({}, {"ESP32ROM": None}):
+            with self.subTest(namespace=namespace), \
+                    mock.patch.object(serial_dut.runpy, "run_path", return_value=namespace), \
+                    self.assertRaisesRegex(InvalidSetup, "ESP32ROM"):
+                transport.capture(self.port, self.evidence)
+        opener.assert_not_called()
+
+    def test_capture_requires_available_timeout_before_open_even_after_preflight(self) -> None:
+        opener: mock.Mock = mock.Mock()
+        transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
+            open_fn=opener, rom_loader=self.loader, preflight_fn=lambda: serial_dut.SerialVersions("4.8.1", "3.5"),
+        )
+        with mock.patch.object(threading, "main_thread", return_value=mock.Mock()), \
+                self.assertRaisesRegex(InvalidSetup, "main thread"):
+            transport.preflight()
+        self.loader.assert_not_called()
+        transport.preflight()
+        arm: mock.Mock
+        with mock.patch.object(signal, "getitimer", return_value=(0.3, 0.0)), \
+                mock.patch.object(signal, "setitimer") as arm:
+            with self.assertRaisesRegex(InvalidSetup, "unused real-time"):
+                transport.capture(self.port, self.evidence)
+            arm.assert_not_called()
+        opener.assert_not_called()
+
+    def test_rom_errors_release_loader_and_close_without_accepting_console(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
+            open_fn=mock.Mock(return_value=serial), rom_loader=self.loader,
+            preflight_fn=lambda: serial_dut.SerialVersions("4.8.1", "3.5"),
+        )
+        stage: str
+        error: BaseException
+        for stage, error in (("connect", OSError("no loader")), ("read_mac", SystemExit(1)),
+                             ("hard_reset", OSError("lost USB")), ("read_mac", KeyboardInterrupt())):
+            with self.subTest(stage=stage, error=error):
+                serial.reset_mock()
+                rom: mock.Mock = mock.Mock(spec=serial_dut.Esp32Rom)
+                rom.read_mac.return_value = (17, 34, 51, 68, 85, 102)
+                self.factory.return_value = rom
+                getattr(rom, stage).side_effect = error
+                with self.assertRaises(KeyboardInterrupt if isinstance(error, KeyboardInterrupt) else InvalidSetup):
+                    transport.capture(self.port, self.evidence)
+                rom.hard_reset.assert_called_once_with()
+                serial.read.assert_not_called()
+                serial.close.assert_called_once_with()
+                self.assertEqual("ESPTOOL RESET RESULT", self.evidence.entries[-1][0])
+                result: serial_dut.SerialCommandResult = self.evidence.entries[-1][1]
+                self.assertIsNone(result.return_code)
+                self.assertIn(type(error).__name__, result.stderr)
+        self.factory.return_value = self.rom
+        self.rom.read_mac.return_value = (1, 2)
+        with self.assertRaisesRegex(InvalidSetup, "invalid ESP32 read_mac"):
+            transport.capture(self.port, self.evidence)
+        self.rom.hard_reset.assert_called_once_with()
+
+    def _capture_transport(self, serial: mock.Mock) -> serial_dut.SerialTransport:
+        return serial_dut.SerialTransport(
+            open_fn=mock.Mock(return_value=serial), rom_loader=self.loader,
+            preflight_fn=lambda: serial_dut.SerialVersions("4.8.1", "3.5"),
+        )
+
+    def test_rom_factory_failure_restores_timer_without_attempting_recovery(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
+        previous: int | Callable[..., None] | None = signal.getsignal(signal.SIGALRM)
+        self.factory.side_effect = OSError("ROM initialization failed")
+        with self.assertRaisesRegex(InvalidSetup, "ROM initialization failed"):
+            transport.capture(self.port, self.evidence)
+        self.rom.hard_reset.assert_not_called()
+        serial.read.assert_not_called()
+        serial.close.assert_called_once_with()
+        self.assertEqual((0.0, 0.0), signal.getitimer(signal.ITIMER_REAL))
+        self.assertIs(previous, signal.getsignal(signal.SIGALRM))
+        self.assertNotIn("Recovery failed", self.evidence.entries[-1][1].stderr)
+
+    def test_reset_timeout_keeps_partial_output_and_restores_timer(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
+        previous: int | Callable[..., None] | None = signal.getsignal(signal.SIGALRM)
+
+        def timeout() -> None:
+            print("reading")
+            print("diagnostic", file=sys.stderr)
+            signal.raise_signal(signal.SIGALRM)
+
+        self.rom.read_mac.side_effect = timeout
+        timer: mock.Mock
+        clock: mock.Mock
+        with mock.patch.object(serial_dut, "time") as clock, mock.patch.object(signal, "setitimer") as timer:
+            clock.monotonic.return_value = 100.0
+            with self.assertRaisesRegex(InvalidSetup, "timed out during ROM exchange"):
+                transport.capture(self.port, self.evidence)
+            self.assertEqual([
+                mock.call(signal.ITIMER_REAL, 18.0), mock.call(signal.ITIMER_REAL, 0),
+                mock.call(signal.ITIMER_REAL, 2.0), mock.call(signal.ITIMER_REAL, 0),
+            ], timer.call_args_list)
+        self.assertIs(previous, signal.getsignal(signal.SIGALRM))
+        self.rom.hard_reset.assert_called_once_with()
+        serial.close.assert_called_once_with()
+        serial.read.assert_not_called()
+        result: serial_dut.SerialCommandResult = self.evidence.entries[-1][1]
+        self.assertIn("reading", result.stdout)
+        self.assertIn("diagnostic", result.stderr)
+        self.assertIn("timed out", result.stderr)
+
+    def test_real_rom_alarm_still_interrupts_slow_recovery_and_closes_uart(self) -> None:
+        previous: int | Callable[..., None] | None = signal.getsignal(signal.SIGALRM)
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
+        events: list[str] = []
+
+        def stall(operation: str) -> None:
+            events.append(operation)
+            print(f"started {operation}")
+            # A finite fallback keeps this regression bounded even if the alarm is missing.
+            time.sleep(1.0)
+            events.append(f"finished {operation}")
+
+        stage: str
+        for stage in ("connect", "read_mac"):
+            with self.subTest(stage=stage), mock.patch.object(serial_dut, "RESET_TIMEOUT_SECONDS", 0.4):
+                events.clear()
+                serial.reset_mock()
+                rom: mock.Mock = mock.Mock(spec=serial_dut.Esp32Rom)
+                self.factory.return_value = rom
+                getattr(rom, stage).side_effect = lambda operation=stage, **_: stall(operation)
+                rom.hard_reset.side_effect = lambda: stall("recovery")
+                caught: unittest.case._AssertRaisesContext
+                with self.assertRaisesRegex(InvalidSetup, "timed out") as caught:
+                    transport.capture(self.port, self.evidence)
+                self.assertEqual([stage, "recovery"], events)
+                self.assertIn("ROM exchange", str(caught.exception.__cause__))
+                rom.hard_reset.assert_called_once_with()
+                serial.read.assert_not_called()
+                serial.close.assert_called_once_with()
+                self.assertEqual((0.0, 0.0), signal.getitimer(signal.ITIMER_REAL))
+                self.assertIs(previous, signal.getsignal(signal.SIGALRM))
+                result: serial_dut.SerialCommandResult = self.evidence.entries[-1][1]
+                self.assertIsNone(result.return_code)
+                self.assertIn(f"started {stage}", result.stdout)
+                self.assertIn("started recovery", result.stdout)
+                self.assertIn("timed out during ROM exchange", result.stderr)
+                self.assertIn("timed out during hard_reset", result.stderr)
+
+    def test_failed_recovery_preserves_original_error_or_cancellation(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
+        self.rom.hard_reset.side_effect = OSError("cannot release RTS")
+        self.rom.read_mac.side_effect = OSError("read failed")
+        caught: unittest.case._AssertRaisesContext
+        with self.assertRaisesRegex(InvalidSetup, "read failed") as caught:
+            transport.capture(self.port, self.evidence)
+        self.assertIs(self.rom.read_mac.side_effect, caught.exception.__cause__)
+        result: serial_dut.SerialCommandResult = self.evidence.entries[-1][1]
+        self.assertIn("read failed", result.stderr)
+        self.assertIn("cannot release RTS", result.stderr)
+
+        self.rom.read_mac.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            transport.capture(self.port, self.evidence)
+        self.assertEqual(2, self.rom.hard_reset.call_count)
+        self.assertEqual(2, serial.close.call_count)
+        serial.read.assert_not_called()
+
+    def test_late_rom_return_caps_or_skips_recovery_at_the_original_deadline(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
+        clock: mock.Mock = mock.Mock()
+        elapsed: float
+
+        def late_mac() -> tuple[int, ...]:
+            # Model delayed signal delivery or a tool that returns after swallowing the first alarm.
+            clock.monotonic.return_value = elapsed
+            return 17, 34, 51, 68, 85, 102
+
+        self.rom.read_mac.side_effect = late_mac
+        timer: mock.Mock
+        for elapsed in (19.75, 20.0):
+            with self.subTest(elapsed=elapsed), mock.patch.object(serial_dut, "time", clock), \
+                    mock.patch.object(signal, "setitimer") as timer:
+                serial.reset_mock()
+                self.rom.hard_reset.reset_mock()
+                clock.monotonic.return_value = 0.0
+                with self.assertRaisesRegex(InvalidSetup, "timed out during ROM exchange"):
+                    transport.capture(self.port, self.evidence)
+                if elapsed < 20.0:
+                    self.rom.hard_reset.assert_called_once_with()
+                    self.assertIn(mock.call(signal.ITIMER_REAL, 0.25), timer.call_args_list)
+                else:
+                    self.rom.hard_reset.assert_not_called()
+                    self.assertIn("timed out during hard_reset", self.evidence.entries[-1][1].stderr)
+                serial.read.assert_not_called()
+                serial.close.assert_called_once_with()
+
+    def test_slow_hard_reset_after_successful_mac_read_is_not_retried(self) -> None:
+        serial: mock.Mock = mock.Mock(spec=serial_dut.SerialConnection)
+        transport: serial_dut.SerialTransport = self._capture_transport(serial)
+        self.rom.hard_reset.side_effect = lambda: time.sleep(1.0)
+        with mock.patch.object(serial_dut, "HARD_RESET_TIMEOUT_SECONDS", 0.1), \
+                self.assertRaisesRegex(InvalidSetup, "timed out during hard_reset"):
+            transport.capture(self.port, self.evidence)
+        self.rom.hard_reset.assert_called_once_with()
+        serial.close.assert_called_once_with()
+        serial.read.assert_not_called()
+        result: serial_dut.SerialCommandResult = self.evidence.entries[-1][1]
+        self.assertIn("MAC: 11:22:33:44:55:66", result.stdout)
+        self.assertIsNone(result.return_code)
+        self.assertEqual((0.0, 0.0), signal.getitimer(signal.ITIMER_REAL))
 
     def test_reset_errors_prevent_open_and_preserve_command_output(self) -> None:
         error: Exception
@@ -2965,14 +3286,14 @@ class SerialDutTests(unittest.TestCase):
             context: unittest.case._AssertRaisesContext
             with self.subTest(error=error):
                 with self.assertRaisesRegex(InvalidSetup, "read_mac/reset failed") as context:
-                    transport.capture(self.port, self.evidence)
+                    transport.reset(self.port, self.evidence)
                 self.assertIs(error, context.exception.__cause__)
                 self.assertIn(("ESPTOOL RESET RESULT", expected), self.evidence.entries)
                 opener.assert_not_called()
         command.side_effect = None
         command.return_value = subprocess.CompletedProcess([], 2, stdout="download mode", stderr="connection failed")
         with self.assertRaisesRegex(InvalidSetup, "exited with status 2"):
-            transport.capture(self.port, self.evidence)
+            transport.reset(self.port, self.evidence)
         self.assertIn(("ESPTOOL RESET RESULT", serial_dut.SerialCommandResult(
             2, "download mode", "connection failed",
         )), self.evidence.entries)
@@ -3006,7 +3327,7 @@ class SerialDutTests(unittest.TestCase):
         opener: mock.Mock = mock.Mock(side_effect=OSError("port busy"))
         command: mock.Mock = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="reset", stderr=""))
         transport: serial_dut.SerialTransport = serial_dut.SerialTransport(
-            open_fn=opener, run_command=command,
+            open_fn=opener, run_command=command, rom_loader=self.loader,
             preflight_fn=lambda: serial_dut.SerialVersions("4.8.1", "3.5"),
         )
         with self.assertRaisesRegex(OSError, "port busy"):
