@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import io
 import math
+import os
+import runpy
 import shutil
+import signal
+import struct
 import subprocess
 import sys
+import threading
 import time
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from importlib import import_module
-from types import ModuleType
-from typing import Callable, Iterable, Protocol
+from types import FrameType, ModuleType
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Protocol
 
 from .errors import InvalidSetup
+
+if TYPE_CHECKING:
+    from serial.serialposix import Serial
 from .evidence import EvidenceLog
 
 CH340_VID: int = 0x1A86
@@ -20,6 +30,8 @@ UART_BAUD: int = 115200
 ESPTOOL_BAUD: int = 460800
 TOOL_VERSION_TIMEOUT: float = 10.0
 RESET_TIMEOUT_SECONDS: float = 20.0
+CONNECT_ATTEMPTS: int = 3
+MODULE_SOURCE: str = "Python module: esptool"
 
 
 @dataclass(frozen=True)
@@ -33,7 +45,7 @@ class SerialPort:
 class SerialVersions:
     esptool: str
     pyserial: str
-    esptool_source: str = "Python module: esptool"
+    esptool_source: str = MODULE_SOURCE
 
 
 @dataclass(frozen=True)
@@ -72,13 +84,65 @@ class SerialConnection(Protocol):
     def close(self) -> None: ...
 
 
+class Esp32Rom(Protocol):
+    def connect(self, mode: str, attempts: int) -> None: ...
+    def read_mac(self) -> tuple[int, ...]: ...
+    def hard_reset(self) -> None: ...
+
+
+RomFactory = Callable[[SerialConnection, int], Esp32Rom]
+
+
+def _load_rom(versions: SerialVersions) -> RomFactory:
+    """Use the selected tool's Python API so it can share the open CH340 handle."""
+    source: str = versions.esptool_source
+    try:
+        factory: RomFactory
+        if source == MODULE_SOURCE:
+            factory = import_module("esptool").ESP32ROM
+        else:
+            # ESP-IDF 4.2.5 ships a standalone Python file. Do not run its CLI.
+            factory = runpy.run_path(source)["ESP32ROM"]
+    except (AttributeError, ImportError, KeyError, OSError, SyntaxError, SystemExit, ValueError) as error:
+        error: AttributeError | ImportError | KeyError | OSError | SyntaxError | SystemExit | ValueError
+        raise InvalidSetup(
+            f"Cannot load ESP32ROM from {source} for UART capture. Install requirements.txt in this interpreter."
+        ) from error
+    if not callable(factory):
+        raise InvalidSetup(f"ESP32ROM is unavailable in {source}")
+    return factory
+
+
+def _check_reset_timer() -> None:
+    if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
+        raise InvalidSetup("bounded UART boot capture requires the main thread on a POSIX host")
+    if signal.getitimer(signal.ITIMER_REAL)[0] or signal.getsignal(signal.SIGALRM) is None:
+        raise InvalidSetup("esptool reset requires an unused real-time interval timer")
+
+
+@contextmanager
+def _reset_deadline() -> Iterator[None]:
+    """Bound the ROM exchange without a worker that could keep driving a released port."""
+    def expired(_signum: int, _frame: FrameType | None) -> None:
+        raise InvalidSetup(f"esptool reset timed out after {RESET_TIMEOUT_SECONDS:g} seconds")
+
+    previous: int | Callable[[int, FrameType | None], None] | None = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, RESET_TIMEOUT_SECONDS)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if previous is not None:
+            signal.signal(signal.SIGALRM, previous)
+
+
 def preflight_serial(
     importer: Callable[[str], ModuleType] = import_module,
     find_executable: Callable[[str], str | None] = shutil.which,
     run_command: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> SerialVersions:
     """Check an imported esptool or a PATH executable without accessing hardware."""
-    source: str = "Python module: esptool"
+    source: str = MODULE_SOURCE
     version: str
     try:
         esptool: ModuleType = importer("esptool")
@@ -137,9 +201,50 @@ def open_serial(
     port: str, baud: int, timeout: float,
     importer: Callable[[str], ModuleType] = import_module,
 ) -> SerialConnection:
-    serial: ModuleType = importer("serial")
-    # Configure inactive control lines before opening; do not enter the ROM downloader.
-    connection: SerialConnection = serial.Serial(port=None, baudrate=baud, timeout=timeout)
+    module: ModuleType = importer("serial")
+    if os.name == "posix":
+        import fcntl
+        import termios
+
+        posix_serial: type[Serial] = module.Serial
+
+        class GatewaySerial(posix_serial, SerialConnection):
+            _opened_once: bool = False
+
+            def open(self) -> None:
+                # esptool can retry an I/O failure by closing and reopening the port.
+                if self._opened_once:
+                    raise InvalidSetup("CH340 disconnected during reset. Cannot resume this boot capture.")
+                super().open()
+                self._opened_once = True
+
+            def _set_lines(self, lines: int, active: bool) -> None:
+                if self.fd is None:
+                    raise InvalidSetup("CH340 serial descriptor unavailable")
+                request: int = termios.TIOCMBIS if active else termios.TIOCMBIC
+                try:
+                    fcntl.ioctl(self.fd, request, struct.pack("I", lines))
+                except OSError as error:
+                    error: OSError
+                    # pySerial and esptool can otherwise ignore ENOTTY or EINVAL.
+                    raise InvalidSetup("cannot set CH340 DTR/RTS control lines") from error
+
+            # pySerial 3.5 invokes these hooks in order before setting is_open.
+            # Clearing DTR first while RTS is asserted can briefly pull EN low.
+            def _update_dtr_state(self) -> None:
+                if self.is_open:
+                    self._set_lines(termios.TIOCM_DTR, self.dtr)
+                else:
+                    self._set_lines(termios.TIOCM_DTR | termios.TIOCM_RTS, False)
+
+            def _update_rts_state(self) -> None:
+                if self.is_open:
+                    self._set_lines(termios.TIOCM_RTS, self.rts)
+
+        connection: SerialConnection = GatewaySerial(port=None, baudrate=baud, timeout=timeout, exclusive=True)
+    else:
+        # Windows applies both inactive states in one SetCommState call.
+        connection = module.Serial(port=None, baudrate=baud, timeout=timeout)
     connection.dtr = False
     connection.rts = False
     connection.port = port
@@ -158,6 +263,7 @@ class SerialTransport:
         *,
         run_command: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         python_executable: str = sys.executable,
+        rom_loader: Callable[[SerialVersions], RomFactory] = _load_rom,
     ) -> None:
         self.enumerate_fn: Callable[[], Iterable[PortInfo]] = enumerate_fn
         self.open_fn: Callable[[str, int, float], SerialConnection] = open_fn
@@ -166,10 +272,14 @@ class SerialTransport:
         self.sleep: Callable[[float], None] = sleep
         self.run_command: Callable[..., subprocess.CompletedProcess[str]] = run_command
         self.python_executable: str = python_executable
+        self.rom_loader: Callable[[SerialVersions], RomFactory] = rom_loader
+        self._rom_factory: RomFactory | None = None
         self._versions: SerialVersions | None = None
 
     def preflight(self) -> SerialVersions:
+        _check_reset_timer()
         versions: SerialVersions = self.preflight_fn()
+        self._rom_factory = self.rom_loader(versions)
         self._versions = versions
         return versions
 
@@ -178,10 +288,10 @@ class SerialTransport:
 
     def reset(self, port: SerialPort, evidence: EvidenceLog) -> None:
         """Reset the ESP32 through esptool without opening a UART capture."""
-        versions: SerialVersions = self._versions if self._versions is not None else self.preflight()
+        versions: SerialVersions = self._versions if self._versions is not None else self.preflight_fn()
         prefix: tuple[str, ...] = (
             (self.python_executable, "-m", "esptool")
-            if versions.esptool_source == "Python module: esptool"
+            if versions.esptool_source == MODULE_SOURCE
             else (versions.esptool_source,)
         )
         command: tuple[str, ...] = prefix + (
@@ -212,28 +322,73 @@ class SerialTransport:
         self, port: SerialPort, evidence: EvidenceLog, duration: float = 30.0,
         *, stop_when: Callable[[str], bool] | None = None,
     ) -> str:
-        """Reset, then observe the boot console."""
-        if (isinstance(duration, bool) or not isinstance(duration, (int, float))
-                or not math.isfinite(duration) or duration <= 0):
-            raise InvalidSetup("serial capture duration must be finite and positive")
-        self.reset(port, evidence)
-        return self.observe(port, evidence, duration, stop_when=stop_when)
+        """Open once, reset via esptool, then read the same UART without flushing it."""
+        self._validate_duration(duration)
+        if self._versions is None:
+            self.preflight()
+        else:
+            _check_reset_timer()
+        assert self._rom_factory is not None
+        evidence.write("ESPTOOL RESET TOOL", self._versions)
+        evidence.write("ESPTOOL RESET COMMAND", {
+            "api": "ESP32ROM", "port": port.device, "baud": UART_BAUD, "attempts": CONNECT_ATTEMPTS,
+            "sequence": ("default_reset", "read_mac", "hard_reset"),
+        })
+        with closing(self.open_fn(port.device, UART_BAUD, min(0.25, duration))) as connection:
+            result: SerialCommandResult = self._reset_for_capture(connection, self._rom_factory, evidence)
+            deadline: float = self.monotonic() + duration
+            evidence.write("ESPTOOL RESET RESULT", result)
+            return self._read_console(connection, evidence, deadline, stop_when)
+
+    @staticmethod
+    def _reset_for_capture(
+        connection: SerialConnection, factory: RomFactory, evidence: EvidenceLog,
+    ) -> SerialCommandResult:
+        stdout: io.StringIO = io.StringIO()
+        stderr: io.StringIO = io.StringIO()
+        try:
+            with redirect_stdout(stdout), redirect_stderr(stderr), _reset_deadline():
+                rom: Esp32Rom = factory(connection, UART_BAUD)
+                try:
+                    rom.connect(mode="default_reset", attempts=CONNECT_ATTEMPTS)
+                    mac: tuple[int, ...] = rom.read_mac()
+                    if len(mac) != 6:
+                        raise InvalidSetup("invalid ESP32 read_mac result")
+                    print("MAC:", bytes(mac).hex(":"))
+                finally:
+                    # Also leave the downloader on a failed read. Boot output starts here.
+                    rom.hard_reset()
+        except (Exception, SystemExit, KeyboardInterrupt) as error:
+            error: Exception | SystemExit | KeyboardInterrupt
+            evidence.write("ESPTOOL RESET RESULT", SerialCommandResult(
+                None, stdout.getvalue(), stderr.getvalue() + f"{type(error).__name__}: {error}",
+            ))
+            if isinstance(error, KeyboardInterrupt):
+                raise
+            raise InvalidSetup(f"esptool read_mac/reset failed: {error}") from error
+        return SerialCommandResult(0, stdout.getvalue(), stderr.getvalue())
 
     def observe(
         self, port: SerialPort, evidence: EvidenceLog, duration: float = 30.0,
         *, stop_when: Callable[[str], bool] | None = None,
     ) -> str:
-        """Observe UART after a caller-controlled reset without resetting again."""
+        """Observe without resetting. Use capture() when the first boot bytes matter."""
+        self._validate_duration(duration)
+        with closing(self.open_fn(port.device, UART_BAUD, min(0.25, duration))) as connection:
+            return self._read_console(connection, evidence, self.monotonic() + duration, stop_when)
+
+    @staticmethod
+    def _validate_duration(duration: float) -> None:
         if (isinstance(duration, bool) or not isinstance(duration, (int, float))
                 or not math.isfinite(duration) or duration <= 0):
             raise InvalidSetup("serial capture duration must be finite and positive")
-        # esptool owns the serial port until its hard_reset and process exit complete.
-        connection: SerialConnection = self.open_fn(port.device, UART_BAUD, min(0.25, duration))
+
+    def _read_console(
+        self, connection: SerialConnection, evidence: EvidenceLog, deadline: float,
+        stop_when: Callable[[str], bool] | None,
+    ) -> str:
         chunks: list[bytes] = []
         try:
-            # Read immediately: no additional reset, sleep, or input-buffer flush that
-            # could discard the application's startup line after esptool exits.
-            deadline: float = self.monotonic() + duration
             while True:
                 remaining: float = deadline - self.monotonic()
                 if remaining <= 0:
@@ -243,8 +398,5 @@ class SerialTransport:
                 if stop_when is not None and stop_when(b"".join(chunks).decode("utf-8", errors="backslashreplace")):
                     break
         finally:
-            try:
-                evidence.write("RAW BOOT CONSOLE", b"".join(chunks).decode("utf-8", errors="backslashreplace"))
-            finally:
-                connection.close()
+            evidence.write("RAW BOOT CONSOLE", b"".join(chunks).decode("utf-8", errors="backslashreplace"))
         return b"".join(chunks).decode("utf-8", errors="backslashreplace")
