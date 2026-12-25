@@ -248,7 +248,7 @@ class Baseline(NamedTuple):
     defaults: list
 
 
-def snapshot(cfg: Config) -> Baseline:
+def snapshot(cfg: Config | radio.RadioConfig) -> Baseline:
     require(not assessment.MONITOR_PATH.exists(), "wpsmon0 already exists")
     require(radio.adapter_exists(cfg.adapter), "saved wifi_adapter is absent. Reconnect the dedicated USB adapter")
     radio.station_frequencies(cfg.adapter)
@@ -256,7 +256,7 @@ def snapshot(cfg: Config) -> Baseline:
     return Baseline(socket.if_nametoindex(cfg.adapter), station.link_up(), station.check_station(), station.routing())
 
 
-def check_restoration(cfg: Config, baseline: Baseline) -> None:
+def check_restoration(cfg: Config | radio.RadioConfig, baseline: Baseline) -> None:
     # EOF and SIGTERM can precede service cleanup. Never repair the host from the validator.
     deadline = time.monotonic() + 60
     while True:
