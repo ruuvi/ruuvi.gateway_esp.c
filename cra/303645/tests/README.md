@@ -355,6 +355,14 @@ and `ip`. Run it as the normal operator. The service checks that the dedicated a
 supports monitor mode when pinning the reference access point. Uplink switching itself
 does not start a monitor or require local capture tools.
 
+Use a dedicated Gateway with remote configuration disabled and the default MQTT data
+format, topic prefix and client ID. The shared preflight checks these fields on Ethernet
+before reserving the adapter or prompting for CONFIGURE. Closing setup can reset omitted
+`mqtt_data_format`, `mqtt_prefix` and `mqtt_client_id` values. With `remote_cfg_use` enabled,
+the firmware waits 60 seconds to close setup, longer than the 55-second observation window.
+If preflight rejects the settings, use a suitable bench Gateway. The fixture leaves the
+existing settings untouched.
+
 1. Connect a dedicated Gateway to Ethernet and keep the cable attached. Close other setup
    sessions. The host needs an independent wired LAN route and the disconnected USB adapter
    selected during service installation.
@@ -371,6 +379,12 @@ does not start a monitor or require local capture tools.
    Gateway against the private `baseline.json`, the USB adapter, NetworkManager and LAN routes.
    Keep the evidence directory and logs private.
 
+If recording evidence fails after association, the fixture skips the planned switch and
+rechecks the Gateway identity and configuration using read-only requests. It attempts
+Ethernet recovery only when both match the authenticated baseline. A mismatch blocks
+setup writes and requires manual verification. Even a successful recovery leaves the
+run in error if evidence is incomplete.
+
 ### Validate the uplink bench
 
 Use [validate_uplink_bench.py](validate_uplink_bench.py) to exercise the shared handoff
@@ -379,8 +393,8 @@ before running a CRA assessment. **Both modes use real hardware.** Run from
 Follow the [shared Ethernet and Wi-Fi setup](#shared-ethernet-and-wi-fi-tests) above.
 Use an initialized, dedicated Gateway with default LAN authentication and a stable
 Ethernet DHCP lease. Both Gateway addresses must be on the host's directly connected
-wired LAN. Keep the setup hotspot closed at the start. The validator checks the
-authentication, MQTT and scan fields that a partial configuration save could change.
+wired LAN. Keep the setup hotspot closed at the start. The validator also checks the
+authentication and scan fields against the generated defaults.
 
 By default the validator reads `.env` and the saved adapter from this checkout. To reuse
 the same bench from another worktree, pass `--settings-from "$SETTINGS"` in both commands.
@@ -419,8 +433,10 @@ the switch passed. If interrupted or unsuccessful, follow the recovery instructi
 above before retrying. The validator exits with 0 on success and 2 on error or cancellation.
 
 Keep the printed `logs/uplink-*/` directory private. The summary log records progress,
-HTTP methods, status codes and the overall verdict. The `radio-*/` subdirectory holds
-the configuration and identity snapshots, including `baseline.json` after preflight.
+HTTP methods, status codes and the overall verdict. If validation and cleanup both
+fail, the console and summary report the initiating problem before the individual
+restoration errors. The `radio-*/` subdirectory holds the configuration and identity
+snapshots, including `baseline.json` after preflight.
 
 ### Validate the CRA bench client
 

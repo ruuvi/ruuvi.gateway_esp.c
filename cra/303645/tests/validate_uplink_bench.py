@@ -20,13 +20,13 @@ from lib.evidence import EvidenceLog
 from lib.gateway import GatewayCfgDesc, GatewayCfgLanAuthType, GatewayClient, InteractiveAuthResult
 from lib.http_api import GatewayApi, HttpMethod, HttpStatus
 from lib.models import DutConfig, ProgressReporter
-from uplink_bench import RecoveryEvidence, UplinkBench, same_public_value, verify_transport
+from uplink_bench import RecoveryEvidence, UnsafeBaseline, UplinkBench, same_public_value, verify_transport
 from validate_bench_service_client import ValidationError, check_connection, station_verifier
 
 HERE: Path = Path(__file__).resolve().parent
-# Partial configuration saves can reapply the firmware's MQTT and scanning defaults.
+# UplinkBench checks the shared MQTT and remote configuration requirements.
 DEFAULTS: tuple[str, ...] = AUTHENTICATION_DEFAULT_FIELDS + (
-    GatewayCfgDesc.MQTT_DATA_FORMAT, "scan_default", "scan_coded_phy", "scan_1mbit_phy", "scan_2mbit_phy",
+    "scan_default", "scan_coded_phy", "scan_1mbit_phy", "scan_2mbit_phy",
     "scan_channel_37", "scan_channel_38", "scan_channel_39",
 )
 
@@ -86,12 +86,10 @@ class UplinkValidator(UplinkBench):
         # Network and configuration exceptions can contain settings or response data.
         if isinstance(error, (KeyboardInterrupt, EOFError)):
             return "Operator cancelled or input closed"
-        return str(error) if isinstance(error, ValidationError) else type(error).__name__
+        return str(error) if isinstance(error, (ValidationError, UnsafeBaseline)) else type(error).__name__
 
     def safe_defaults(self) -> None:
         defaults: dict[str, Any] = default_config_values(DEFAULTS)
-        mac: str = self.config.gw_mac.upper()
-        defaults.update({GatewayCfgDesc.MQTT_PREFIX: f"ruuvi/{mac}/", GatewayCfgDesc.MQTT_CLIENT_ID: mac})
         field: str
         value: Any
         for field, value in defaults.items():
@@ -211,13 +209,19 @@ class UplinkValidator(UplinkBench):
             cleanup.callback(self.final_check, "Original LAN route", verify_route)
             cleanup.callback(self.final_check, "Host station restoration", verify_host)
             cleanup.callback(self.final_check, "Radio release", self.radio.release)
-            self.discover(target.address, source, self.safe_defaults)
-            if self.live:
-                self.cycle(prompt)
-            else:
-                self.radio.verify_closed()
-                self.ethernet(target.address, self.baseline)
-                self.report("PASS  Reference AP, closed setup hotspot, released radio and unchanged Ethernet")
+            try:
+                self.discover(target.address, source, self.safe_defaults)
+                if self.live:
+                    self.cycle(prompt)
+                else:
+                    self.radio.verify_closed()
+                    self.ethernet(target.address, self.baseline)
+                    self.report("PASS  Reference AP, closed setup hotspot, released radio and unchanged Ethernet")
+            except (Exception, KeyboardInterrupt) as error:
+                error: BaseException
+                # A failing ExitStack callback can replace the initiating exception.
+                self._report_failure(error)
+                raise
         self.report("PASS  Host station, routes and fresh service connection")
 
 

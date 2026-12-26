@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterator
 import requests
 
 from lib.bench_service import SETUP_IP, SETUP_NETWORK
+from lib.config import default_config_values
 from lib.errors import GatewayConnectionError, InvalidSetup
 from lib.evidence import EvidenceLog, utc_now
 from lib.gateway import EncryptedJsonEnvelope, GatewayApi, GatewayCfgDesc, GatewayClient, InteractiveChallengeRequest
@@ -43,6 +44,10 @@ def same_public_value(actual: Any, expected: Any) -> bool:
     return actual == expected
 
 
+class UnsafeBaseline(InvalidSetup):
+    """Operator-safe explanation of a setting that prevents automatic hotspot closure."""
+
+
 class RecoveryEvidence(EvidenceLog):
     """Abort ordinary acquisition on reporting errors and let recovery continue."""
 
@@ -50,13 +55,19 @@ class RecoveryEvidence(EvidenceLog):
         self.log: EvidenceLog = log
         super().__init__(log.path, log._stream, log.started_at)
         self.recovering: bool = False
-        self.failed: bool = False
+        self.failure: Exception | None = None
+
+    @property
+    def failed(self) -> bool:
+        return self.failure is not None
 
     def attempt(self, operation: Callable[[], None]) -> None:
         try:
             operation()
-        except Exception:  # Reporting failures are re-raised until recovery begins.
-            self.failed = True
+        except Exception as error:  # Reporting failures are re-raised until recovery begins.
+            error: Exception
+            if self.failure is None:
+                self.failure = error
             if not self.recovering:
                 raise
 
@@ -161,6 +172,23 @@ class UplinkBench(ABC):
     def scan(self, transport: str, address: str, expected: dict[str, Any]) -> bool:
         """Run the unit's LAN assessment and return whether the workflow can proceed."""
 
+    def check_setup_baseline(self) -> None:
+        # A setup save without use_eth reapplies these MQTT defaults. A remote
+        # configuration also selects the 60 s timer, beyond the 55 s closure window.
+        if self.baseline.get(GatewayCfgDesc.REMOTE_CFG_USE) is not False:
+            raise UnsafeBaseline("Automatic hotspot closure requires remote_cfg_use to be false")
+        gateway_mac: str = self.config.gw_mac.upper()
+        defaults: dict[str, Any] = default_config_values((GatewayCfgDesc.MQTT_DATA_FORMAT,))
+        defaults.update({
+            GatewayCfgDesc.MQTT_PREFIX: f"ruuvi/{gateway_mac}/",
+            GatewayCfgDesc.MQTT_CLIENT_ID: gateway_mac,
+        })
+        field: str
+        value: Any
+        for field, value in defaults.items():
+            if not same_public_value(self.baseline.get(field), value):
+                raise UnsafeBaseline(f"Missing or non-default {field}. Closing setup could reset MQTT settings")
+
     def discover(self, address: str, local_ip: Callable[[str], str], validate: Callable[[], None]) -> None:
         if not self.config.wifi_ssid or not sys.stdin.isatty():
             raise InvalidSetup("Set wifi_ssid and use an interactive terminal for the CONFIGURE prompts")
@@ -180,6 +208,7 @@ class UplinkBench(ABC):
                 or not isinstance(self.baseline.get("fw_ver"), str) or not self.baseline["fw_ver"]
                 or type(self.baseline.get("eth_dhcp")) is not bool):
             raise InvalidSetup("Missing firmware version or Ethernet configuration")
+        self.check_setup_baseline()
         validate()
         self.save("baseline.json", self.baseline)
         self.report(f"Radio evidence directory: {self.directory}")
@@ -207,7 +236,7 @@ class UplinkBench(ABC):
                 time.sleep(1)
         raise InvalidSetup("Missing hotspot response")
 
-    def verify_identity(self, name: str) -> None:
+    def verify_identity(self) -> dict[str, Any]:
         info: dict[str, Any] = self.request(HttpMethod.GET, GatewayApi.INFO)
         if (str(info.get("DEVICE_ID")).lower() != self.config.gw_id.lower()
                 or str(info.get("DEVICE_ADDR")).lower() != self.config.gw_mac.lower()
@@ -223,7 +252,7 @@ class UplinkBench(ABC):
         self.station = station
         self.radio.station = station
         self.radio.ethernet = ethernet
-        self.save(name, info)
+        return info
 
     def configure(self, reason: str, *, uncertain: bool = False) -> None:
         self.radio.release()
@@ -252,7 +281,7 @@ class UplinkBench(ABC):
         try:
             self.radio.join(prefer_last_channel=recovering)
             try:
-                self.verify_identity(identity_file)
+                self.save(identity_file, self.verify_identity())
             except GatewayConnectionError:
                 if not recovering:
                     raise
@@ -260,7 +289,7 @@ class UplinkBench(ABC):
                 # Drop the stale lease and check all channels before asking for CONFIGURE.
                 self.report("The gateway stopped responding after DHCP. Searching again for the setup hotspot.")
                 self.radio.join(stop_if_closed=True)
-                self.verify_identity(identity_file)
+                self.save(identity_file, self.verify_identity())
         except (HotspotUnavailable, GatewayConnectionError) as error:
             error: HotspotUnavailable | GatewayConnectionError
             if not recovering:
@@ -274,7 +303,7 @@ class UplinkBench(ABC):
                 self.report(f"Could not rejoin the setup hotspot for Ethernet recovery. {error}")
             self.configure("reopen setup for Ethernet recovery", uncertain=not closed)
             self.radio.join()
-            self.verify_identity(identity_file)
+            self.save(identity_file, self.verify_identity())
 
     def wait_connected(self, ssid: str | None) -> str:
         deadline: float = time.monotonic() + 40
@@ -335,7 +364,7 @@ class UplinkBench(ABC):
             self.reconnect(recovering=True)
         else:
             try:
-                self.verify_identity("recovery-info.json")
+                self.save("recovery-info.json", self.verify_identity())
             except GatewayConnectionError:
                 self.reconnect(recovering=True)
         self.request(HttpMethod.DELETE, GatewayApi.CONNECT)
@@ -362,6 +391,33 @@ class UplinkBench(ABC):
         self.report(f"Verified authenticated Ethernet recovery at {address}.")
         return address
 
+    def _verify_setup(self, snapshot: str | None) -> None:
+        info: dict[str, Any] = self.verify_identity()
+        if snapshot is not None:
+            self.save(snapshot, info)
+        if not same_public_value(self.request(HttpMethod.GET, GatewayApi.CONFIG), self.baseline):
+            raise InvalidSetup("Hotspot configuration differs from the authenticated baseline")
+
+    def _enter_setup(self, snapshot: str) -> Exception | None:
+        """Return a reporting failure only after proving it is safe to restore Ethernet."""
+        try:
+            self.radio.join()
+            self._verify_setup(snapshot)
+        except Exception as error:
+            error: Exception
+            if not self.radio.lease or self.log.failure is not error:
+                raise
+            # Association alone can suspend Ethernet. Repeat only the read-only
+            # checks with best-effort logging. A mismatch must still block all writes.
+            self.log.recovering = True
+            try:
+                self.log.exception(error)  # noqa: TRY401 - EvidenceLog needs the original exception.
+                self._verify_setup(None)
+            finally:
+                self.log.recovering = False
+            return error
+        return None
+
     @contextmanager
     def setup(self, *, wifi: bool) -> Iterator[None]:
         if wifi and not self.baseline[GatewayCfgDesc.WIFI_STA_CONFIG][GatewayCfgDesc.SSID]:
@@ -370,10 +426,7 @@ class UplinkBench(ABC):
         self.configure("connect to lab Wi-Fi" if wifi else "open the setup hotspot")
         self.results["Ethernet recovery"] = "ERROR"
         try:
-            self.radio.join()
-            self.verify_identity("wifi-info.json" if wifi else "dut-info.json")
-            if not same_public_value(self.request(HttpMethod.GET, GatewayApi.CONFIG), self.baseline):
-                raise InvalidSetup("Hotspot configuration differs from the authenticated baseline")
+            failure: Exception | None = self._enter_setup("wifi-info.json" if wifi else "dut-info.json")
         except (Exception, KeyboardInterrupt):
             if not self.radio.association_attempted:
                 self.results["Ethernet recovery"] = "NOT RUN"
@@ -381,11 +434,13 @@ class UplinkBench(ABC):
                                  "Check Ethernet and wait for the gateway setup hotspot to close before retrying.")
                 raise
             # Associating alone can suspend Ethernet. Never write to an unidentified hotspot.
-            self.recovery = ("USER ACTION REQUIRED: Setup identity unverified. Check Ethernet on the intended "
-                             "gateway and close its configuration hotspot before retrying.")
+            self.recovery = ("USER ACTION REQUIRED: Setup identity or configuration unverified. Check Ethernet "
+                             "on the intended gateway and close its configuration hotspot before retrying.")
             raise
         safe_to_restore: bool = True
         try:
+            if failure is not None:
+                raise failure
             yield
         except IdentityMismatch:
             safe_to_restore = False
