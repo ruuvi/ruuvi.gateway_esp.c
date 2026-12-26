@@ -45,6 +45,10 @@ class AssociationFailed(InvalidSetup):
     """The service restored the station after a failed join. Check the LAN route before retrying."""
 
 
+class AdapterChanged(InvalidSetup):
+    """The original station is missing or has been replaced."""
+
+
 class RadioCleanupError(InvalidSetup):
     """The radio restoration or the independent LAN route check failed."""
 
@@ -393,6 +397,17 @@ class Route:
     table: str | int = "main"
 
 
+def _adapter_index(adapter: str) -> int:
+    try:
+        index: int = socket.if_nametoindex(adapter)
+    except (AttributeError, OSError) as error:
+        error: AttributeError | OSError
+        raise AdapterChanged("Cannot verify the dedicated USB adapter") from error
+    if index <= 0:
+        raise AdapterChanged("Invalid USB adapter interface index")
+    return index
+
+
 @dataclass(frozen=True)
 class RadioTarget:
     """The station and verified LAN path to retain across independent reservations."""
@@ -400,6 +415,11 @@ class RadioTarget:
     adapter: str
     address: str
     route: Route
+    ifindex: int
+
+    def check_adapter(self) -> None:
+        if _adapter_index(self.adapter) != self.ifindex:
+            raise AdapterChanged("USB adapter changed between radio reservations")
 
 
 def _lan_address(hostname: str) -> str:
@@ -459,10 +479,14 @@ def radio_target(settings: Path, config: DutConfig, *, previous: RadioTarget | N
     route: Route = _route(address)
     if route.interface == adapter:
         raise InvalidSetup("Hotspot requires an independent LAN route to the Gateway and HTTP fixture")
-    current: RadioTarget = RadioTarget(adapter, address, route)
-    if previous is not None and current != previous:
-        raise InvalidSetup("USB adapter or LAN route changed between radio reservations")
-    return current
+    if previous is None:
+        return RadioTarget(adapter, address, route, _adapter_index(adapter))
+    if adapter != previous.adapter:
+        raise AdapterChanged("Configured USB adapter changed between radio reservations")
+    previous.check_adapter()
+    if route != previous.route:
+        raise InvalidSetup("LAN route changed between radio reservations")
+    return previous
 
 
 class _HotspotAdapter(HTTPAdapter):
@@ -613,6 +637,8 @@ def open_radio(
             if reserved != adapter:
                 raise InvalidSetup("Unexpected reserved Wi-Fi adapter")
             _probe_interface_binding(adapter)
+            # The worker has now pinned its station. It must still be the one from preflight.
+            current.check_adapter()
             client.confirm("take")
             if reference and client.request("reference", bssid=reference[0], frequency=reference[1]) is not True:
                 raise InvalidSetup("Bench service rejected the reference AP")

@@ -20,7 +20,7 @@ from typing import Any, Callable, Iterator
 
 import requests
 
-from lib.bench_service import SETUP_IP, SETUP_NETWORK
+from lib.bench_service import SETUP_IP, SETUP_NETWORK, AdapterChanged
 from lib.config import default_config_values
 from lib.errors import GatewayConnectionError, InvalidSetup
 from lib.evidence import EvidenceLog, utc_now
@@ -28,6 +28,8 @@ from lib.gateway import EncryptedJsonEnvelope, GatewayApi, GatewayCfgDesc, Gatew
 from lib.http_api import HttpHeader, HttpMethod, HttpStatus
 from lib.models import DutConfig, ProgressReporter
 from uplink_radio import SETTINGS, HotspotClosed, HotspotUnavailable, IdentityMismatch, ServiceStation, Station, mac
+
+STATIC_ETH_FIELDS: tuple[str, ...] = ("eth_static_ip", "eth_netmask", "eth_gw", "eth_dns1", "eth_dns2")
 
 
 def same_public_value(actual: Any, expected: Any) -> bool:
@@ -173,12 +175,16 @@ class UplinkBench(ABC):
         """Run the unit's LAN assessment and return whether the workflow can proceed."""
 
     def check_setup_baseline(self) -> None:
-        # A setup save without use_eth reapplies these MQTT defaults. A remote
-        # configuration also selects the 60 s timer, beyond the 55 s closure window.
+        # The remote configuration timer leaves too little time for two full scans.
         if self.baseline.get(GatewayCfgDesc.REMOTE_CFG_USE) is not False:
             raise UnsafeBaseline("Automatic hotspot closure requires remote_cfg_use to be false")
         gateway_mac: str = self.config.gw_mac.upper()
-        defaults: dict[str, Any] = default_config_values((GatewayCfgDesc.MQTT_DATA_FORMAT,))
+        # Setup saves reapply MQTT defaults. Restoring DHCP also resets the
+        # Ethernet profile and the firmware ignores any supplied static values.
+        fields: tuple[str, ...] = (GatewayCfgDesc.MQTT_DATA_FORMAT,)
+        if self.baseline["eth_dhcp"]:
+            fields += STATIC_ETH_FIELDS
+        defaults: dict[str, Any] = default_config_values(fields)
         defaults.update({
             GatewayCfgDesc.MQTT_PREFIX: f"ruuvi/{gateway_mac}/",
             GatewayCfgDesc.MQTT_CLIENT_ID: gateway_mac,
@@ -187,6 +193,8 @@ class UplinkBench(ABC):
         value: Any
         for field, value in defaults.items():
             if not same_public_value(self.baseline.get(field), value):
+                if field in STATIC_ETH_FIELDS:
+                    raise UnsafeBaseline(f"Missing or non-default {field}. Restoring DHCP would reset Ethernet settings")
                 raise UnsafeBaseline(f"Missing or non-default {field}. Closing setup could reset MQTT settings")
 
     def discover(self, address: str, local_ip: Callable[[str], str], validate: Callable[[], None]) -> None:
@@ -376,7 +384,7 @@ class UplinkBench(ABC):
         if current.get(GatewayCfgDesc.USE_ETH) is False:
             fields: tuple[str, ...] = ("use_eth", "eth_dhcp")
             if not self.baseline["eth_dhcp"]:
-                fields += ("eth_static_ip", "eth_netmask", "eth_gw", "eth_dns1", "eth_dns2")
+                fields += STATIC_ETH_FIELDS
             self.request(HttpMethod.POST, GatewayApi.CONFIG, {k: self.baseline[k] for k in fields})
         self.request(HttpMethod.POST, GatewayApi.CONNECT, {"ssid": None, "password": None})
         address: str = self.wait_connected(None)
@@ -442,7 +450,7 @@ class UplinkBench(ABC):
             if failure is not None:
                 raise failure
             yield
-        except IdentityMismatch:
+        except (IdentityMismatch, AdapterChanged):
             safe_to_restore = False
             self.recovery = "Setup identity changed. Check the intended Gateway and restore Ethernet manually."
             raise
@@ -486,6 +494,8 @@ class UplinkBench(ABC):
                 completed = self.run_wifi()
         except (Exception, KeyboardInterrupt) as error:  # noqa: BLE001 - Log runner failures before cleanup.
             error: Exception | KeyboardInterrupt
+            if isinstance(error, AdapterChanged):
+                self.radio.cleanup_failed = True
             self._report_failure(error)
         finally:
             try:

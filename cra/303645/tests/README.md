@@ -359,13 +359,18 @@ Use a dedicated Gateway with remote configuration disabled and the default MQTT 
 format, topic prefix and client ID. The shared preflight checks these fields on Ethernet
 before reserving the adapter or prompting for CONFIGURE. Closing setup can reset omitted
 `mqtt_data_format`, `mqtt_prefix` and `mqtt_client_id` values. With `remote_cfg_use` enabled,
-the firmware waits 60 seconds to close setup, longer than the 55-second observation window.
-If preflight rejects the settings, use a suitable bench Gateway. The fixture leaves the
-existing settings untouched.
+the firmware waits 60 seconds to close setup, leaving too little time for two full scans.
+
+For Ethernet DHCP, the saved static address, netmask, gateway and both DNS fields must
+be present and match the firmware defaults (currently empty). Restoring DHCP clears
+these fields even if the recovery request supplies them. Preflight rejects an unsafe
+baseline before switching. The shared fixture can restore an active static Ethernet
+profile, while the standalone validator requires DHCP.
 
 1. Connect a dedicated Gateway to Ethernet and keep the cable attached. Close other setup
    sessions. The host needs an independent wired LAN route and the disconnected USB adapter
-   selected during service installation.
+   selected during service installation. Keep that adapter connected throughout the run.
+   A different Linux interface index stops the run even if the adapter name is unchanged.
 2. Set `wifi_ssid` to the exact name of the 2.4 GHz lab network. Select the reference access
    point when prompted. A saved station profile must already match that network. For an empty
    profile, set `wifi_password` and confirm that it is acceptable to save the lab credentials
@@ -378,6 +383,11 @@ existing settings untouched.
    measurements fail. If either is unverified, stop before the next run. Check the intended
    Gateway against the private `baseline.json`, the USB adapter, NetworkManager and LAN routes.
    Keep the evidence directory and logs private.
+
+After the station is reserved, the fixture allows 85 seconds to confirm hotspot closure.
+This covers the five-second timer, a scan that may still see the hotspot, two full
+scans of up to 25 seconds each and time between scans. Both consecutive scans must see
+the reference AP and find the setup hotspot absent. An interrupted scan resets the count.
 
 If recording evidence fails after association, the fixture skips the planned switch and
 rechecks the Gateway identity and configuration using read-only requests. It attempts
