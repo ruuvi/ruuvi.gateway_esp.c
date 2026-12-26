@@ -47,7 +47,7 @@ def same_public_value(actual: Any, expected: Any) -> bool:
 
 
 class UnsafeBaseline(InvalidSetup):
-    """Operator-safe explanation of a setting that prevents automatic hotspot closure."""
+    """Operator-safe explanation of a configuration that prevents setup or recovery."""
 
 
 class RecoveryEvidence(EvidenceLog):
@@ -142,6 +142,7 @@ class UplinkBench(ABC):
         self.directory: Path = Path(tempfile.mkdtemp(prefix=prefix, dir=log.path.parent)).resolve()
         self.radio: ServiceStation = ServiceStation(config, self.directory, log, report, settings=settings)
         self.baseline: dict[str, Any] = {}
+        self._wifi_requested: bool = False
         self.ethernet_address: str = ""
         self.station: str | None = None
         self.recovery: str | None = None
@@ -331,6 +332,7 @@ class UplinkBench(ABC):
     def start_wifi(self) -> None:
         if self.baseline[GatewayCfgDesc.WIFI_STA_CONFIG][GatewayCfgDesc.SSID]:
             # Reuse an existing matching station profile without replacing its password.
+            self._wifi_requested = True
             self.request(HttpMethod.POST, GatewayApi.CONNECT, {"ssid": self.config.wifi_ssid, "password": None})
             return
         if not self.config.wifi_ssid or not self.config.wifi_password:
@@ -345,6 +347,7 @@ class UplinkBench(ABC):
                 key, {"ssid": self.config.wifi_ssid, "password": self.config.wifi_password},
             )
             # Only the wire envelope belongs in evidence. Never log its plaintext or the setup key.
+            self._wifi_requested = True
             response = self.hotspot.request(exchange.session, HttpMethod.POST, GatewayApi.CONNECT,
                                             headers={HttpHeader.RUUVI_ECDH_ENCRYPTED: "true"},
                                             json_body=envelope.json_body())
@@ -362,6 +365,20 @@ class UplinkBench(ABC):
         self.request(HttpMethod.POST, GatewayApi.CONFIG, {})
         self.radio.verify_closed()
 
+    def _recovery_config(self, *, allow_wifi: bool) -> dict[str, Any]:
+        try:
+            current: dict[str, Any] = self.request(HttpMethod.GET, GatewayApi.CONFIG)
+        except GatewayConnectionError:
+            self.reconnect(recovering=True)
+            current = self.request(HttpMethod.GET, GatewayApi.CONFIG)
+        # A lost reply leaves two possible outcomes. The switch may have applied
+        # even though the caller never received confirmation.
+        if same_public_value(current, self.baseline):
+            return current
+        if allow_wifi and same_public_value(current, self.wifi_config(ethernet=False)):
+            return current
+        raise UnsafeBaseline("Unexpected Gateway configuration during Ethernet recovery")
+
     def restore(self, *, wifi: bool) -> str:
         if self.radio.cleanup_failed:
             raise InvalidSetup("Host radio restoration is unverified")
@@ -375,13 +392,13 @@ class UplinkBench(ABC):
                 self.save("recovery-info.json", self.verify_identity())
             except GatewayConnectionError:
                 self.reconnect(recovering=True)
+        # Disconnect affects the current uplink. Check again afterwards because
+        # restoring DHCP can erase changes that the final comparison would miss.
+        allow_wifi: bool = wifi and self._wifi_requested
+        self._recovery_config(allow_wifi=allow_wifi)
         self.request(HttpMethod.DELETE, GatewayApi.CONNECT)
-        try:
-            current: dict[str, Any] = self.request(HttpMethod.GET, GatewayApi.CONFIG)
-        except GatewayConnectionError:
-            self.reconnect(recovering=True)
-            current = self.request(HttpMethod.GET, GatewayApi.CONFIG)
-        if current.get(GatewayCfgDesc.USE_ETH) is False:
+        current: dict[str, Any] = self._recovery_config(allow_wifi=allow_wifi)
+        if current[GatewayCfgDesc.USE_ETH] is False:
             fields: tuple[str, ...] = ("use_eth", "eth_dhcp")
             if not self.baseline["eth_dhcp"]:
                 fields += STATIC_ETH_FIELDS
@@ -391,7 +408,7 @@ class UplinkBench(ABC):
         restored: dict[str, Any] = self.request(HttpMethod.GET, GatewayApi.CONFIG)
         self.save("restored.json" if wifi else "after-setup.json", restored)
         if not same_public_value(restored, self.baseline):
-            if not wifi or not same_public_value(restored, self.wifi_config(ethernet=True)):
+            if not allow_wifi or not same_public_value(restored, self.wifi_config(ethernet=True)):
                 raise InvalidSetup("Unexpected public configuration change after Ethernet restoration")
             self.report("The lab station profile remains saved. All other public fields match the Ethernet baseline.")
         self.close_hotspot()
@@ -428,6 +445,7 @@ class UplinkBench(ABC):
 
     @contextmanager
     def setup(self, *, wifi: bool) -> Iterator[None]:
+        self._wifi_requested = False
         if wifi and not self.baseline[GatewayCfgDesc.WIFI_STA_CONFIG][GatewayCfgDesc.SSID]:
             self.report("This step saves the lab Wi-Fi credentials on the gateway. "
                         "Cancel before pressing CONFIGURE if the profile must remain empty.")
@@ -475,8 +493,8 @@ class UplinkBench(ABC):
             self.results["Ethernet recovery"] = "PASS"
         except (Exception, KeyboardInterrupt):
             self.recovery = (self.recovery or "") + (
-                " USER ACTION REQUIRED: Ethernet recovery unverified. Open the verified gateway's "
-                "setup hotspot, select Ethernet and compare with baseline.json."
+                " USER ACTION REQUIRED: Ethernet recovery unverified. Compare the intended Gateway's settings "
+                "with baseline.json and preserve unexpected changes before restoring Ethernet manually."
             )
             raise
         finally:
