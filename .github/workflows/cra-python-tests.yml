@@ -20,7 +20,7 @@ on:
       - "integration_tests/test_configure_assessment.py"
       - "integration_tests/test_validate_bench_service.py"
   pull_request:
-    branches: [ '*' ]
+    branches: [ '*', 'task/**' ]
     paths: *test-paths
   workflow_dispatch:
 
@@ -60,6 +60,9 @@ jobs:
 
       - name: Run offline UART boot capture validation tests
         run: .venv/bin/python -m unittest --verbose test_validate_uart_boot_capture
+
+      - name: Run offline CRA uplink validation tests
+        run: .venv/bin/python -m unittest --verbose test_validate_uplink_bench
 
       - name: Run automated test implementation tests
         run: .venv/bin/python -m unittest discover --verbose --start-directory . --pattern "test_test_*.py"
