@@ -9,7 +9,7 @@ import unittest
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest import mock
 
 import requests
@@ -17,11 +17,12 @@ import requests
 import uplink_bench as uplink
 import uplink_radio as station
 from lib.bench_service import AssociationFailed, RadioCleanupError, RadioTarget, Route, ScanInterrupted
-from lib.errors import InvalidSetup
+from lib.errors import GatewayConnectionError, InvalidSetup
 from lib.evidence import EvidenceLog, utc_now
 from lib.gateway import GatewayApi, GatewayClient, InteractiveAuthResult
 from lib.http_api import HttpMethod
 from lib.models import DutConfig, ProgressReporter
+from test_support.fake_gateway import FakeResponse
 from test_support.uplink_gateway import BenchGateway, BenchSession, SetupAdapter
 
 CONFIG: DutConfig = DutConfig("00:11:22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF", "gateway.local",
@@ -332,11 +333,120 @@ class UplinkTests(unittest.TestCase):
         self.assertTrue(self.bench.measure_uplinks(), self.bench.messages)
         self.check_restored()
 
+    def test_changed_dhcp_dns_during_wifi_is_preserved_before_disconnect(self) -> None:
+        def change_dns() -> bool:
+            self.gateway.fields["eth_dns1"] = "192.0.2.77"
+            return True
+
+        self.bench.on_wifi.side_effect = change_dns
+        self.assertFalse(self.run_bench())
+        self.assertEqual("192.0.2.77", self.gateway.fields["eth_dns1"])
+        self.assertTrue(self.gateway.wifi)
+        self.assertEqual([("POST", "/ruuvi.json"), ("GET", "/info.json"), ("GET", "/ruuvi.json")],
+                         self.gateway.hotspot_calls[-3:])
+        self.assertNotIn(("DELETE", "/connect.json"), self.gateway.hotspot_calls)
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+        self.assertIn("manually", self.bench.recovery or "")
+
+    def test_opening_setup_does_not_authorize_an_unrequested_wifi_switch(self) -> None:
+        self.discover()
+        initial: dict[str, Any] = self.gateway.fields.copy()
+        wifi: bool
+        for wifi in (False, True):
+            with self.subTest(wifi=wifi):
+                self.gateway.fields = initial.copy()
+                self.gateway.hotspot_calls.clear()
+                with self.bench.radio.dedicated(), self.assertRaisesRegex(InvalidSetup, "configuration"), \
+                        self.bench.setup(wifi=wifi):
+                    self.gateway.fields.update({"use_eth": False, "wifi_sta_config": {"ssid": CONFIG.wifi_ssid}})
+                self.assertEqual([("GET", "/info.json"), ("GET", "/ruuvi.json")] * 2, self.gateway.hotspot_calls)
+                self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+                self.assertIn("USER ACTION REQUIRED", self.bench.recovery or "")
+
+    def test_recovery_rechecks_configuration_after_disconnect_before_posting(self) -> None:
+        respond: Callable[[requests.PreparedRequest], FakeResponse] = self.gateway.setup_response
+
+        def change_during_disconnect(request: requests.PreparedRequest) -> FakeResponse:
+            response: FakeResponse = respond(request)
+            if request.method == "DELETE":
+                self.gateway.fields["eth_dns2"] = "192.0.2.78"
+            return response
+
+        with mock.patch.object(self.gateway, "setup_response", side_effect=change_during_disconnect):
+            self.assertFalse(self.run_bench())
+        self.assertEqual([("GET", "/ruuvi.json"), ("DELETE", "/connect.json"), ("GET", "/ruuvi.json")],
+                         self.gateway.hotspot_calls[-3:])
+        self.assertEqual("192.0.2.78", self.gateway.fields["eth_dns2"])
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+
+    def test_recovery_read_reconnects_and_checks_the_new_snapshot_before_disconnect(self) -> None:
+        respond: Callable[[requests.PreparedRequest], FakeResponse] = self.gateway.setup_response
+        failures: int = 0
+
+        def interrupt_read(request: requests.PreparedRequest) -> FakeResponse:
+            nonlocal failures
+            response: FakeResponse = respond(request)
+            if ("Wi-Fi" in self.bench.events and self.gateway.hotspot_calls[-1] == ("GET", "/ruuvi.json")
+                    and failures < 3):
+                failures += 1
+                self.gateway.fields["eth_dhcp"] = 1
+                raise requests.Timeout("lost configuration reply")
+            return response
+
+        with mock.patch.object(self.gateway, "setup_response", side_effect=interrupt_read):
+            self.assertFalse(self.run_bench())
+        self.assertEqual(3, failures)
+        self.assertEqual([("GET", "/ruuvi.json")] * 3 + [("GET", "/info.json"), ("GET", "/ruuvi.json")],
+                         self.gateway.hotspot_calls[-5:])
+        self.assertNotIn(("DELETE", "/connect.json"), self.gateway.hotspot_calls)
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+
+    def test_lost_wifi_reply_with_incomplete_snapshot_preserves_the_initiating_error(self) -> None:
+        respond: Callable[[requests.PreparedRequest], FakeResponse] = self.gateway.setup_response
+
+        def lose_reply(request: requests.PreparedRequest) -> FakeResponse:
+            try:
+                return respond(request)
+            except requests.Timeout:
+                del self.gateway.fields["eth_dns1"]
+                raise
+
+        self.gateway.lost = "/connect.json"
+        with mock.patch.object(self.gateway, "setup_response", side_effect=lose_reply):
+            self.assertFalse(self.run_bench())
+        self.assertEqual([("POST", "/connect.json"), ("GET", "/info.json"), ("GET", "/ruuvi.json")],
+                         self.gateway.hotspot_calls[-3:])
+        self.assertEqual(1, self.gateway.hotspot_calls.count(("POST", "/connect.json")))
+        self.assertIn("GatewayConnectionError", self.stream.getvalue())
+        self.assertIn("Unexpected Gateway configuration", self.stream.getvalue())
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+
+    def test_failed_wifi_request_with_unchanged_baseline_restores_ethernet_only(self) -> None:
+        with mock.patch.object(self.bench, "start_wifi", side_effect=GatewayConnectionError("switch unavailable")):
+            self.assertFalse(self.run_bench())
+        self.assertEqual([("GET", "/info.json"), ("GET", "/ruuvi.json")] * 2 + [
+            ("DELETE", "/connect.json"), ("GET", "/ruuvi.json"), ("POST", "/connect.json"),
+            ("GET", "/status.json"), ("GET", "/ruuvi.json"), ("POST", "/ruuvi.json"),
+        ], self.gateway.hotspot_calls)
+        self.assertEqual({"ssid": ""}, self.gateway.fields["wifi_sta_config"])
+        self.assertEqual("PASS", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+        self.assertIn("switch unavailable", self.stream.getvalue())
+
     def test_lost_wifi_reply_is_not_replayed_and_recovery_checks_actual_state(self) -> None:
         self.gateway.lost = "/connect.json"
         self.assertFalse(self.run_bench())
         self.check_restored()
-        self.assertEqual(2, self.gateway.hotspot_calls.count(("POST", "/connect.json")))
+        self.assertEqual([
+            ("GET", "/info.json"), ("GET", "/ruuvi.json"), ("GET", "/auth"), ("POST", "/connect.json"),
+            ("GET", "/info.json"), ("GET", "/ruuvi.json"), ("DELETE", "/connect.json"), ("GET", "/ruuvi.json"),
+            ("POST", "/ruuvi.json"), ("POST", "/connect.json"), ("GET", "/status.json"), ("GET", "/ruuvi.json"),
+            ("POST", "/ruuvi.json"),
+        ], self.gateway.hotspot_calls)
         self.assertNotIn("Wi-Fi", self.bench.events)
         self.assertIn("GatewayConnectionError", self.stream.getvalue())
 

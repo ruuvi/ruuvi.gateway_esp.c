@@ -450,6 +450,28 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("OVERALL VERDICT: ERROR", self.summary())
         self.check_cleanup()
 
+    def test_changed_configuration_requires_manual_recovery_without_disclosing_values(self) -> None:
+        def confirm() -> str:
+            if self.gateway.wifi:
+                self.gateway.fields["eth_dns1"] = "192.0.2.77"
+            return self.confirm()
+
+        self.terminal.readline.side_effect = confirm
+        self.assertEqual(2, self.execute("--live"))
+        self.assertEqual("192.0.2.77", self.gateway.fields["eth_dns1"])
+        self.assertEqual([("POST", "/ruuvi.json"), ("GET", "/info.json"), ("GET", "/ruuvi.json")],
+                         self.gateway.hotspot_calls[-3:])
+        self.assertIn("Ethernet recovery: ERROR", self.messages)
+        self.assertIn("Host radio restoration: PASS", self.messages)
+        self.assertIn("OVERALL VERDICT: ERROR", self.summary())
+        text: str
+        for text in (self.summary(), str(self.messages)):
+            self.assertIn("USER ACTION REQUIRED", text)
+            self.assertIn("baseline.json", text)
+            self.assertIn("manually", text)
+            self.assertNotIn("192.0.2.77", text)
+        self.check_cleanup()
+
     def test_changed_dhcp_address_rejects_recovery_before_lan_login(self) -> None:
         with mock.patch.object(validator.UplinkValidator, "wait_connected", side_effect=[WIFI_IP, "192.0.2.55"]):
             self.assertEqual(2, self.execute("--live"))

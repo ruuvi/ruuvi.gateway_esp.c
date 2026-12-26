@@ -384,6 +384,18 @@ profile, while the standalone validator requires DHCP.
    Gateway against the private `baseline.json`, the USB adapter, NetworkManager and LAN routes.
    Keep the evidence directory and logs private.
 
+Before disconnecting the Gateway for Ethernet recovery, the fixture reads the full
+public configuration and compares it with the authenticated Ethernet baseline.
+If it requested a Wi-Fi switch, it also accepts the expected Wi-Fi configuration
+with `use_eth` set to `false` and the lab SSID. This covers a lost reply without
+repeating the switch. The fixture checks the configuration again after disconnecting
+and before writing Ethernet settings.
+
+If either check fails, the fixture stops further Gateway writes and reports
+`Ethernet recovery: ERROR`. Verify the intended Gateway, compare its settings with
+`baseline.json` and preserve any unexpected changes before restoring Ethernet
+manually. The host radio cleanup check still runs.
+
 After the station is reserved, the fixture allows 85 seconds to confirm hotspot closure.
 This covers the five-second timer, a scan that may still see the hotspot, two full
 scans of up to 25 seconds each and time between scans. Both consecutive scans must see
