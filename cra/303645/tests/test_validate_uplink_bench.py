@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import socket
 import stat
 import tempfile
 import unittest
@@ -28,7 +29,7 @@ from test_support.uplink_gateway import BenchGateway, BenchSession, SetupAdapter
 
 CONFIG: DutConfig = DutConfig("00:11:22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF", "gateway.local",
                               wifi_ssid="Test:AP", wifi_password="test_SECRET")
-TARGET: RadioTarget = RadioTarget("test0", "192.0.2.10", Route("eth0", "192.0.2.20"))
+TARGET: RadioTarget = RadioTarget("test0", "192.0.2.10", Route("eth0", "192.0.2.20"), ifindex=7)
 WIFI_IP: str = "192.0.2.12"
 REFERENCE: str = "02:00:00:00:00:04"
 HOTSPOT: str = "02:00:00:00:00:02"
@@ -62,6 +63,7 @@ class ValidationTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(requests.Session, "send", side_effect=AssertionError("real HTTP")))
         stack.enter_context(mock.patch.object(bench_service, "system_resolver",
                                              return_value=[(None, None, None, None, (TARGET.address, 0))]))
+        self.ifindex: mock.Mock = stack.enter_context(mock.patch.object(socket, "if_nametoindex", return_value=7))
         self.route: mock.Mock = stack.enter_context(mock.patch.object(bench_service, "_route", return_value=TARGET.route))
         self.station: mock.Mock = stack.enter_context(mock.patch.object(validator, "station_verifier"))
         self.check: mock.Mock = stack.enter_context(mock.patch.object(validator, "check_connection"))
@@ -332,6 +334,35 @@ class ValidationTests(unittest.TestCase):
         self.prompt.assert_not_called()
         self.reserve.assert_not_called()
         self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_dhcp_with_dormant_dns_is_rejected_in_both_modes_without_logging_the_value(self) -> None:
+        self.gateway.fields["eth_dns1"] = "192.0.2.77"
+        mode: str
+        for mode in ("--check", "--live"):
+            with self.subTest(mode=mode):
+                self.messages.clear()
+                self.assertEqual(2, self.execute(mode))
+                self.assertIn("eth_dns1", str(self.messages))
+                self.assertNotIn("192.0.2.77", str(self.messages))
+        self.client.request.assert_not_called()
+        self.prompt.assert_not_called()
+        self.reserve.assert_not_called()
+        self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_adapter_replacement_during_wifi_handoff_stops_before_any_recovery_writes(self) -> None:
+        def replace_after_release(*_args: object) -> None:
+            if self.gateway.wifi:
+                self.ifindex.return_value = 8
+
+        self.visit.__exit__.side_effect = replace_after_release
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn("USB adapter changed", self.summary())
+        self.assertIn("Host radio restoration: ERROR", self.messages)
+        self.assertIn("Ethernet recovery: ERROR", self.messages)
+        self.assertEqual(2, self.reserve.call_count)
+        self.terminal.readline.assert_called_once()
+        self.assertNotIn(("DELETE", "/connect.json"), self.gateway.hotspot_calls)
+        self.check_cleanup()
 
     def test_remote_configuration_is_rejected_before_authorization_in_both_modes(self) -> None:
         self.gateway.fields["remote_cfg_use"] = True

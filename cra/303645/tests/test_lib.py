@@ -1487,6 +1487,7 @@ class BenchServiceTests(unittest.TestCase):
         stack: ExitStack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(mock.patch.object(socket, "socket", factory))
+        self.ifindex: mock.Mock = stack.enter_context(mock.patch.object(socket, "if_nametoindex", return_value=7))
         self.resolve: mock.Mock = stack.enter_context(mock.patch("lib.bench_service.system_resolver"))
         self.resolve.return_value = [(2, 1, 6, "", ("192.0.2.1", 0))]
         self.routes: mock.Mock = stack.enter_context(mock.patch.object(subprocess, "run"))
@@ -2286,13 +2287,49 @@ class BenchServiceTests(unittest.TestCase):
     def test_radio_target_pins_lan_without_opening_a_bench_session(self) -> None:
         target: bench_service.RadioTarget = bench_service.radio_target(self.settings, self.config)
         self.assertEqual(bench_service.RadioTarget(
-            self.adapter, "192.0.2.1", bench_service.Route("eth0", self.lan),
+            self.adapter, "192.0.2.1", bench_service.Route("eth0", self.lan), ifindex=7,
         ), target)
         self.resolve.side_effect = OSError("offline")
         self.assertEqual(target, bench_service.radio_target(self.settings, self.config, previous=target))
         self.resolve.assert_called_once()
         self.channel.connect.assert_not_called()
         self.channel.send.assert_not_called()
+
+    def test_radio_target_requires_an_available_adapter_with_a_positive_index(self) -> None:
+        self.ifindex.side_effect = [OSError("no such device"), 0]
+        reason: str
+        for reason in ("unavailable", "invalid index"):
+            with self.subTest(reason=reason), self.assertRaisesRegex(bench_service.AdapterChanged, "adapter"):
+                bench_service.radio_target(self.settings, self.config)
+        self.channel.connect.assert_not_called()
+
+    def test_same_name_replacement_between_radio_visits_blocks_reservation(self) -> None:
+        self.channel.recv.side_effect = [
+            b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}', b'{"ok":true}', b'{"ok":3}',
+        ]
+        first: bench_service.BenchRadio
+        with bench_service.open_radio(self.settings, self.config, self.lan) as first:
+            self.assertIsNotNone(first.target)
+        self.ifindex.return_value = 8
+        with self.assertRaises(bench_service.AdapterChanged), \
+                bench_service.open_radio(self.settings, self.config, self.lan, target=first.target):
+            self.fail("reserved a replacement adapter")
+        self.assertEqual(["hello", "reserve", "take", "close", "hello"],
+                         [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+
+    def test_replacement_during_binding_closes_without_take_and_rechecks_route(self) -> None:
+        def replace_adapter(*_args: object) -> None:
+            self.ifindex.return_value = 8
+
+        self.channel.recv.side_effect = [b'{"ok":3}', b'{"ok":"wlx1122"}', b'{"ok":true}']
+        self.probe.__enter__.return_value.setsockopt.side_effect = replace_adapter
+        with self.assertRaises(bench_service.AdapterChanged), \
+                bench_service.open_radio(self.settings, self.config, self.lan):
+            self.fail("took over the replacement adapter")
+        self.assertEqual(["hello", "reserve", "close"],
+                         [json.loads(c.args[0])["op"] for c in self.channel.send.call_args_list])
+        self.assertEqual(2, self.routes.call_count)
+        self.bench.__exit__.assert_called_once()
 
     def test_radio_target_rejects_unusable_gateway_addresses_before_route_lookup(self) -> None:
         address: str
@@ -2311,7 +2348,7 @@ class BenchServiceTests(unittest.TestCase):
         second: bench_service.BenchRadio
         with bench_service.open_radio(self.settings, self.config, self.lan) as first:
             self.assertEqual(first.target, bench_service.RadioTarget(
-                self.adapter, "192.0.2.1", bench_service.Route("eth0", self.lan),
+                self.adapter, "192.0.2.1", bench_service.Route("eth0", self.lan), ifindex=7,
             ))
         self.resolve.side_effect = OSError("DUT off LAN while hotspot active")
         with bench_service.open_radio(self.settings, self.config, self.lan, target=first.target) as second:
@@ -2392,7 +2429,7 @@ class BenchServiceTests(unittest.TestCase):
     def test_changed_adapter_or_lan_path_blocks_new_reservation_before_take(self) -> None:
         self.channel.recv.return_value = b'{"ok":3}'
         target: bench_service.RadioTarget = bench_service.RadioTarget(
-            self.adapter, "192.0.2.1", bench_service.Route("eth0", self.lan),
+            self.adapter, "192.0.2.1", bench_service.Route("eth0", self.lan), ifindex=7,
         )
         self.read.side_effect = ['{"wifi_adapter":"wlan2"}', '{"wifi_adapter":"wlx1122"}']
         self.routes.side_effect = [

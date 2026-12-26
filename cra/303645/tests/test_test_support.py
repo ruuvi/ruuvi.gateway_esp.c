@@ -51,6 +51,20 @@ class UplinkFixtureTests(unittest.TestCase):
         self.assertEqual("192.0.2.12", gateway.status().json()["ip"])
         self.assertIsNone(gateway.payload)
 
+    def test_restoring_dhcp_resets_dormant_ethernet_fields(self) -> None:
+        gateway: BenchGateway = BenchGateway(CONFIG, ("scan_default",))
+        fields: tuple[str, ...] = ("eth_static_ip", "eth_netmask", "eth_gw", "eth_dns1", "eth_dns2")
+        gateway.fields.update(dict.fromkeys(fields, "192.0.2.55"))
+        gateway.fields["use_eth"] = False
+        session: BenchSession = BenchSession(gateway)
+        session.trust_env = False
+        session.mount("http://", SetupAdapter("test0"))
+        response: requests.Response = session.post("http://10.10.0.1/ruuvi.json",
+                                                  json={"use_eth": True, "eth_dhcp": True}, allow_redirects=False)
+        self.assertEqual(200, response.status_code)
+        self.assertEqual([""] * 5, [gateway.fields[field] for field in fields])
+        self.assertTrue(gateway.fields["use_eth"])
+
     def test_lost_station_response_preserves_applied_change_for_recovery(self) -> None:
         gateway: BenchGateway = BenchGateway(CONFIG, ("scan_default",))
         gateway.fields["wifi_sta_config"] = {"ssid": "Test:AP"}

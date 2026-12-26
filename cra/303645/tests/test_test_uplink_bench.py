@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import socket
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -29,7 +30,7 @@ FIELDS: tuple[str, ...] = (
     "mqtt_data_format", "remote_cfg_use", "scan_default", "scan_coded_phy", "scan_1mbit_phy", "scan_2mbit_phy",
     "scan_channel_37", "scan_channel_38", "scan_channel_39",
 )
-TARGET: RadioTarget = RadioTarget("test0", "192.0.2.10", Route("eth0", "192.0.2.20"))
+TARGET: RadioTarget = RadioTarget("test0", "192.0.2.10", Route("eth0", "192.0.2.20"), ifindex=7)
 REFERENCE: str = "02:00:00:00:00:04"
 HOTSPOT: str = "02:00:00:00:00:02"
 
@@ -96,6 +97,7 @@ class UplinkTests(unittest.TestCase):
         self.which: mock.Mock = stack.enter_context(mock.patch.object(station.shutil, "which", return_value="/fake"))
         self.host: mock.Mock = stack.enter_context(mock.patch.object(self.bench.radio, "command"))
         self.host.side_effect = ["enabled", "enabled", "test0:wifi:disconnected", f"2422 MHz:{REFERENCE}:85:Test:AP"]
+        self.ifindex: mock.Mock = stack.enter_context(mock.patch.object(socket, "if_nametoindex", return_value=7))
         self.target: mock.Mock = stack.enter_context(mock.patch.object(station, "radio_target", return_value=TARGET))
         self.discovery: mock.MagicMock = stack.enter_context(mock.patch.object(station, "bench_connection"))
         self.client: mock.Mock = self.discovery.return_value.__enter__.return_value
@@ -169,6 +171,29 @@ class UplinkTests(unittest.TestCase):
         self.assertIsNone(self.gateway.payload)
         self.assertNotIn(("GET", "/auth"), self.gateway.hotspot_calls)
 
+    def test_dhcp_with_saved_static_fields_stops_before_reference_refresh(self) -> None:
+        initial: dict[str, Any] = self.gateway.fields.copy()
+        field: str
+        for field in ("eth_static_ip", "eth_netmask", "eth_gw", "eth_dns1", "eth_dns2"):
+            with self.subTest(field=field):
+                self.gateway.fields = {**initial, field: "192.0.2.55"}
+                self.host.side_effect = [
+                    "enabled", "enabled", "test0:wifi:disconnected", f"2422 MHz:{REFERENCE}:85:Test:AP",
+                ]
+                with self.assertRaisesRegex(InvalidSetup, field):
+                    self.discover()
+                self.assertEqual("192.0.2.55", self.gateway.fields[field])
+        self.discovery.assert_not_called()
+        self.reserve.assert_not_called()
+        self.assertEqual([], self.gateway.hotspot_calls)
+
+    def test_dhcp_without_a_complete_ethernet_snapshot_stops_before_switch(self) -> None:
+        self.gateway.fields.pop("eth_dns2", None)
+        with self.assertRaisesRegex(InvalidSetup, "eth_dns2"):
+            self.discover()
+        self.discovery.assert_not_called()
+        self.reserve.assert_not_called()
+
     def test_shared_preflight_rejects_each_mqtt_field_that_setup_would_reset(self) -> None:
         # The runner's validate callback is deliberately a no-op.
         field: str
@@ -230,6 +255,42 @@ class UplinkTests(unittest.TestCase):
             self.discover()
         self.client.confirm.assert_called_once_with("close")
         self.reserve.assert_not_called()
+
+    def test_replacement_during_reference_reservation_closes_without_refresh(self) -> None:
+        def replace_adapter(_operation: str, **_fields: str) -> str:
+            self.ifindex.return_value = 8
+            return TARGET.adapter
+
+        self.client.request.side_effect = replace_adapter
+        with self.assertRaisesRegex(InvalidSetup, "adapter"):
+            self.discover()
+        self.client.confirm.assert_called_once_with("close")
+        self.reserve.assert_not_called()
+
+    def test_same_name_replacement_between_visits_never_reaches_setup(self) -> None:
+        def replace_at_prompt() -> str:
+            self.ifindex.return_value = 8
+            return "\n"
+
+        self.terminal.readline.side_effect = replace_at_prompt
+        self.assertFalse(self.run_bench())
+        self.reserve.assert_called_once()
+        self.visit.__exit__.assert_called_once()
+        self.radio.join.assert_not_called()
+        self.assertFalse(self.gateway.hotspot_calls)
+        self.assertEqual("ERROR", self.bench.results["Host radio restoration"])
+
+    def test_replaced_station_blocks_ethernet_recovery_on_a_different_adapter(self) -> None:
+        def replace_on_wifi() -> bool:
+            self.ifindex.return_value = 8
+            return True
+
+        self.bench.on_wifi.side_effect = replace_on_wifi
+        self.assertFalse(self.run_bench())
+        self.assertEqual(2, self.reserve.call_count)
+        self.assertNotIn(("DELETE", "/connect.json"), self.gateway.hotspot_calls)
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("ERROR", self.bench.results["Host radio restoration"])
 
     def test_changed_adapter_fails_before_join_and_releases(self) -> None:
         self.radio.adapter = "other0"
@@ -417,6 +478,71 @@ class UplinkTests(unittest.TestCase):
         self.assertTrue(self.run_bench(), self.bench.messages)
         self.check_restored()
         self.assertEqual(4, self.visit.__exit__.call_count)
+
+    def test_closure_allows_an_open_observation_and_two_slow_absences(self) -> None:
+        self.discover()
+        elapsed: float = 0
+        budgets: list[float] = []
+
+        def reserve(_visit: mock.MagicMock) -> mock.MagicMock:
+            nonlocal elapsed
+            elapsed += 3
+            return self.radio
+
+        def scan(seconds: float) -> str | None:
+            nonlocal elapsed
+            budgets.append(seconds)
+            self.assertGreaterEqual(seconds, 18)
+            elapsed += 18
+            return HOTSPOT if len(budgets) == 1 else None
+
+        def sleep(seconds: float) -> None:
+            nonlocal elapsed
+            elapsed += seconds
+
+        self.clock.monotonic.side_effect = lambda: elapsed
+        self.clock.sleep.side_effect = sleep
+        self.visit.__enter__.side_effect = reserve
+        self.radio.scan.side_effect = scan
+        self.bench.radio.verify_closed()
+        self.assertEqual(3, len(budgets))
+        self.assertGreater(elapsed, 55)
+        self.visit.__exit__.assert_called_once()
+
+    def test_reservation_time_does_not_consume_the_closure_scan_budget(self) -> None:
+        self.discover()
+        self.clock.monotonic.side_effect = None
+        self.clock.monotonic.return_value = 0
+
+        def reserve(_visit: mock.MagicMock) -> mock.MagicMock:
+            self.clock.monotonic.return_value += 40
+            return self.radio
+
+        def scan(seconds: float) -> str | None:
+            self.assertEqual(25, seconds)
+            self.clock.monotonic.return_value += 24
+            return HOTSPOT if self.radio.scan.call_count == 1 else None
+
+        self.visit.__enter__.side_effect = reserve
+        self.radio.scan.side_effect = scan
+        self.bench.radio.verify_closed()
+        self.assertEqual(3, self.radio.scan.call_count)
+        self.visit.__exit__.assert_called_once()
+
+    def test_late_second_absence_cannot_confirm_closure(self) -> None:
+        self.discover()
+        self.clock.monotonic.side_effect = None
+        self.clock.monotonic.return_value = 0
+
+        def scan(_seconds: float) -> None:
+            if self.radio.scan.call_count == 2:
+                self.clock.monotonic.return_value += 120
+
+        self.radio.scan.side_effect = scan
+        with self.assertRaisesRegex(InvalidSetup, "closure within"):
+            self.bench.radio.verify_closed()
+        self.assertEqual(2, self.radio.scan.call_count)
+        self.visit.__exit__.assert_called_once()
 
     def test_interrupted_observation_cannot_establish_closure(self) -> None:
         self.discover()

@@ -310,14 +310,18 @@ be used to collect data after exit. The service limits an active capture to 60 s
 
 Use `radio_target(settings, config)` to read the top-level `wifi_adapter`, resolve one Gateway
 LAN IPv4 address and record its independent route before any reservation. This returns a
-`RadioTarget` with `address`, `adapter` and `route`. Pass `previous=target` to recheck the adapter
-and route without repeating DNS while the Gateway is off the LAN.
+`RadioTarget` with `address`, `adapter`, `ifindex` and `route`. Pass `previous=target` to recheck
+the adapter name, Linux interface index and route without repeating DNS while the Gateway
+is off the LAN. A missing or replaced station raises `AdapterChanged` even if its name is
+reused. Stop the run and verify the original station before retrying.
 
 After verifying the Gateway on the LAN, use `open_radio(settings, config, lan_source)` as a
 context manager. Supply the host LAN source address and pass `target=target` to enforce the
-baseline from the initial check or an earlier `radio.target`. The client checks the adapter
-and interface binding before takeover. It compares the LAN interface, source address, next
-hop and routing table before each pinned reservation and again at cleanup.
+baseline from the initial check or an earlier `radio.target`. After reservation the client
+tests interface binding and rechecks the index immediately before `take`. A mismatch
+requires an acknowledged close. The uplink fixture also checks the index before the
+reference AP refresh. The client compares the LAN interface, source address, next hop
+and routing table before each pinned reservation and again at cleanup.
 Release the reservation before waiting for operator input. The service closes idle radio
 sessions after 15 minutes and limits each worker to 65 minutes.
 

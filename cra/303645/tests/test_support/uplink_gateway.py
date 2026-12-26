@@ -20,6 +20,8 @@ from lib.http_api import HttpHeader, HttpMethod
 from lib.models import DutConfig
 from test_support.fake_gateway import DefaultAuthGateway, FakeResponse, FakeSession, RecordedRequest
 
+STATIC_ETH_FIELDS: tuple[str, ...] = ("eth_static_ip", "eth_netmask", "eth_gw", "eth_dns1", "eth_dns2")
+
 
 class SetupAdapter(HTTPAdapter):
     """Mark an offline session as bound by the fake station. Never issue network requests."""
@@ -88,7 +90,7 @@ class ScanGateway(DefaultAuthGateway):
 
 class BenchGateway(ScanGateway):
     def __init__(self, config: DutConfig, fields: tuple[str, ...]) -> None:
-        super().__init__(config, fields)
+        super().__init__(config, fields + STATIC_ETH_FIELDS)
         self.fields.update({"wifi_sta_config": {"ssid": ""}, "use_eth": True, "eth_dhcp": True, "fw_ver": "test-fw"})
         self.info: dict[str, str] = {
             "DEVICE_ID": config.gw_id, "DEVICE_ADDR": config.gw_mac, "ESP_FW": "test-fw",
@@ -145,11 +147,11 @@ class BenchGateway(ScanGateway):
         if path == "/ruuvi.json" and body.get("use_eth") is True:
             ethernet: dict[str, Any] = {"use_eth": True, "eth_dhcp": self.fields["eth_dhcp"]}
             if not ethernet["eth_dhcp"]:
-                ethernet.update({key: self.fields[key] for key in (
-                    "eth_static_ip", "eth_netmask", "eth_gw", "eth_dns1", "eth_dns2",
-                )})
+                ethernet.update({key: self.fields[key] for key in STATIC_ETH_FIELDS})
             if body != ethernet:
                 raise AssertionError("Ethernet settings differ from the saved profile")
+            # The firmware starts from Ethernet defaults and parses static fields only without DHCP.
+            self.fields.update(default_config_values(STATIC_ETH_FIELDS))
             self.fields.update(body)
         elif path == "/ruuvi.json" and request.body == b"{}":
             self.empty_saves += 1

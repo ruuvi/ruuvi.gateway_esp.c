@@ -17,6 +17,7 @@ import requests
 
 from lib.bench_service import (
     INSTALL,
+    AdapterChanged,
     AssociationFailed,
     BenchClient,
     BenchRadio,
@@ -33,6 +34,9 @@ from lib.models import DutConfig
 
 SETTINGS: Path = Path(__file__).resolve().parents[3] / "integration_tests" / ".test_results" / "secrets.json"
 FREQUENCIES: tuple[int, ...] = (*range(2412, 2473, 5), 2484)
+SCAN_TIMEOUT_SECONDS: int = 25
+# Allow the 5 s closure timer, one overlapping scan, two absences and 5 s for pacing.
+CLOSURE_TIMEOUT_SECONDS: int = 5 + 3 * SCAN_TIMEOUT_SECONDS + 5
 
 
 class IdentityMismatch(InvalidSetup):
@@ -155,6 +159,8 @@ class ServiceStation:
 
     def list_access_points(self) -> str:
         """Request a refresh on the selected adapter, then read NetworkManager's cache."""
+        if self.target is None:
+            raise InvalidSetup("Dedicated adapter has not been verified")
         client: BenchClient
         with bench_connection(assessment=self.dut.gw_mac) as client:
             suffix: str = self.dut.gw_mac.replace(":", "")[-4:].upper()
@@ -162,6 +168,7 @@ class ServiceStation:
                 if client.request("reserve", adapter=self.interface, suffix=suffix,
                                   ssid=self.dut.wifi_ssid or "") != self.interface:
                     raise InvalidSetup("Unexpected reference discovery adapter")
+                self.target.check_adapter()
                 client.confirm("refresh")
             finally:
                 if client.terminal_error is None:
@@ -208,11 +215,12 @@ class ServiceStation:
         if self.target is None or self.target.adapter != self.interface or not self.lan_source:
             raise InvalidSetup("Dedicated adapter has not been verified")
         try:
+            self.target.check_adapter()
             active: BenchRadio = self.stack.enter_context(open_radio(
                 self.settings, self.dut, self.lan_source, target=self.target,
                 reference=(self.router.bssid, self.router.frequency),
             ))
-        except RadioCleanupError:
+        except (AdapterChanged, RadioCleanupError):
             # A failed takeover or reference check may unwind before __enter__ returns.
             self.cleanup_failed = True
             raise
@@ -261,24 +269,27 @@ class ServiceStation:
         try:
             self.leave()
             self.report("Checking for two completed observations with the setup hotspot closed.")
-            deadline: float = time.monotonic() + 55
+            radio: BenchRadio = self.reserve()
+            deadline: float = time.monotonic() + CLOSURE_TIMEOUT_SECONDS
             absent: int = 0
-            while time.monotonic() < deadline:
+            while True:
+                remaining: float = deadline - time.monotonic()
+                if remaining < 0.001:
+                    break
                 try:
                     # The service also verifies the pinned reference on every full observation.
-                    radio: BenchRadio = self.reserve()
-                    remaining: float = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    found: str | None = radio.scan(min(25, remaining))
+                    found: str | None = radio.scan(min(SCAN_TIMEOUT_SECONDS, remaining))
                 except ScanInterrupted:
                     absent = 0
                 else:
                     absent = absent + 1 if found is None else 0
-                    if absent == 2:
-                        return
-                time.sleep(1)
-            raise InvalidSetup("Could not verify setup hotspot closure within 55 seconds")
+                remaining = deadline - time.monotonic()
+                if remaining < 0:
+                    break
+                if absent == 2:
+                    return
+                time.sleep(min(1, remaining))
+            raise InvalidSetup(f"Could not verify setup hotspot closure within {CLOSURE_TIMEOUT_SECONDS} seconds")
         finally:
             self.release()
 
@@ -299,7 +310,7 @@ class ServiceStation:
             if remaining <= 0:
                 break
             try:
-                bssid: str | None = radio.scan(min(25, remaining), channel=channel)
+                bssid: str | None = radio.scan(min(SCAN_TIMEOUT_SECONDS, remaining), channel=channel)
             except ScanInterrupted as error:
                 error: ScanInterrupted
                 reason = str(error)

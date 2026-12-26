@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 import requests
 
-from lib.bench_service import BenchClient, BenchLan, RadioTarget, bench_connection, radio_target
+from lib.bench_service import AdapterChanged, BenchClient, BenchLan, RadioTarget, bench_connection, radio_target
 from lib.config import AUTHENTICATION_DEFAULT_FIELDS, InvalidConfig, default_config_values, load_dut_config
 from lib.evidence import EvidenceLog
 from lib.gateway import GatewayCfgDesc, GatewayCfgLanAuthType, GatewayClient, InteractiveAuthResult
@@ -86,7 +86,7 @@ class UplinkValidator(UplinkBench):
         # Network and configuration exceptions can contain settings or response data.
         if isinstance(error, (KeyboardInterrupt, EOFError)):
             return "Operator cancelled or input closed"
-        return str(error) if isinstance(error, (ValidationError, UnsafeBaseline)) else type(error).__name__
+        return str(error) if isinstance(error, (AdapterChanged, ValidationError, UnsafeBaseline)) else type(error).__name__
 
     def safe_defaults(self) -> None:
         defaults: dict[str, Any] = default_config_values(DEFAULTS)
