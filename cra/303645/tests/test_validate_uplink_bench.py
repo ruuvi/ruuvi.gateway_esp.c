@@ -48,7 +48,7 @@ class ValidationTests(unittest.TestCase):
         self.settings.parent.mkdir(parents=True)
         self.env.write_text(env_text(CONFIG) + "wifi_ssid=Test:AP\nwifi_password=test_SECRET\n", encoding="utf-8")
         self.settings.write_text('{"wifi_adapter":"test0","private":"settings_SECRET"}', encoding="utf-8")
-        self.gateway: BenchGateway = BenchGateway(CONFIG, validator.DEFAULTS)
+        self.gateway: BenchGateway = BenchGateway(CONFIG, validator.DEFAULTS + ("mqtt_data_format", "remote_cfg_use"))
         self.messages: list[str] = []
         self.prompt: mock.Mock = mock.Mock(return_value="SWITCH")
         self.uid: mock.Mock = stack.enter_context(mock.patch.object(validator.os, "geteuid", return_value=1001))
@@ -333,6 +333,28 @@ class ValidationTests(unittest.TestCase):
         self.reserve.assert_not_called()
         self.assertFalse(self.gateway.hotspot_calls)
 
+    def test_remote_configuration_is_rejected_before_authorization_in_both_modes(self) -> None:
+        self.gateway.fields["remote_cfg_use"] = True
+        mode: str
+        for mode in ("--check", "--live"):
+            with self.subTest(mode=mode):
+                self.messages.clear()
+                self.assertEqual(2, self.execute(mode))
+                self.assertIn("remote_cfg_use", str(self.messages))
+        self.prompt.assert_not_called()
+        self.client.request.assert_not_called()
+        self.reserve.assert_not_called()
+        self.assertFalse(self.gateway.hotspot_calls)
+
+    def test_missing_or_non_boolean_remote_configuration_is_not_disabled(self) -> None:
+        del self.gateway.fields["remote_cfg_use"]
+        self.assertEqual(2, self.execute("--live"))
+        self.gateway.fields["remote_cfg_use"] = 0
+        self.assertEqual(2, self.execute("--live"))
+        self.assertIn("remote_cfg_use", str(self.messages))
+        self.prompt.assert_not_called()
+        self.reserve.assert_not_called()
+
     def test_unstable_authenticated_baseline_is_rejected(self) -> None:
         snapshot: dict[str, Any] = {**self.gateway.fields, "gw_mac": CONFIG.gw_mac}
         first: FakeResponse = FakeResponse(200, snapshot)
@@ -436,6 +458,31 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("Host radio restoration: ERROR", self.messages)
         self.assertNotIn("private_SECRET", str(self.messages) + self.summary())
         self.assertFalse(self.gateway.hotspot_calls)
+        self.check_cleanup()
+
+    def test_initiating_identity_failure_precedes_all_final_check_errors(self) -> None:
+        self.gateway.mac = "11:22:33:44:55:66"
+        self.station.return_value.side_effect = InvalidSetup("station_SECRET")
+        self.check.side_effect = [None, TimeoutError("service_SECRET")]
+        self.assertEqual(2, self.execute("--live"))
+        text: str
+        for text in (self.summary(), str(self.messages)):
+            self.assertLess(text.index("nRF52 MAC differs"), text.index("Host station restoration unverified"))
+            self.assertLess(text.index("Host station restoration unverified"),
+                            text.index("Fresh service connection unverified"))
+            self.assertNotIn("_SECRET", text)
+        self.assertIn("OVERALL VERDICT: ERROR", self.summary())
+        self.reserve.assert_not_called()
+        self.check_cleanup()
+
+    def test_initial_private_exception_stays_redacted_when_final_check_fails(self) -> None:
+        self.host.side_effect = RuntimeError("host_SECRET")
+        self.station.return_value.side_effect = InvalidSetup("station_SECRET")
+        self.assertEqual(2, self.execute("--check"))
+        text: str
+        for text in (self.summary(), str(self.messages)):
+            self.assertLess(text.index("RuntimeError"), text.index("Host station restoration unverified"))
+            self.assertNotIn("_SECRET", text)
         self.check_cleanup()
 
     def test_failed_station_restoration_still_rechecks_route_and_socket(self) -> None:

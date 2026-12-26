@@ -26,7 +26,7 @@ from test_support.uplink_gateway import BenchGateway, BenchSession, SetupAdapter
 CONFIG: DutConfig = DutConfig("00:11:22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF", "gateway.local",
                               wifi_ssid="Test:AP", wifi_password="test_SECRET")
 FIELDS: tuple[str, ...] = (
-    "mqtt_data_format", "scan_default", "scan_coded_phy", "scan_1mbit_phy", "scan_2mbit_phy",
+    "mqtt_data_format", "remote_cfg_use", "scan_default", "scan_coded_phy", "scan_1mbit_phy", "scan_2mbit_phy",
     "scan_channel_37", "scan_channel_38", "scan_channel_39",
 )
 TARGET: RadioTarget = RadioTarget("test0", "192.0.2.10", Route("eth0", "192.0.2.20"))
@@ -169,6 +169,40 @@ class UplinkTests(unittest.TestCase):
         self.assertIsNone(self.gateway.payload)
         self.assertNotIn(("GET", "/auth"), self.gateway.hotspot_calls)
 
+    def test_shared_preflight_rejects_each_mqtt_field_that_setup_would_reset(self) -> None:
+        # The runner's validate callback is deliberately a no-op.
+        field: str
+        value: str
+        initial: dict[str, Any] = self.gateway.fields.copy()
+        for field, value in (("mqtt_data_format", "ruuvi_decoded"), ("mqtt_prefix", "custom/"),
+                             ("mqtt_client_id", "custom-client")):
+            with self.subTest(field=field):
+                self.gateway.fields = {**initial, field: value}
+                self.host.side_effect = [
+                    "enabled", "enabled", "test0:wifi:disconnected", f"2422 MHz:{REFERENCE}:85:Test:AP",
+                ]
+                with self.assertRaisesRegex(InvalidSetup, field):
+                    self.discover()
+                self.assertEqual(value, self.gateway.fields[field])
+        self.discovery.assert_not_called()
+        self.reserve.assert_not_called()
+        self.assertEqual([], self.gateway.hotspot_calls)
+
+    def test_missing_mqtt_field_stops_shared_preflight(self) -> None:
+        del self.gateway.fields["mqtt_client_id"]
+        with self.assertRaisesRegex(InvalidSetup, "mqtt_client_id"):
+            self.discover()
+        self.discovery.assert_not_called()
+        self.reserve.assert_not_called()
+
+    def test_remote_configuration_stops_shared_preflight_before_station_use(self) -> None:
+        self.gateway.fields["remote_cfg_use"] = True
+        with self.assertRaisesRegex(InvalidSetup, "remote_cfg_use"):
+            self.discover()
+        self.discovery.assert_not_called()
+        self.reserve.assert_not_called()
+        self.assertFalse(self.gateway.hotspot_calls)
+
     def test_different_saved_profile_stops_before_opening_radio(self) -> None:
         self.gateway.fields["wifi_sta_config"] = {"ssid": "unrelated"}
         with self.assertRaisesRegex(InvalidSetup, "empty or matching"):
@@ -275,6 +309,78 @@ class UplinkTests(unittest.TestCase):
         self.bench.on_wifi.return_value = False
         self.assertFalse(self.run_bench())
         self.check_restored()
+
+    def test_first_setup_snapshot_failure_recovers_ethernet_without_starting_wifi(self) -> None:
+        self.discover()
+        with mock.patch.object(Path, "write_text", side_effect=OSError("snapshot disk full")):
+            self.assertFalse(self.bench.measure_uplinks())
+        self.assertIn("snapshot disk full", self.stream.getvalue())
+        self.assertTrue(self.bench.log.failed)
+        self.assertFalse(self.bench.log.recovering)
+        self.assertEqual("PASS", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+        self.assertIsNone(self.bench.recovery)
+        self.assertFalse(self.gateway.hotspot_open)
+        self.assertFalse(self.gateway.wifi)
+        self.assertEqual({"ssid": ""}, self.gateway.fields["wifi_sta_config"])
+        self.assertNotIn(("GET", "/auth"), self.gateway.hotspot_calls)
+        self.assertEqual(1, self.gateway.hotspot_calls.count(("POST", "/connect.json")))
+        self.assertEqual("restored", self.bench.events[-1])
+        self.assertIsNone(self.bench.radio.active)
+
+    def test_setup_without_wifi_also_recovers_on_initial_snapshot_failure(self) -> None:
+        self.discover()
+        with self.bench.radio.dedicated(), mock.patch.object(
+            Path, "write_text", side_effect=OSError("disk full"),
+        ), self.assertRaisesRegex(OSError, "disk full"), self.bench.setup(wifi=False):
+            self.fail("Must skip the setup operation after an evidence failure")
+        self.assertFalse(self.gateway.hotspot_open)
+        self.assertEqual("PASS", self.bench.results["Ethernet recovery"])
+        self.assertIsNone(self.bench.radio.active)
+
+    def test_unwritable_http_evidence_still_verifies_setup_before_recovery(self) -> None:
+        self.discover()
+        with mock.patch.object(self.log, "write_http_response", side_effect=self.fail_setup_response_log):
+            self.assertFalse(self.bench.measure_uplinks())
+        self.assertTrue(self.bench.log.failed)
+        self.assertEqual("PASS", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+        self.assertFalse(self.gateway.hotspot_open)
+        self.assertNotIn(("GET", "/auth"), self.gateway.hotspot_calls)
+
+    def fail_setup_response_log(self, _response: requests.Response) -> None:
+        if self.gateway.hotspot_calls:
+            raise OSError("log full")
+
+    def test_snapshot_failure_with_changed_setup_baseline_blocks_all_writes(self) -> None:
+        def fail(path: Path, _text: str, **_options: str) -> int:
+            self.assertEqual("wifi-info.json", path.name)
+            self.gateway.fields["coordinates"] = "changed during save"
+            raise OSError("snapshot unavailable")
+
+        self.discover()
+        with mock.patch.object(Path, "write_text", fail):
+            self.assertFalse(self.bench.measure_uplinks())
+        self.assertIn(("GET", "/ruuvi.json"), self.gateway.hotspot_calls)
+        self.assertTrue(all(method == "GET" for method, _ in self.gateway.hotspot_calls))
+        self.assertIn("snapshot unavailable", self.stream.getvalue())
+        self.assertIn("configuration differs", self.stream.getvalue())
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
+
+    def test_snapshot_failure_with_changed_setup_identity_blocks_all_writes(self) -> None:
+        def fail(path: Path, _text: str, **_options: str) -> int:
+            self.assertEqual("wifi-info.json", path.name)
+            self.gateway.wrong_identity = True
+            raise OSError("snapshot unavailable")
+
+        self.discover()
+        with mock.patch.object(Path, "write_text", fail):
+            self.assertFalse(self.bench.measure_uplinks())
+        self.assertGreaterEqual(self.gateway.hotspot_calls.count(("GET", "/info.json")), 2)
+        self.assertTrue(all(method == "GET" for method, _ in self.gateway.hotspot_calls))
+        self.assertEqual("ERROR", self.bench.results["Ethernet recovery"])
+        self.assertEqual("PASS", self.bench.results["Host radio restoration"])
 
     def test_reporting_failure_does_not_block_restoration(self) -> None:
         self.bench.on_wifi.side_effect = self.fail_evidence
