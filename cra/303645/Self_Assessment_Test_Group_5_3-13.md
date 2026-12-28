@@ -1,85 +1,144 @@
-# Test group 5.3-13: Defined Support Period for Software Updates Is Published
+# Test group 5.3-13: Publication of the Defined Support Period for Software Updates
 
-Provision 5.3-13 — Status: **M**. Related IXIT: `IXIT 2-UserInfo`, `IXIT 6-SoftComp`.
+[ETSI EN 303 645 V3.1.3][en], Provision 5.3-13 (**M**, mandatory), requires the manufacturer to make
+the defined support period accessible, clear and transparent to users. This self-assessment applies
+[ETSI TS 103 701 V2.1.1][ts], clauses 5.3.13.1 and 5.3.13.2, to the Ruuvi Gateway.
+
+> We will provide security updates for Ruuvi Gateway through at least 2030.
+>
+> — [Ruuvi, Lifecycle Promises](https://ruuvi.com/terms/lifecycle-promises/), **Ruuvi Gateway**,
+> captured 2026-12-22 at 18:54 UTC.
+
+The period applies to all Gateway software Ruuvi can update. The page’s **Disclaimer** describes the
+lifecycle plan as management’s current intention. Ruuvi may discontinue products earlier if
+ownership changes, the company ceases operations or a force majeure event occurs.
+
+[en]:
+  https://www.etsi.org/deliver/etsi_en/303600_303699/303645/03.01.03_60/en_303645v030103p.pdf#page=19
+[ts]:
+  https://www.etsi.org/deliver/etsi_ts/103700_103799/103701/02.01.01_60/ts_103701v020101p.pdf#page=46
 
 ---
 
 ## Test case 5.3-13-1 (conceptual)
 
-**Purpose**: To conceptually assess whether the published location and language defining the
-software update support period (`IXIT 2-UserInfo`) is understandable and comprehensible for a
-consumer with limited technical knowledge (per Clause D.3).
+**Purpose**
 
----
+Assess whether a user with limited technical knowledge can locate the support statement for the
+Ruuvi Gateway and determine how long Ruuvi intends to provide security updates.
 
 ### Test Unit A: Assessment of Understandability and Accessibility
 
-**Testing Methodology**: The test laboratory evaluated the accessibility and clarity of the
-published support period resource (`https://ruuvi.com/terms/lifecycle-promises/`) referenced in
-`IXIT 2-UserInfo`.
+**Testing Methodology**
 
-| Evaluation Criterion (ETSI TS 103 701)    | Declared Resource & Implementation Details (`IXIT 2-UserInfo`)           | Compliance & Audit Assessment                                                                                                                                                                                                                                     | Unit Verdict |
-|:------------------------------------------|:-------------------------------------------------------------------------|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:------------:|
-| **Understandability & Comprehensibility** | Target Publication Vector: `https://ruuvi.com/terms/lifecycle-promises/` | **DOCUMENTATION GAP IDENTIFIED.** The manufacturer maintains a public lifecycle terms page (`https://ruuvi.com/terms/lifecycle-promises/`), but the **Ruuvi Gateway** model is not currently listed or covered by defined support period statements on that page. |   **FAIL**   |
-| **Search Engine / Model Finding**         | Product model designation: "Ruuvi Gateway"                               | Non-technical consumers searching for the model name alongside lifecycle keywords cannot currently find a binding support period commitment for the gateway hardware.                                                                                             |   **FAIL**   |
+The review applied the user model in [ETSI TS 103 701, clause D.3, Table D.2][user-model], assuming
+basic browser skills and an understanding of security updates. Starting from the
+[Gateway product page](https://ruuvi.com/gateway/), the reviewer followed the footer link to
+[Terms, Licenses, Trademark](https://ruuvi.com/terms/) and selected **Lifecycle Promises**. The
+reviewer then compared the headings and support statement with the
+[model designation](ixit_2-UserInfo.md#model-designation) and
+[support period](ixit_2-UserInfo.md#support-period) in IXIT 2-UserInfo.
 
-* **Unit A Assessment Justification**: Because the Ruuvi Gateway is not yet explicitly listed with a
-  defined support period on the manufacturer's lifecycle promises page, the publication is currently
-  incomplete and incomprehensible for end consumers regarding this specific device.
-* **Unit A Verdict**: **FAIL (Pre-Submission Documentation Blocker)**
+| Evaluation Criterion (ETSI TS 103 701) | Declared Resource & Implementation Details (`IXIT 2-UserInfo`)             | Compliance & Audit Assessment                                                                                        | Unit Verdict |
+| :------------------------------------- | :------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :----------: |
+| **Locating the statement by model**    | The underside label identifies the model as **Ruuvi Gateway**.             | The matching **Ruuvi Gateway** heading separates the statement from the adjacent RuuviTag and Ruuvi Station entries. |   **PASS**   |
+| **Understanding the support period**   | Security updates through at least 2030 for all updatable Gateway software. | The first sentence states the model, type of update and year. The second describes the covered software by function. |   **PASS**   |
+
+**Unit A Assessment Justification**
+
+The model name on the label is sufficient to select the correct entry. Ruuvi expresses the [defined
+support period][definition] by calendar year, so users need neither the purchase date nor the
+installed firmware version. The wording includes 2030 and allows for longer support.
+
+**Test Case 5.3-13-1 Verdict (Unit A)** — **PASS**
+
+[user-model]:
+  https://www.etsi.org/deliver/etsi_ts/103700_103799/103701/02.01.01_60/ts_103701v020101p.pdf#page=145
+[definition]:
+  https://www.etsi.org/deliver/etsi_en/303600_303699/303645/03.01.03_60/en_303645v030103p.pdf#page=9
 
 ---
 
 ## Test case 5.3-13-2 (functional)
 
-**Purpose**: To functionally check whether user information providing access to the published
-support period is available as described (`a`), whether the resource is accessible without
-restriction (`b`), and whether the published support period actually defines the software update
-support duration for all updatable components (`c`).
+**Purpose**
 
----
+Verify that the published statement is available as described in IXIT 2 (Unit a), accessible without
+restriction (Unit b) and applicable to every updatable Gateway component (Unit c).
 
 ### Test Units Functional Assessment Matrix
 
-| Test Unit  | Purpose / Focus                                    | Verification Steps & Observed Status                                                                                                                                                                                                                                             | Unit Verdict |
-|:-----------|:---------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:------------:|
-| **Unit a** | **Information Provided as Described**              | Evaluated `IXIT 2-UserInfo`. While the target URL (`https://ruuvi.com/terms/lifecycle-promises/`) is declared, the page content omits the Ruuvi Gateway product entry.                                                                                                           |   **FAIL**   |
-| **Unit b** | **Unrestricted Public Access**                     | The web portal `https://ruuvi.com/terms/lifecycle-promises/` is publicly accessible over standard HTTPS without user registration, paywalls, or authentication barriers.                                                                                                         |   **PASS**   |
-| **Unit c** | **Support Period Defined for Software Components** | `IXIT 2-UserInfo` currently contains an unresolved placeholder (`? years`). No explicit timeframe commitment (e.g., *"5 years from product placement on market"*) is published covering updatable software components (`SoftComp-MainFW`, `SoftComp-nRF52FW`, `SoftComp-WebUI`). |   **FAIL**   |
+**Testing Methodology**
 
-* **Unit Assessment Justification**: The resource URL itself is publicly accessible without
-  restriction (satisfying Unit `b`), but because the page omits the Ruuvi Gateway and lacks a
-  binding timeframe definition (failing Units `a` and `c`), the functional test case fails.
-* **Test Case 5.3-13-2 Verdict**: **FAIL (Pre-Submission Documentation Blocker)**
+The reviewer checked both access routes in
+[Publication of Support Period](ixit_2-UserInfo.md#publication-of-support-period) and compared the
+Gateway entry with [Support Period](ixit_2-UserInfo.md#support-period) in IXIT 2 and the
+[IXIT 6-SoftComp inventory](ixit_6-SoftComp.md#summary-matrix-for-the-technical-file). The
+[Unit b runner](tests/test_5_3_13_2_b.py) independently checked HTTPS access to the direct URL. The
+content assessments for Units a and c used the captured HTML.
 
----
+| Test Unit  | Purpose / Focus                                    | Verification Steps & Observed Status                                                                                         | Unit Verdict |
+| :--------- | :------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------- | :----------: |
+| **Unit a** | **Information Provided as Described**              | The direct URL and the link under **Terms** both led to the lifecycle page containing the **Ruuvi Gateway** section.         |   **PASS**   |
+| **Unit b** | **Unrestricted Public Access**                     | The unauthenticated request returned HTTP 200. The complete statement was readable without registration, sign-in or payment. |   **PASS**   |
+| **Unit c** | **Support Period Defined for Software Components** | The published period through at least 2030 matches IXIT 2 and covers all four updatable components in IXIT 6.                |   **PASS**   |
 
-## Required Action Items Prior to Formal Submission
+### Unit Assessment Justification
 
-To achieve a **PASS** verdict for Provision 5.3-13, the following steps must be completed before
-submitting the Technical File to the Testing Laboratory (TL):
+#### Access instructions for Unit a
 
-1. **Update Corporate Lifecycle Page:**
+The **Lifecycle Promises** link resolves to the URL declared in IXIT 2. Users can read the statement
+without connecting to a Gateway. The Wi-Fi hotspot and local network instructions apply to opening
+**Software Update** in the setup wizard. The page also describes automatic installation as an
+option, consistent with IXIT 2.
 
-* Publish an explicit lifecycle commitment for the Ruuvi Gateway on
-  `https://ruuvi.com/terms/lifecycle-promises/`.
-* *Example text:* *"Ruuvi Gateway software components receive security updates and vulnerability
-  maintenance for a minimum of 5 years following the date the product model is placed on the
-  market."*
+#### Public access evidence for Unit b
 
-2. **Update `IXIT 2-UserInfo` Declarations:**
+On 2026-12-22 at 18:54:28 UTC, the runner sent an HTTPS `GET` with TLS certificate verification
+enabled. The server returned 703,856 bytes of `text/html` with no redirects or `WWW-Authenticate`
+challenge. All nine access checks passed. Manual inspection of the response confirmed that the HTML
+contained the Gateway statement and the disclaimer.
 
-* Remove the documentation gap warning note and update the placeholder `? years` string to match the
-  published timeframe value.
+The local evidence file `tests/logs/test_5_3_13_2_b_20261222T185428.285916Z.log` contains the
+request, response and individual check results. The SHA-256 digest of the complete log is
+`c4b1d3d19bcddade7ec53ca4e9b250b81d6e58e9e4697751a55333c6e4279d4c`.
+
+#### Component coverage for Unit c
+
+The phrase “all software on the Gateway that we can update” defines the scope. Ruuvi lists three
+examples. IXIT 6 identifies a fourth updatable component, the second-stage bootloader.
+
+| Component in IXIT 6   | Update mechanism | Basis for inclusion or exclusion                                                 |
+| :-------------------- | :--------------- | :------------------------------------------------------------------------------- |
+| `SoftComp-MainFW`     | Network or USB   | Explicit example — main application firmware on the ESP32.                       |
+| `SoftComp-nRF52FW`    | Network or USB   | Explicit example — nRF52 Bluetooth receiver firmware.                            |
+| `SoftComp-WebUI`      | Network or USB   | Explicit example — web interface for Gateway configuration.                      |
+| `SoftComp-SecondBoot` | USB only         | Covered by the general wording. Ruuvi can replace this bootloader in flash.      |
+| `SoftComp-ROMBoot`    | None             | Excluded because the ESP32 first-stage bootloader resides in immutable mask ROM. |
+
+The [network updater](../../main/fw_update.c) downloads the application, web interface and nRF52
+firmware images. The [USB flashing utility](../../ruuvi_gw_flash.py) also writes `bootloader.bin` at
+flash offset `0x1000` during a full device update. This assessment includes the second-stage
+bootloader on the basis of
+[`UpdMech-USB`](ixit_7-UpdMech.md#id-updmech-usb-local-manual-update-usb). The publication neither
+names the bootloader nor describes a wizard update for it.
+
+**Test Case 5.3-13-2 Verdict** — **PASS**
 
 ---
 
 ## Group Summary
 
-The Ruuvi Gateway currently fails Provision 5.3-13 of `ETSI EN 303 645` due to an open documentation
-gap in `IXIT 2-UserInfo`. While the designated publication URL (
-`https://ruuvi.com/terms/lifecycle-promises/`) is publicly accessible, it does not currently publish
-a binding software update support period for the Ruuvi Gateway. This mandatory requirement must be
-resolved prior to formal compliance certification.
+Users can find and understand the Gateway support period without registering, signing in or paying.
+The published commitment to security updates through at least 2030 covers all four updatable
+components, subject to Ruuvi’s disclaimer.
 
-**Group Verdict**: **FAIL (Mandatory Documentation Gap — Must Resolve Before Submission)**
+Both test cases passed, satisfying the group verdict criteria in [ETSI TS 103 701, clause 4.6, Table
+2][verdicts]. The result supports the **Y** declaration for Provision 5.3-13 in the
+[Ruuvi Gateway ICS](ICS_Ruuvi_Gateway.md). The verdict is limited to publication of the support
+period. Future delivery of updates falls outside its scope.
+
+[verdicts]:
+  https://www.etsi.org/deliver/etsi_ts/103700_103799/103701/02.01.01_60/ts_103701v020101p.pdf#page=22
+
+**Group Verdict** — **PASS**

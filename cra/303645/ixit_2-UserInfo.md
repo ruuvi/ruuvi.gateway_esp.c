@@ -144,22 +144,26 @@ deletion pathways are formally cataloged in the core user manuals and privacy fr
 
 ## Support Period
 
-> **Documentation gap (to be resolved before submission):** The manufacturer publishes lifecycle
-> promises at https://ruuvi.com/terms/lifecycle-promises/, but the Ruuvi Gateway is not currently
-> covered by that page. The support period for the Gateway must be defined and published before
-> submission. A tracking issue should be open before this PR is merged.
+Ruuvi promises **security updates through at least 2030** for all software it can update on the
+Ruuvi Gateway.
 
-The device architecture and core operating components are actively maintained with security-critical
-firmware patches, vulnerability mitigation updates, and functional platform maintenance for a
-minimum duration of **? years after the product model is placed on the commercial market**.
+The [Lifecycle Promises](https://ruuvi.com/terms/lifecycle-promises/) page names the main firmware
+(`SoftComp-MainFW`), the Bluetooth receiver firmware (`SoftComp-nRF52FW`) and the configuration web
+interface (`SoftComp-WebUI`). The broader promise also covers the second-stage bootloader
+(`SoftComp-SecondBoot`), which [IXIT 6-SoftComp](ixit_6-SoftComp.md) lists as updatable only via
+USB. The first-stage bootloader (`SoftComp-ROMBoot`) is immutable and outside the scope.
+
+The page's disclaimer describes Ruuvi's current intentions and allows earlier discontinuation if
+ownership changes, the company ceases operations or a force majeure event occurs.
 
 ## Publication of Support Period
 
-The defined hardware support lifespan metrics and lifecycle commitments are officially published and
-maintained on the manufacturer’s public legal terms portal.
+Open [Lifecycle Promises](https://ruuvi.com/terms/lifecycle-promises/) directly or follow the
+**Lifecycle Promises** link on [Ruuvi's terms page](https://ruuvi.com/terms/). The **Ruuvi Gateway**
+section gives the support period without requiring registration, payment or sign-in.
 
-* **Access Vector:** The support duration statement can be read by users at:
-  * Product Lifecycle Policy: https://ruuvi.com/terms/lifecycle-promises/
+For routine updates, open the Gateway's setup wizard over its Wi-Fi hotspot or the local network.
+Use **Software Update** to check for and install updates. Users can also enable automatic updates.
 
 ## Publication of Vulnerability Disclosure Policy
 
@@ -190,5 +194,5 @@ and update capabilities, managed via secure dual-slot flash layouts (`ota_0` and
 | **Secure Setup Rules**    | Setup Wizard Manual         | https://docs.ruuvi.com/ruuvi-gateway-firmware/gateway-html-pages/access-settings-from-lan    | Wizard execution workflow & physical environment guidance. |
 | **Data & Token Deletion** | Technical & Privacy Manuals | https://docs.ruuvi.com/ruuvi-gateway-firmware/                                               | Physical formatting and cloud deactivation.                |
 | **Model Labeling**        | Casing Enclosure Layout     | Underneath casing structure sticker label                                                    | Direct physical visual identification.                     |
-| **Support Promises**      | Lifecycle Index Page        | https://ruuvi.com/terms/lifecycle-promises/                                                  | Enforces 5-year security patch tracking.                   |
+| **Support Promises**      | Lifecycle Promises — Ruuvi Gateway | https://ruuvi.com/terms/lifecycle-promises/                                                  | Security updates through at least 2030 for all updatable Gateway software.                              |
 | **Vulnerability Gating**  | Security Disclosure Page    | https://ruuvi.com/terms/vulnerability-policy/                                                | Standardized report coordination drop.                     |
