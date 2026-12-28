@@ -74,20 +74,23 @@ The reviewer checked both access routes in
 [Publication of Support Period](ixit_2-UserInfo.md#publication-of-support-period) and compared the
 Gateway entry with [Support Period](ixit_2-UserInfo.md#support-period) in IXIT 2 and the
 [IXIT 6-SoftComp inventory](ixit_6-SoftComp.md#summary-matrix-for-the-technical-file). The
-[Unit b runner](tests/test_5_3_13_2_b.py) independently checked HTTPS access to the direct URL. The
-content assessments for Units a and c used the captured HTML.
+[technical file](evidence/5_3_13_2_20261222.md) records the navigation check, the anonymous HTTPS
+exchange and the captured Gateway statement and disclaimer. The [Unit b runner](tests/test_5_3_13_2_b.py)
+checks the HTTP exchange. The reviewer checks whether the statement is readable without signing in,
+registering or paying.
 
 | Test Unit  | Purpose / Focus                                    | Verification Steps & Observed Status                                                                                         | Unit Verdict |
 | :--------- | :------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------- | :----------: |
 | **Unit a** | **Information Provided as Described**              | The direct URL and the link under **Terms** both led to the lifecycle page containing the **Ruuvi Gateway** section.         |   **PASS**   |
-| **Unit b** | **Unrestricted Public Access**                     | The unauthenticated request returned HTTP 200. The complete statement was readable without registration, sign-in or payment. |   **PASS**   |
+| **Unit b** | **Unrestricted Public Access**                     | The HTTPS checks passed. The reviewer could read the full statement without registration, sign-in or payment.                |   **PASS**   |
 | **Unit c** | **Support Period Defined for Software Components** | The published period through at least 2030 matches IXIT 2 and covers all four updatable components in IXIT 6.                |   **PASS**   |
 
 ### Unit Assessment Justification
 
 #### Access instructions for Unit a
 
-The **Lifecycle Promises** link resolves to the URL declared in IXIT 2. Users can read the statement
+The [navigation check](evidence/5_3_13_2_20261222.md#access-routes) confirms that the
+**Lifecycle Promises** link leads to the URL declared in IXIT 2. Users can read the statement
 without connecting to a Gateway. The Wi-Fi hotspot and local network instructions apply to opening
 **Software Update** in the setup wizard. The page also describes automatic installation as an
 option, consistent with IXIT 2.
@@ -96,17 +99,18 @@ option, consistent with IXIT 2.
 
 On 2026-12-22 at 18:54:28 UTC, the runner sent an HTTPS `GET` with TLS certificate verification
 enabled. The server returned 703,856 bytes of `text/html` with no redirects or `WWW-Authenticate`
-challenge. All nine access checks passed. Manual inspection of the response confirmed that the HTML
-contained the Gateway statement and the disclaimer.
+challenge. All [nine automated checks](evidence/5_3_13_2_20261222.md#runner-results) passed.
 
-The local evidence file `tests/logs/test_5_3_13_2_b_20261222T185428.285916Z.log` contains the
-request, response and individual check results. The SHA-256 digest of the complete log is
-`c4b1d3d19bcddade7ec53ca4e9b250b81d6e58e9e4697751a55333c6e4279d4c`.
+An HTTP 200 response could still be a sign-in page. The reviewer confirmed that the
+[anonymous response](evidence/5_3_13_2_20261222.md#captured-publication) included the full Gateway
+statement and disclaimer as readable page text without requiring registration, authentication or
+payment. The Unit b **PASS** rests on both observations.
 
 #### Component coverage for Unit c
 
-The phrase “all software on the Gateway that we can update” defines the scope. Ruuvi lists three
-examples. IXIT 6 identifies a fourth updatable component, the second-stage bootloader.
+The [captured statement](evidence/5_3_13_2_20261222.md#captured-publication) covers all software
+Ruuvi can update on the Gateway and lists three examples. IXIT 6 identifies a fourth updatable
+component, the second-stage bootloader.
 
 | Component in IXIT 6   | Update mechanism | Basis for inclusion or exclusion                                                 |
 | :-------------------- | :--------------- | :------------------------------------------------------------------------------- |

@@ -383,13 +383,13 @@ purpose.
 - Explicit functional test units enumerated: **117** (one row each).
 - Functional test cases with no explicit test units (fallback `—` rows): **0**.
 - Final table data rows: **117**.
-- Class counts: **AUTO 18**, **HYBRID 66**, **MANUAL 22**, **N/A 9**, **BLOCKED 2**.
+- Class counts: **AUTO 17**, **HYBRID 67**, **MANUAL 22**, **N/A 9**, **BLOCKED 2**.
 
 These totals count the current table, correcting the prior stale 58-case/119-unit summary.
 The 5.5-2-2-A follow-up changes no row classifications and does not constitute a new completeness
-audit against all source test units. The 5.11-1-2-A review moves one unit from AUTO to HYBRID
-because its supported workflow requires hotspot and reset interactions; this changes feasibility
-counts, not the source document's recorded compliance verdicts.
+audit against all source test units. The HYBRID count includes 5.11-1-2 A for its hotspot and
+reset interactions and 5.3-13-2 b for review of anonymous access to the support statement.
+Both changes affect feasibility only. The recorded compliance verdicts stand.
 
 ## Functional test automation feasibility
 
@@ -427,7 +427,7 @@ its endpoint-specific disclosure behavior is itself under test.
 | 5.3-6A-2 | A | Functional Assessment of Automatic Update Controls | [5.3-6A](Self_Assessment_Test_Group_5_3-6A.md#test-case-53-6a-2-functional) | Enable/disable/postpone controls for automatic updates | HYBRID | Enable/disable toggles and polling captures are scriptable, but verifying schedule-window deferral needs a mock update channel and time-shifted observation. |
 | 5.3-6B-2 | A | Functional Assessment of Notification Enable/Disable Controls | [5.3-6B](Self_Assessment_Test_Group_5_3-6B.md#test-case-53-6b-2-functional) | Enable/disable controls for update notifications | HYBRID | Toggle state and rendered notifications are inspectable, but notification content depends on a mocked external version index. |
 | 5.3-13-2 | a | Information Provided as Described | [5.3-13](Self_Assessment_Test_Group_5_3-13.md#test-case-53-13-2-functional) | Gateway support period available as described in IXIT 2 — source PASS | HYBRID | A script can locate the Gateway heading. A reviewer confirms that the access instructions in IXIT 2 lead to the stated information. |
-| 5.3-13-2 | b | Unrestricted Public Access | [5.3-13](Self_Assessment_Test_Group_5_3-13.md#test-case-53-13-2-functional) | Lifecycle page publicly reachable without restriction — source PASS | AUTO | A script can check HTTPS status, redirects, authentication challenges and a non-empty HTML response without interpreting the page text. |
+| 5.3-13-2 | b | Unrestricted Public Access | [5.3-13](Self_Assessment_Test_Group_5_3-13.md#test-case-53-13-2-functional) | Gateway support statement readable without registration, sign-in or payment — source PASS | HYBRID | A script checks HTTPS, redirects, challenges and response format. A reviewer confirms anonymous visitors can read the statement. A sign-in page on the same host can also return HTTP 200. |
 | 5.3-13-2 | c | Support Period Defined for Software Components | [5.3-13](Self_Assessment_Test_Group_5_3-13.md#test-case-53-13-2-functional) | Security updates through at least 2030 for all updatable Gateway software — source PASS | MANUAL | A reviewer compares the published period and scope with IXIT 2 and checks coverage of every updatable component in IXIT 6. |
 | 5.3-14-2 | a | User information access provided as described | [5.3-14](Self_Assessment_Test_Group_5_3-14.md#test-case-53-14-2-functional) | Rationale-for-absence-of-updates resource | N/A | Source declares N/A: the DUT is fully OTA-updatable, so no absence-of-updates resource is required. |
 | 5.3-14-2 | b | Resource accessible without restrictions | [5.3-14](Self_Assessment_Test_Group_5_3-14.md#test-case-53-14-2-functional) | Public access to absence-of-updates rationale | N/A | Source declares N/A: the provision condition is not met because the DUT is updatable. |
