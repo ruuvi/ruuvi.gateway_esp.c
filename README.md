@@ -313,6 +313,37 @@ If the versions are different, ESP32 starts the process of updating the nRF52 fi
 This process can take a long time (approximately 5 minutes) and during this time the red LED will
 flash for 100ms every second.
 
+### If the nRF52 does not respond at startup
+
+The ESP32 checks the nRF52 firmware over SWD, then requests the device ID over UART up to
+three times, waiting one second per attempt. A saved MAC can name the temporary firmware
+update hotspot. The Gateway needs the actual device ID to load its settings, derive credentials
+and start normal network services. The USB serial log shows the ID so you can check it against
+the label on the case.
+
+During an nRF52 firmware update, each wait for the flash controller to become ready has a
+one-second timeout. If the controller stays busy, the update fails. The temporary hotspot
+keeps the final success or failure status available for five seconds so a Web UI client
+polling every three seconds can see it before the hotspot closes.
+
+If the nRF52 firmware check or update fails, or all ID requests time out, the Gateway stops
+normal startup, signals the failure with the red LED and logs it over USB. It preserves the
+saved MAC and configuration and checks the running ESP32 image. Only an actual firmware
+update uses the five-second status window. A failed SWD check or UART timeout goes directly
+to the recovery decision.
+
+- **Firmware pending OTA verification** rolls back immediately if a previous bootable image is available.
+  This can restore service if an update broke nRF52 communication. An older image may still
+  start with a substitute device ID. The failed boot never confirms the pending image.
+- **Confirmed firmware** waits 30 seconds offline with automatic nRF52 resets suspended,
+  then restarts in the same slot and retries.
+- If the OTA state cannot be read reliably, no backup is available, or rollback fails, the
+  Gateway waits the same 30 seconds before restarting. The bootloader marks any image still
+  pending verification as `ABORTED` before selecting a bootable image.
+
+Check power and the SWD and UART connections. Startup resumes on a boot with a valid response.
+Avoid holding CONFIGURE during boot, since that requests a factory reset.
+
 ### Creating a custom default gateway configuration
 
 1. Create copy of "gw_cfg_default" folder, modify gw_cfg_default.json as you require.

@@ -46,6 +46,9 @@ typedef int LibSWD_Data_t;
 
 #define NRF52SWD_SHA256_CALC_TIMEOUT_MS (1000U)
 
+// Allow time for a full flash erase, but let startup recover if NVMC never signals READY.
+#define NRF52SWD_NVMC_READY_TIMEOUT_MS (1000U)
+
 #define NRF52SWD_WRITE_REG_NUM_POLL_RETRIES      (1000)
 #define NRF52SWD_WRITE_REG_DELAY_BETWEEN_POLL_US (100)
 
@@ -468,12 +471,18 @@ NRF52SWD_STATIC
 bool
 nrf51swd_nvmc_wait_while_busy(void)
 {
-    bool result = false;
-    while (!nrf51swd_nvmc_is_ready_or_err(&result))
+    const TickType_t start = xTaskGetTickCount();
+    while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(NRF52SWD_NVMC_READY_TIMEOUT_MS))
     {
+        bool result = false;
+        if (nrf51swd_nvmc_is_ready_or_err(&result))
+        {
+            return result;
+        }
         vTaskDelay(1);
     }
-    return result;
+    LOG_ERR("Timed out waiting for nRF52 NVMC READY after %u ms", NRF52SWD_NVMC_READY_TIMEOUT_MS);
+    return false;
 }
 
 bool

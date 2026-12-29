@@ -14,6 +14,7 @@
 #include "adv_post_green_led.h"
 #include "event_mgr.h"
 #include "gw_cfg_default.h"
+#include "nrf52fw.h"
 
 using namespace std;
 
@@ -66,6 +67,9 @@ enum event_type_e
     EVENT_HISTORY_ADV_POST_TIMERS_POSTPONE_SENDING_STATISTICS,
     EVENT_HISTORY_NETWORK_WATCHDOG_TIMER_START,
     EVENT_HISTORY_NETWORK_WATCHDOG_TIMER_STOP,
+    EVENT_HISTORY_NRF52_RESET_OFF,
+    EVENT_HISTORY_NRF52_CFG_REQ_TIMEOUT,
+    EVENT_HISTORY_NRF52_ACK_TIMEOUT,
 };
 
 typedef struct event_info_t
@@ -217,6 +221,7 @@ public:
     adv_report_t              m_adv_report {};
     bool                      mqtt_publish_adv_res { true };
     bool                      m_network_timeout_check_res { false };
+    bool                      m_nrf52_manual_reset_mode { false };
     adv_post_cfg_cache_t      m_adv_post_cfg_cache {};
     std::vector<event_info_t> m_events_history {};
 };
@@ -732,11 +737,13 @@ adv_post_nrf52_on_sig_nrf52_cfg_update(void)
 void
 adv_post_nrf52_on_sig_nrf52_hw_reset_off(void)
 {
+    g_pTestClass->m_events_history.push_back({ .event_type = EVENT_HISTORY_NRF52_RESET_OFF });
 }
 
 void
 adv_post_nrf52_on_sig_nrf52_cfg_req_timeout(void)
 {
+    g_pTestClass->m_events_history.push_back({ .event_type = EVENT_HISTORY_NRF52_CFG_REQ_TIMEOUT });
 }
 
 void
@@ -752,6 +759,13 @@ adv_post_nrf52_on_sync_ack_cfg(void)
 void
 adv_post_nrf52_on_sync_ack_timeout(void)
 {
+    g_pTestClass->m_events_history.push_back({ .event_type = EVENT_HISTORY_NRF52_ACK_TIMEOUT });
+}
+
+bool
+nrf52fw_get_manual_reset_mode(void)
+{
+    return g_pTestClass->m_nrf52_manual_reset_mode;
 }
 
 void
@@ -1513,6 +1527,25 @@ TEST_F(TestAdvPostSignals, test_adv_post_handle_sig_network_watchdog) // NOLINT
     ASSERT_EQ(EVENT_HISTORY_GATEWAY_RESTART, this->m_events_history[0].event_type);
 
     ASSERT_TRUE(this->m_mem_alloc_trace.is_empty());
+}
+
+TEST_F(TestAdvPostSignals, manual_reset_mode_finishes_current_pulse_and_blocks_timeout_retries)
+{
+    adv_post_state_t state = {};
+    ASSERT_FALSE(adv_post_handle_sig(ADV_POST_SIG_NRF52_CFG_REQ_TIMEOUT, &state));
+    ASSERT_FALSE(adv_post_handle_sig(ADV_POST_SIG_NRF52_ACK_TIMEOUT, &state));
+    ASSERT_EQ(2, m_events_history.size());
+    EXPECT_EQ(EVENT_HISTORY_NRF52_CFG_REQ_TIMEOUT, m_events_history[0].event_type);
+    EXPECT_EQ(EVENT_HISTORY_NRF52_ACK_TIMEOUT, m_events_history[1].event_type);
+
+    m_nrf52_manual_reset_mode = true;
+    m_events_history.clear();
+    ASSERT_FALSE(adv_post_handle_sig(ADV_POST_SIG_NRF52_HW_RESET_OFF, &state));
+    ASSERT_FALSE(adv_post_handle_sig(ADV_POST_SIG_NRF52_CFG_REQ_TIMEOUT, &state));
+    ASSERT_FALSE(adv_post_handle_sig(ADV_POST_SIG_NRF52_ACK_TIMEOUT, &state));
+    ASSERT_EQ(1, m_events_history.size());
+    EXPECT_EQ(EVENT_HISTORY_NRF52_RESET_OFF, m_events_history[0].event_type);
+    EXPECT_TRUE(m_mem_alloc_trace.is_empty());
 }
 
 TEST_F(TestAdvPostSignals, test_adv_post_handle_sig_task_watchdog_feed) // NOLINT

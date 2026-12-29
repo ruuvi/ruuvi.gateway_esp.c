@@ -1,5 +1,5 @@
 /**
- * @file test_bin2hex.cpp
+ * @file test_nrf52swd.cpp
  * @author TheSomeMan
  * @date 2020-08-27
  * @copyright Ruuvi Innovations Ltd, license BSD-3-Clause.
@@ -245,7 +245,8 @@ public:
     uint32_t      m_malloc_fail_on_cnt;
     MemAllocTrace m_mem_alloc_trace;
 
-    uint32_t m_vTaskDelay_cnt;
+    uint32_t   m_vTaskDelay_cnt;
+    TickType_t m_ticks {};
 
     gpio_config_t m_gpio_config[64];
     esp_err_t     m_gpio_config_result;
@@ -298,9 +299,10 @@ public:
 
     uint32_t m_nvmc_reg_ready_cnt;
     uint32_t m_nvmc_reg_ready_cnt_before_fail;
+    uint32_t m_nvmc_busy_reads_after_erase {};
 
     uint32_t m_nvmc_reg_config_cnt_before_fail;
-    uint32_t m_nvmc_reg_erase_all_cnt_before_fail;
+    uint32_t m_nvmc_reg_erase_all_cnt_before_fail {};
 
     bool
     write_flash(const uint32_t addr, const uint32_t num_words, const uint32_t* p_buf)
@@ -325,6 +327,7 @@ public:
                     return false;
                 }
             }
+            this->m_nvmc_reg_ready_cnt = this->m_nvmc_busy_reads_after_erase;
         }
         return true;
     }
@@ -363,12 +366,13 @@ void
 vTaskDelay(const TickType_t xTicksToDelay)
 {
     g_pTestClass->m_vTaskDelay_cnt += 1;
+    g_pTestClass->m_ticks += xTicksToDelay;
 }
 
 TickType_t
 xTaskGetTickCount(void)
 {
-    return 0;
+    return g_pTestClass->m_ticks;
 }
 
 void*
@@ -1349,6 +1353,47 @@ TEST_F(TestNRF52Swd, nrf52swd_nrf52swd_erase_all_ok) // NOLINT
 
     TEST_CHECK_LOG_RECORD(ESP_LOG_INFO, "nRF52: Erase all flash");
     ASSERT_TRUE(esp_log_wrapper_is_empty());
+}
+
+TEST_F(TestNRF52Swd, erase_all_times_out_if_nvmc_stays_busy_across_tick_wrap)
+{
+    ASSERT_TRUE(nrf52swd_init());
+    esp_log_wrapper_clear();
+
+    constexpr TickType_t timeout_ticks = pdMS_TO_TICKS(1000);
+    m_ticks                            = portMAX_DELAY - (timeout_ticks / 2U);
+    m_nvmc_busy_reads_after_erase      = UINT32_MAX;
+    // Allow the first READY check and all busy polls. Cap reads so a missing timeout fails the test promptly.
+    m_nvmc_reg_ready_cnt_before_fail = timeout_ticks + 2U;
+
+    ASSERT_FALSE(nrf52swd_erase_all());
+    EXPECT_EQ(timeout_ticks, m_vTaskDelay_cnt);
+    EXPECT_EQ(2U, m_memSegmentsWrite.size());
+    TEST_CHECK_LOG_RECORD(ESP_LOG_INFO, "nRF52: Erase all flash");
+    TEST_CHECK_LOG_RECORD(ESP_LOG_ERROR, "Timed out waiting for nRF52 NVMC READY after 1000 ms");
+    TEST_CHECK_LOG_RECORD_WITH_FUNC(
+        ESP_LOG_ERROR,
+        "nrf52swd_erase_all",
+        "nrf51swd_nvmc_wait_while_busy failed, err=-1");
+    EXPECT_TRUE(esp_log_wrapper_is_empty());
+    EXPECT_TRUE(m_mem_alloc_trace.is_empty());
+}
+
+TEST_F(TestNRF52Swd, write_flash_accepts_ready_on_last_poll_before_timeout)
+{
+    ASSERT_TRUE(nrf52swd_init());
+    esp_log_wrapper_clear();
+
+    constexpr TickType_t timeout_ticks = pdMS_TO_TICKS(1000);
+    m_nvmc_reg_ready_cnt               = timeout_ticks - 1U;
+    m_nvmc_reg_ready_cnt_before_fail   = timeout_ticks + 1U;
+
+    constexpr uint32_t word = 0x12345678U;
+    ASSERT_TRUE(nrf52swd_write_flash(0x00010000U, 1U, &word));
+    EXPECT_EQ(timeout_ticks - 1U, m_vTaskDelay_cnt);
+    EXPECT_EQ(3U, m_memSegmentsWrite.size());
+    EXPECT_TRUE(esp_log_wrapper_is_empty());
+    EXPECT_TRUE(m_mem_alloc_trace.is_empty());
 }
 
 TEST_F(TestNRF52Swd, nrf52swd_nrf52swd_erase_all_fail_on_first_wait) // NOLINT

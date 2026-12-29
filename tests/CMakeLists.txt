@@ -96,6 +96,7 @@ add_subdirectory(test_mqtt_json)
 add_subdirectory(test_nrf52fw)
 add_subdirectory(test_nrf52swd)
 add_subdirectory(test_ruuvi_auth)
+add_subdirectory(test_ruuvi_gateway_main)
 add_subdirectory(test_ruuvi_nvs)
 add_subdirectory(test_http_stream_reader_nvs)
 add_subdirectory(test_time_str)
@@ -305,6 +306,11 @@ add_test(NAME test_nrf52swd
 add_test(NAME test_ruuvi_auth
         COMMAND ruuvi_gateway_esp-test-ruuvi_auth
             --gtest_output=xml:$<TARGET_FILE_DIR:ruuvi_gateway_esp-test-ruuvi_auth>/gtestresults.xml
+)
+
+add_test(NAME test_ruuvi_gateway_main
+        COMMAND ruuvi_gateway_esp-test-ruuvi_gateway_main
+            --gtest_output=xml:$<TARGET_FILE_DIR:ruuvi_gateway_esp-test-ruuvi_gateway_main>/gtestresults.xml
 )
 
 add_test(NAME test_ruuvi_nvs
