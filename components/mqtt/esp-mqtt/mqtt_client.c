@@ -1001,7 +1001,7 @@ static esp_err_t mqtt_write_data(esp_mqtt_client_handle_t client)
 
 static esp_err_t esp_mqtt_dispatch_event_with_msgid(esp_mqtt_client_handle_t client)
 {
-    client->event.msg_id = mqtt_get_id(client->mqtt_state.in_buffer, client->mqtt_state.in_buffer_length);
+    client->event.msg_id = mqtt_get_id(client->mqtt_state.in_buffer, client->mqtt_state.in_buffer_read_len);
     return esp_mqtt_dispatch_event(client);
 }
 
@@ -1085,7 +1085,8 @@ post_data_event:
             MQTT_LOGE("%s: esp_transport_read: no data", __func__);
             return ESP_FAIL;
         }
-        msg_read_len += (size_t)rlen;
+        msg_data_len = (size_t)rlen;
+        msg_read_len += msg_data_len;
         goto post_data_event;
     }
     return ESP_OK;
