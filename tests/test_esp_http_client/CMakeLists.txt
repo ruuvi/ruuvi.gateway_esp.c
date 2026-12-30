@@ -5,6 +5,8 @@ set(ProjectId ruuvi_gateway_esp-test-esp_http_client)
 
 add_executable(${ProjectId}
         test_esp_http_client.cpp
+        http_client_fixture.hpp
+        test_http_transactions.cpp
         test_http_header.cpp
         tcp_transport_stub.c
         tcp_transport_stub.h
@@ -92,4 +94,5 @@ target_link_options(${ProjectId} PRIVATE
         "-Wl,--wrap=strdup"
         "-Wl,--wrap=asprintf"
         "-Wl,--wrap=vasprintf"
+        "-Wl,--wrap=http_stream_reader_wrap_read_string"
 )
