@@ -106,11 +106,29 @@ after forcing short writes.
   is defined but is not the normal FIN return here. Check completeness separately
   for truncated downloads.
 
+## Cleanup on initialization and URL errors
+
+[#1722](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1722) fixes two HTTP
+client leaks that could accumulate across retries.
+[`esp_transport_list_add`](../../components/tcp_transport/transport.c)
+allocates the scheme name before inserting the handle. Until insertion succeeds,
+`esp_http_client_init` owns the new TCP or TLS transport and must destroy it on
+failure. The list still cleans up any previously registered handles. The
+[transport initializer](transport.md) has its own cleanup before it returns a handle.
+
+`esp_http_client_set_url` saves a copy of the previous hostname. Rejecting a host
+longer than 253 bytes must free that copy, return `ESP_ERR_INVALID_ARG` and leave
+the previous URL usable.
+
 ## Upgrade checks
 
 Start with [test_esp_http_client](../../tests/test_esp_http_client/CMakeLists.txt).
 It compiles the local client, header generator, selected crypto and transport files and a
-transport stub. Use the expected wire requests to compare a replacement. Also run
+transport stub. In `test_http_transactions.cpp`, the initialization tests inject
+failures while allocating reader contexts, transports, buffers and headers, then
+check for outstanding allocations. The oversized-host test checks both initial
+configuration and replacement of a working URL. Use the expected wire requests
+to compare a replacement. Also run
 [test_http_stream_reader_nvs](../../tests/test_http_stream_reader_nvs/),
 [test_http_post_event_handler](../../tests/test_http_post_event_handler/) and the
 [test_http_check_post_advs](../../tests/test_http_check_post_advs/) and

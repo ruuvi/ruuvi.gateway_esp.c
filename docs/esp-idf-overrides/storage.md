@@ -90,6 +90,13 @@ skip preceding chunks and copy only intersections. [Page](../../components/nvs_f
 computes the CRC incrementally over the stored bytes of each item it reads, including
 bytes outside the requested slice. No new on-flash record format was introduced.
 
+Before [#1724](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1724), an unaligned
+read ending within its first 32-byte entry could advance the source by too few
+bytes. The CRC then included padding in the final entry. A false mismatch caused
+`Page::readItem` to erase a valid item. The fix advances the source and CRC by
+all stored bytes in each entry, excluding padding. Only the overlap with the
+requested window advances the destination.
+
 The public header exposes `NVS_ENTRY_SIZE=32`, `NVS_ENTRY_COUNT=126` and
 `NVS_CHUNK_MAX_SIZE=4000`. [gw_cfg_storage.c](../../main/gw_cfg_storage.c) enforces
 that limit including the terminator when writing a string. Recheck it against the
@@ -106,9 +113,12 @@ The string variant has direct component tests.
 
 - [Component tests](../../components/nvs_flash/test_nvs_host/test_nvs.cpp) cover boundaries,
   length queries, errors and byte-by-byte reconstruction of a large blob and a maximum-size
-  string. The local Makefile uses `IDF_PATH` for external test dependencies. See
-  [NVS CI](../../.github/workflows/test-nvs_flash.yml).
+  string. The #1724 regression reads three bytes at offset 5 of a 97-byte item,
+  then corrupts a later entry and expects `ESP_ERR_NVS_NOT_FOUND` on the same
+  read. Other cases check the bytes surrounding the destination when a request
+  crosses one or two chunk boundaries. The local Makefile uses `IDF_PATH` for
+  external test dependencies. See [NVS CI](../../.github/workflows/test-nvs_flash.yml).
 - [test_http_stream_reader_nvs](../../tests/test_http_stream_reader_nvs/) checks the
-  consumer. Also exercise an unaligned range spanning two chunks, a corrupt item, missing
-  keys and existing gateway partitions. Compare assembled bytes and peak RAM to the
-  current implementation before replacing this extension.
+  consumer. Also exercise missing keys and existing gateway partitions. Compare
+  assembled bytes and peak RAM to the current implementation before replacing this
+  extension.

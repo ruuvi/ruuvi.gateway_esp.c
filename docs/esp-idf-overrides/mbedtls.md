@@ -94,6 +94,11 @@ generation and custom CA selection when replacing this component.
   sanitizer, reduced-size and variable-buffer SSL scripts in the nested library.
   [Preallocated buffer cases](../../components/mbedtls/mbedtls/tests/suites/test_suite_ssl_pre_allocated_buffers.data)
   include partial preallocation, zeroing, custom sizes and fallback allocation.
+  [#1725](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1725) adds six cases
+  for mixed ownership, asymmetric sizes and wiping on reset and free. Three
+  [SSL cases](../../components/mbedtls/mbedtls/tests/suites/test_suite_ssl.data)
+  check hostname replacement and clearing, TLS 1.2 and 1.3 ticket serialization
+  at the size limit and oversized TLS 1.3 tickets.
 - On a gateway measure minimum free heap, largest free block and task stack headroom
   through repeated simultaneous HTTPS and MQTTS reconnects, then a redirected large
   download and relay restart. Compare against the current firmware on the same device.

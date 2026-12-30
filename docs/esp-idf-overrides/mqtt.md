@@ -77,12 +77,30 @@ could trigger a watchdog reboot during validation or reconfiguration.
    documents these results. The gateway restarts on failed destruction, including failed
    cleanup after a start error. Normal stop releases the shared buffer after destruction.
 
+## Receive lengths and packet identifiers
+
+In [mqtt_client.c](../../components/mqtt/esp-mqtt/mqtt_client.c), `deliver_publish`
+checks the signed result of each continuation read. A negative or zero read fails
+delivery (`855a72a4`, #1161). [#1723](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1723)
+also uses each positive result for the next `MQTT_EVENT_DATA` length and advances
+the byte count by that amount. Reusing the first fragment's length truncated longer
+fragments and exposed stale bytes on shorter ones.
+
+`esp_mqtt_dispatch_event_with_msgid` passes `in_buffer_read_len` to `mqtt_get_id`.
+The input buffer can hold bytes from an earlier packet beyond that limit. A truncated
+PUBACK must never borrow those bytes to produce a message ID.
+
+Keep the host cases in `tests/test_mqtt_client/test_mqtt_client.cpp`. With a 16-byte
+buffer and a five-byte header, a 32-byte payload arrives in pieces of 11, 16 and 5
+bytes at offsets 0, 11 and 27. Check the reconstructed payload, offsets and total
+length, as well as zero and negative reads and complete, duplicate and truncated
+acknowledgements.
+
 ## Error reporting and checks
 
-`deliver_publish` tests the **signed** result of continuation reads before counting
-bytes. A negative or zero read fails delivery (`855a72a4`, #1161). Read diagnostics
-translate transport codes (`2ac06267`, `a8741b17`). The error event carries the ESP
-error, TLS code and flags, socket error or broker refusal. `mqtt_get_error_code` and
+Read diagnostics translate transport codes (`2ac06267`, `a8741b17`). The error
+event carries the ESP error, TLS code and flags, socket error or broker refusal.
+`mqtt_get_error_code` and
 [http_check_mqtt.c](../../main/http_check_mqtt.c) distinguish DNS, connection and
 authentication failures for validation. `esp_transport_get_errno` consumes the stored
 value. If enabling the newer feature guard, check the second read in

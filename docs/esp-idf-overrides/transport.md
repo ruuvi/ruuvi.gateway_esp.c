@@ -69,6 +69,18 @@ A zero value changes meaning across this boundary.
   `Ruuvi Gateway Websocket Client` (`f616fdd6`, #710) and describes errors in upgrade,
   header, mask and payload reads (`1404bdea`, #1162). Exercise both WS and WSS via MQTT.
 
+### Cleanup before a transport is registered
+
+TCP and TLS share `esp_transport_base_init`. It allocates a handle, a foundation
+with separate error storage, then the connection context. If that last allocation
+fails, the normal destroy callback has yet to be installed.
+[#1722](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1722) calls
+[`esp_transport_destroy_foundation_transport`](../../components/tcp_transport/transport_internal.c)
+to free both the error handle and its owner before freeing the transport.
+The [HTTP host tests](http-client.md) use a stub for this step. Also inject a
+context allocation failure in the real initializer and check for heap loss
+over repeated TCP and TLS attempts.
+
 ### Session tickets
 
 The goal is to resume frequent HTTPS posts while limiting allocation churn and

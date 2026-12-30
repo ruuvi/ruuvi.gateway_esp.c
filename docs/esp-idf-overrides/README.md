@@ -1,7 +1,8 @@
 # ESP-IDF component overrides in Ruuvi Gateway
 
-Start here before upgrading to ESP-IDF 6.x. These notes describe the ESP32 unicore
-firmware at gateway commit `1df68b5c835d0dfb27a971575b70514ebb607642`. The
+Start here before upgrading to ESP-IDF 6.x. The source comparison uses the ESP32
+unicore firmware at gateway commit `1df68b5c835d0dfb27a971575b70514ebb607642`.
+The guides also cover the [subsequent fixes](#fixes-after-the-comparison-revision). The
 [root build](../../CMakeLists.txt) pins **ESP-IDF v4.2.5**
 (`d1503315ded139923a1bdd9b280f320c58f90aac`). Several components came from other
 releases. Comparing everything directly with v4.2.5 would attribute upstream changes
@@ -34,6 +35,17 @@ sources in `$IDF_PATH`. A missing local file can still be part of the firmware.
 | [`soc`](../../components/soc/) | Mixed, v4.2.5 | [Distinguish oversized Ethernet frames from busy DMA descriptors](diagnostics-and-ethernet.md) |
 | [`tcp_transport`](../../components/tcp_transport/) | v5.1.2 backport | [Track I/O progress, TLS tickets, WebSocket failures and transport errors](transport.md) |
 | [`wpa_supplicant`](../../components/wpa_supplicant/) | Mixed, v4.2.5 and v5.1.2 | [Keep the v4 Wi-Fi driver compatible with the imported crypto code](wifi-and-discovery.md) |
+
+## Fixes after the comparison revision
+
+Preserve these behaviors when porting the overrides. The comparison revision
+predates all three fixes, so use the integrated firmware revision for regression tests.
+
+| Pull request | Behavior to preserve |
+| --- | --- |
+| [#1722](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1722) | [HTTP](http-client.md) releases unregistered transports and temporary hostnames on failure. [TCP and TLS](transport.md) release error storage on partial initialization. |
+| [#1723](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1723) | [MQTT](mqtt.md) uses actual receive lengths for PUBLISH fragments and packet identifiers. |
+| [#1724](https://github.com/ruuvi/ruuvi.gateway_esp.c/pull/1724) | [NVS](storage.md) verifies every stored byte of each item read, excluding padding, even for a short slice. |
 
 ## How to use the inventory during the upgrade
 
@@ -72,7 +84,8 @@ reference for binary size, memory use or runtime behavior.
 
 Run these Bash commands in the gateway root with a clean, recursive v4.2.5 checkout
 at `$IDF_PATH`. The commands use the documented firmware revision so the comparisons
-remain reproducible after the port. Use `HEAD` in its place to check later work.
+remain reproducible after the port. To include the fixes above, set `gw` to a
+revision containing all three changes, such as `HEAD` after they merge.
 
 ```bash
 gw=1df68b5c835d0dfb27a971575b70514ebb607642
