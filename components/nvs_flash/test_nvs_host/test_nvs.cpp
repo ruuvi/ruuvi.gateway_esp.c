@@ -1237,6 +1237,11 @@ TEST_CASE("Page partial reads check the CRC of bytes outside the requested range
     REQUIRE(read_slice() == ESP_OK);
     CHECK(memcmp(out, blob + 5, sizeof(out)) == 0);
 
+    // Confirm the short read left the entire item intact before corrupting it.
+    uint8_t readback[sizeof(blob)] = {};
+    REQUIRE(page.readItem(1, ItemType::BLOB, "key", readback, sizeof(readback)) == ESP_OK);
+    REQUIRE(memcmp(readback, blob, sizeof(blob)) == 0);
+
     // Page header and bitmap occupy 64 bytes. Skip the item header and
     // overwrite part of the third data entry, beyond the requested slice.
     uint32_t zeros = 0;
