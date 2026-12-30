@@ -2,6 +2,20 @@
 
 This directory contains description of integration tests for Ruuvi Gateway.
 
+The [Linux bench service](bench_service.md) handles privileged network operations
+for CRA and guide tests. See the guide for installation, access checks and removal.
+GitHub Actions runs the
+[offline bench checks](bench_service.md#check-the-files-without-installing)
+without installing the service or connecting to a Gateway.
+The `tst-XXX.sh` scripts below do not require the service.
+
+To [validate the installed bench service](bench_service.md#validate-a-full-installation-on-the-bench),
+use a configured Gateway and skip the generic preparation below. Start with
+`/usr/bin/python3 -E -S -B validate_bench_service.py --check` in this directory.
+Only `--live` takes over the spare adapter. Both modes save a
+[private log and JSON report](bench_service.md#private-results). Live runs can also
+[capture UART output](bench_service.md#optional-uart-capture) with `--uart`.
+
 ## Preparation of the environment
 
 1. Install Ruuvi Gateway firmware on the Gateway.
