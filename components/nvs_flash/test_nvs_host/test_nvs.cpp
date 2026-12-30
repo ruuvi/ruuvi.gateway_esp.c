@@ -1163,6 +1163,78 @@ TEST_CASE("nvs_get_blob_partial byte-by-byte on large blob", "[nvs]")
     TEST_ESP_OK(nvs_flash_deinit_partition(NVS_DEFAULT_PART_NAME));
 }
 
+TEST_CASE("nvs_get_blob_partial reads across flash chunks without touching adjacent bytes", "[nvs]")
+{
+    const uint32_t sectors = 8;
+    SpiFlashEmulator emu(sectors);
+    emu.setBounds(0, sectors);
+    for (uint32_t i = 0; i < sectors; ++i) {
+        TEST_ESP_OK(spi_flash_erase_sector(i));
+    }
+    REQUIRE(nvs_flash_init_custom(NVS_DEFAULT_PART_NAME, 0, sectors) == ESP_OK);
+    nvs_handle_t handle;
+    REQUIRE(nvs_open("test_ns", NVS_READWRITE, &handle) == ESP_OK);
+
+    const size_t size = 2 * NVS_CHUNK_MAX_SIZE + 117;
+    uint8_t blob[size];
+    for (size_t i = 0; i < size; ++i) {
+        blob[i] = static_cast<uint8_t>(i * 17 + i / NVS_ENTRY_SIZE);
+    }
+    REQUIRE(nvs_set_blob(handle, "blob", blob, size) == ESP_OK);
+
+    // The namespace consumes space on the first page. Span both sides of
+    // each boundary, including a single request that crosses two boundaries.
+    struct Window {
+        size_t offset;
+        size_t length;
+    };
+    const Window windows[] = {
+        {NVS_ENTRY_SIZE - 1, 3},
+        {NVS_CHUNK_MAX_SIZE - 128, 257},
+        {2 * NVS_CHUNK_MAX_SIZE - 128, 245},
+        {NVS_CHUNK_MAX_SIZE - 128, NVS_CHUNK_MAX_SIZE + 245},
+        {size - 7, 7},
+    };
+    uint8_t buffer[size + 2];
+    for (const auto& window : windows) {
+        CAPTURE(window.offset);
+        CAPTURE(window.length);
+        memset(buffer, 0xa5, sizeof(buffer));
+        size_t len = window.length;
+        TEST_ESP_OK(nvs_get_blob_partial(handle, "blob", buffer + 1, &len, window.offset));
+        CHECK(len == window.length);
+        CHECK(memcmp(buffer + 1, blob + window.offset, window.length) == 0);
+        CHECK(buffer[0] == 0xa5);
+        CHECK(buffer[window.length + 1] == 0xa5);
+    }
+    nvs_close(handle);
+    TEST_ESP_OK(nvs_flash_deinit_partition(NVS_DEFAULT_PART_NAME));
+}
+
+TEST_CASE("Page partial reads check the CRC of bytes outside the requested range", "[nvs]")
+{
+    SpiFlashEmulator emu(4);
+    Page page;
+    REQUIRE(page.load(0) == ESP_OK);
+    uint8_t blob[3 * NVS_ENTRY_SIZE + 1];
+    memset(blob, 0x5a, sizeof(blob));
+    REQUIRE(page.writeItem(1, ItemType::BLOB, "key", blob, sizeof(blob)) == ESP_OK);
+
+    uint8_t out[3] = {};
+    const auto read_slice = [&]() {
+        return page.readItem(1, ItemType::BLOB, "key", out, sizeof(out),
+                             Page::CHUNK_ANY, VerOffset::VER_ANY, true, 5);
+    };
+    REQUIRE(read_slice() == ESP_OK);
+    CHECK(memcmp(out, blob + 5, sizeof(out)) == 0);
+
+    // Page header and bitmap occupy 64 bytes. Skip the item header and
+    // overwrite part of the third data entry, beyond the requested slice.
+    uint32_t zeros = 0;
+    emu.write(64 + 3 * NVS_ENTRY_SIZE, &zeros, sizeof(zeros));
+    TEST_ESP_ERR(ESP_ERR_NVS_NOT_FOUND, read_slice());
+}
+
 TEST_CASE("nvs iterators tests", "[nvs]")
 {
     SpiFlashEmulator emu(5);

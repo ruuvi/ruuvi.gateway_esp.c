@@ -321,35 +321,20 @@ esp_err_t Page::readItem(uint8_t nsIndex, ItemType datatype, const char* key,
         if (rc != ESP_OK) {
             return rc;
         }
-        crc32 = crc32_le(crc32, ditem.rawData, (left < ENTRY_SIZE) ? left : ENTRY_SIZE);
-        if (srcOffset < dataOffset) {
-            const size_t leftSkip = dataOffset - srcOffset;
-            if (leftSkip >= ENTRY_SIZE) {
-                srcOffset += ENTRY_SIZE;
-                left -= ENTRY_SIZE;
-            } else {
-                size_t willCopy = ENTRY_SIZE - leftSkip;
-                willCopy = (left < willCopy)?left:willCopy;
-                const size_t leftToCopy = dataSize - bytesCopied;
-                willCopy = (leftToCopy < willCopy)?leftToCopy:willCopy;
-                memcpy(dst, ditem.rawData + leftSkip, willCopy);
-                srcOffset += leftSkip + willCopy;
-                left -= leftSkip + willCopy;
-                bytesCopied += willCopy;
-                dst += willCopy;
-            }
-        } else {
-            const size_t bytesToHandle = (left < ENTRY_SIZE)?left:ENTRY_SIZE;
-            const size_t leftToCopy = dataSize - bytesCopied;
-            if (leftToCopy > 0) {
-                const size_t willCopy = (leftToCopy < bytesToHandle)?leftToCopy:bytesToHandle;
-                memcpy(dst, ditem.rawData, willCopy);
-                dst += willCopy;
-                bytesCopied += willCopy;
-            }
-            srcOffset += bytesToHandle;
-            left -= bytesToHandle;
+        // The CRC covers all stored bytes, even when the requested slice
+        // ends partway through this entry. Exclude padding in the last entry.
+        const size_t entryBytes = (left < ENTRY_SIZE) ? left : ENTRY_SIZE;
+        crc32 = crc32_le(crc32, ditem.rawData, entryBytes);
+        const size_t skip = (dataOffset > srcOffset) ? dataOffset - srcOffset : 0;
+        if (skip < entryBytes && bytesCopied < dataSize) {
+            const size_t available = entryBytes - skip;
+            const size_t remaining = dataSize - bytesCopied;
+            const size_t count = (available < remaining) ? available : remaining;
+            memcpy(dst + bytesCopied, ditem.rawData + skip, count);
+            bytesCopied += count;
         }
+        srcOffset += entryBytes;
+        left -= entryBytes;
     }
     if (crc32 != item.varLength.dataCrc32) {
         rc = eraseEntryAndSpan(index);
