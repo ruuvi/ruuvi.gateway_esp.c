@@ -278,3 +278,93 @@ exit:
     USE_PSA_DONE();
 }
 /* END_CASE */
+
+/* BEGIN_CASE depends_on:MBEDTLS_SSL_CLI_C */
+void ssl_buffer_ownership_on_reset(int provide_input, int provide_output,
+                                   int input_len, int output_len)
+{
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    unsigned char *input = NULL;
+    unsigned char *output = NULL;
+    size_t in_size, out_size;
+
+    mbedtls_ssl_init(&ssl);
+    mbedtls_ssl_config_init(&conf);
+    USE_PSA_INIT();
+
+    TEST_ASSERT(mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
+                                            MBEDTLS_SSL_TRANSPORT_STREAM,
+                                            MBEDTLS_SSL_PRESET_DEFAULT) == 0);
+#if defined(MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH)
+    conf.ssl_in_content_len = input_len;
+    conf.ssl_out_content_len = output_len;
+#endif
+    if (input_len == 0) {
+        input_len = MBEDTLS_SSL_IN_CONTENT_LEN;
+    }
+    if (output_len == 0) {
+        output_len = MBEDTLS_SSL_OUT_CONTENT_LEN;
+    }
+    in_size = MBEDTLS_SSL_IN_BUFFER_LEN_CALC(input_len);
+    out_size = MBEDTLS_SSL_OUT_BUFFER_LEN_CALC(output_len);
+
+    /* A trailing guard catches even a one-byte overwrite of the adjacent
+     * relay buffer. ASan checks the allocation boundaries as well. */
+    if (provide_input) {
+        TEST_ASSERT((input = mbedtls_calloc(1, in_size + 1)) != NULL);
+        input[in_size] = 0x5a;
+        conf.p_ssl_in_buf = input;
+    }
+    if (provide_output) {
+        TEST_ASSERT((output = mbedtls_calloc(1, out_size + 1)) != NULL);
+        output[out_size] = 0xa5;
+        conf.p_ssl_out_buf = output;
+    }
+    TEST_ASSERT(mbedtls_ssl_setup(&ssl, &conf) == 0);
+
+    for (int pass = 0; pass < 2; pass++) {
+        TEST_ASSERT(ssl.in_buf != NULL && ssl.out_buf != NULL);
+        TEST_ASSERT(ssl.flag_in_buf_pre_allocated == provide_input);
+        TEST_ASSERT(ssl.flag_out_buf_pre_allocated == provide_output);
+        TEST_ASSERT(!provide_input || ssl.in_buf == input);
+        TEST_ASSERT(!provide_output || ssl.out_buf == output);
+        /* The advertised fragment limit can be smaller than the input buffer. */
+        TEST_EQUAL(mbedtls_ssl_get_in_content_len(&ssl), input_len);
+        TEST_EQUAL(mbedtls_ssl_get_out_content_len(&ssl), output_len);
+#if defined(MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH)
+        TEST_EQUAL(ssl.in_buf_len, in_size);
+        TEST_EQUAL(ssl.out_buf_len, out_size);
+#endif
+
+        /* Fill after setup so that zeroing by setup cannot mask a missing wipe. */
+        memset(ssl.in_buf, 0x33, in_size);
+        memset(ssl.out_buf, 0xcc, out_size);
+        if (pass == 0) {
+            TEST_ASSERT(mbedtls_ssl_session_reset(&ssl) == 0);
+        } else {
+            mbedtls_ssl_free(&ssl);
+        }
+
+        if (provide_input) {
+            TEST_EQUAL(input[in_size], 0x5a);
+            for (size_t i = 0; i < in_size; i++) {
+                TEST_EQUAL(input[i], 0);
+            }
+        }
+        if (provide_output) {
+            TEST_EQUAL(output[out_size], 0xa5);
+            for (size_t i = 0; i < out_size; i++) {
+                TEST_EQUAL(output[i], 0);
+            }
+        }
+    }
+
+exit:
+    mbedtls_ssl_free(&ssl);
+    mbedtls_ssl_config_free(&conf);
+    mbedtls_free(input);
+    mbedtls_free(output);
+    USE_PSA_DONE();
+}
+/* END_CASE */
