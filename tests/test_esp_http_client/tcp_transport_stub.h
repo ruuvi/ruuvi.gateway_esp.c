@@ -9,10 +9,14 @@
 #define RUUVI_GATEWAY_ESP_HTTP_CLIENT_TESTS_TCP_TRANSPORT_STUB_H
 
 #include "esp_transport.h"
+#include "esp_tls.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+const esp_tls_cfg_t*
+tcp_transport_stub_get_config(esp_transport_handle_t t);
 
 extern esp_transport_sync_connect_result_e
 tcp_connect(esp_transport_handle_t t, const char* host, int port, int timeout_ms);
