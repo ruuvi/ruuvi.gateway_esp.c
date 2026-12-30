@@ -7,6 +7,7 @@
 
 #include "nrf52swd.h"
 #include <stdbool.h>
+#include <esp_attr.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <driver/spi_master.h>
@@ -15,6 +16,7 @@
 #include "libswd.h"
 #include "ruuvi_board_gwesp.h"
 #include "gpio_switch_ctrl.h"
+#include "nrf52_boot_fault.h"
 
 #if RUUVI_TESTS_NRF52SWD
 #define LOG_LOCAL_LEVEL LOG_LEVEL_DEBUG
@@ -467,15 +469,22 @@ nrf51swd_nvmc_is_ready_or_err(bool* p_result)
     return false;
 }
 
-NRF52SWD_STATIC
-bool
-nrf51swd_nvmc_wait_while_busy(void)
+// Inline the loop so the normal and simulated waits share one implementation
+// without adding a stack frame to production flash operations.
+FORCE_INLINE_ATTR bool
+nrf52swd_wait_for_nvmc(const bool force_busy)
 {
     const TickType_t start = xTaskGetTickCount();
     while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(NRF52SWD_NVMC_READY_TIMEOUT_MS))
     {
         bool result = false;
-        if (nrf51swd_nvmc_is_ready_or_err(&result))
+        bool done   = nrf51swd_nvmc_is_ready_or_err(&result);
+        // Ignore READY only for this simulated wait. A read error still ends the wait immediately.
+        if (force_busy && result)
+        {
+            done = false;
+        }
+        if (done)
         {
             return result;
         }
@@ -483,6 +492,22 @@ nrf51swd_nvmc_wait_while_busy(void)
     }
     LOG_ERR("Timed out waiting for nRF52 NVMC READY after %u ms", NRF52SWD_NVMC_READY_TIMEOUT_MS);
     return false;
+}
+
+void
+nrf52swd_inject_nvmc_busy(void)
+{
+    if (NRF52_FAULT_NVMC_BUSY == g_nrf52_configured_fault)
+    {
+        (void)nrf52swd_wait_for_nvmc(true);
+    }
+}
+
+NRF52SWD_STATIC
+bool
+nrf51swd_nvmc_wait_while_busy(void)
+{
+    return nrf52swd_wait_for_nvmc(false);
 }
 
 bool

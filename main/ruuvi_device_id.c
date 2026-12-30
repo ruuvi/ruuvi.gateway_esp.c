@@ -10,6 +10,7 @@
 #include <esp_attr.h>
 #include "os_mutex.h"
 #include "api.h"
+#include "nrf52_boot_fault.h"
 #include "ruuvi_endpoint_ca_uart.h"
 
 #define LOG_LOCAL_LEVEL LOG_LEVEL_INFO
@@ -47,6 +48,13 @@ ruuvi_device_id_deinit(void)
 void
 ruuvi_device_id_set(const nrf52_device_id_t* const p_nrf52_device_id, const mac_address_bin_t* const p_nrf52_mac_addr)
 {
+    const nrf52_boot_fault_e fault = (NRF52_FAULT_NONE != g_nrf52_configured_fault) ? nrf52_boot_fault()
+                                                                                    : NRF52_FAULT_NONE;
+    if ((NRF52_FAULT_ID_TIMEOUT == fault) || (NRF52_FAULT_ID_TIMEOUT_NO_BACKUP == fault))
+    {
+        LOG_WARN("BENCH: ignoring nRF52 device ID");
+        return;
+    }
     os_mutex_lock(g_ruuvi_device_id_mutex);
     g_nrf52_device_info.nrf52_device_id      = *p_nrf52_device_id;
     g_nrf52_device_info.nrf52_mac_addr       = *p_nrf52_mac_addr;

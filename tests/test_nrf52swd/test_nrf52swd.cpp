@@ -15,9 +15,13 @@
 #include "os_task.h"
 #include "libswd.h"
 #include "nrf52swd.h"
+#include "nrf52_boot_fault.h"
 #include "os_malloc.h"
 
 using namespace std;
+
+constexpr nrf52_boot_fault_e EXPECTED_FAULT = NRF52_TEST_EXPECTED_FAULT;
+static_assert(g_nrf52_configured_fault == EXPECTED_FAULT, "Fault mode does not match the nRF52 SWD test target");
 
 /*** Google-test class implementation
  * *********************************************************************************/
@@ -1353,6 +1357,51 @@ TEST_F(TestNRF52Swd, nrf52swd_nrf52swd_erase_all_ok) // NOLINT
 
     TEST_CHECK_LOG_RECORD(ESP_LOG_INFO, "nRF52: Erase all flash");
     ASSERT_TRUE(esp_log_wrapper_is_empty());
+}
+
+TEST_F(TestNRF52Swd, injected_busy_ignores_ready_until_timeout_without_writing_flash)
+{
+    ASSERT_TRUE(nrf52swd_init());
+    esp_log_wrapper_clear();
+
+    constexpr TickType_t timeout_ticks = pdMS_TO_TICKS(1000);
+    m_nvmc_reg_ready_cnt_before_fail   = timeout_ticks + 1U; // All reads report READY.
+    nrf52swd_inject_nvmc_busy();
+
+    if (NRF52_FAULT_NONE == EXPECTED_FAULT)
+    {
+        EXPECT_EQ(0U, m_vTaskDelay_cnt);
+        EXPECT_EQ(timeout_ticks + 1U, m_nvmc_reg_ready_cnt_before_fail);
+        EXPECT_TRUE(m_memSegmentsWrite.empty());
+        EXPECT_TRUE(esp_log_wrapper_is_empty());
+        return;
+    }
+    EXPECT_EQ(timeout_ticks, m_vTaskDelay_cnt);
+    EXPECT_EQ(1U, m_nvmc_reg_ready_cnt_before_fail);
+    EXPECT_TRUE(m_memSegmentsWrite.empty());
+    TEST_CHECK_LOG_RECORD(ESP_LOG_ERROR, "Timed out waiting for nRF52 NVMC READY after 1000 ms");
+    EXPECT_TRUE(esp_log_wrapper_is_empty());
+}
+
+TEST_F(TestNRF52Swd, injected_busy_stops_on_real_swd_read_error)
+{
+    if (NRF52_FAULT_NONE == EXPECTED_FAULT)
+    {
+        GTEST_SKIP() << "Requires the NVMC_BUSY test variant";
+    }
+    ASSERT_TRUE(nrf52swd_init());
+    esp_log_wrapper_clear();
+
+    m_nvmc_reg_ready_cnt_before_fail = 1U;
+    nrf52swd_inject_nvmc_busy();
+    EXPECT_EQ(1U, m_vTaskDelay_cnt);
+    EXPECT_TRUE(m_memSegmentsWrite.empty());
+    TEST_CHECK_LOG_RECORD(ESP_LOG_ERROR, "nrf52swd_read_reg: libswd_memap_read_int_32(0x4001e400) failed, err=-1");
+    TEST_CHECK_LOG_RECORD_WITH_FUNC(
+        ESP_LOG_ERROR,
+        "nrf51swd_nvmc_is_ready_or_err",
+        "nrf52swd_read_reg(REG_READY) failed, err=-1");
+    EXPECT_TRUE(esp_log_wrapper_is_empty());
 }
 
 TEST_F(TestNRF52Swd, erase_all_times_out_if_nvmc_stays_busy_across_tick_wrap)

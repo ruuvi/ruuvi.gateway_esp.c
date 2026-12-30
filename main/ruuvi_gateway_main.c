@@ -34,6 +34,7 @@
 #include "fw_update.h"
 #include "hmac_sha256.h"
 #include "ruuvi_device_id.h"
+#include "nrf52_boot_fault.h"
 #include "gw_cfg.h"
 #include "gw_cfg_default.h"
 #include "gw_cfg_default_json.h"
@@ -510,6 +511,7 @@ typedef enum main_task_init_result_e
 {
     MAIN_TASK_INIT_OK,
     MAIN_TASK_INIT_NRF52_FAILED,
+    MAIN_TASK_INIT_NRF52_ID_TIMEOUT,
     MAIN_TASK_INIT_FAILED,
 } main_task_init_result_e;
 
@@ -517,6 +519,14 @@ static main_task_init_result_e
 main_task_init(void)
 {
     esp_log_level_set(TAG, ESP_LOG_INFO);
+
+    if (NRF52_FAULT_NONE != g_nrf52_configured_fault)
+    {
+        LOG_WARN(
+            "BENCH ONLY: nRF52 fault %s (%s)",
+            RUUVI_NRF52_FAULT_LABEL,
+            (NRF52_FAULT_NONE == nrf52_boot_fault()) ? "inactive" : "active");
+    }
 
     if (!main_task_initial_initialization())
     {
@@ -581,9 +591,7 @@ main_task_init(void)
     nrf52_device_info_t nrf52_device_info = { 0 };
     if (!ruuvi_device_id_request_and_wait(&nrf52_device_info))
     {
-        // Stop automatic nRF52 resets while waiting to restart the Gateway.
-        nrf52fw_set_manual_reset_mode(true);
-        return MAIN_TASK_INIT_NRF52_FAILED;
+        return MAIN_TASK_INIT_NRF52_ID_TIMEOUT;
     }
     gw_status_set_nrf_status();
     leds_notify_nrf52_ready();
@@ -630,9 +638,9 @@ main_task_init(void)
 }
 
 static void
-main_task_try_rollback(void)
+main_task_try_rollback(const bool rollback_available)
 {
-    if (!esp_ota_check_rollback_is_possible())
+    if (!rollback_available)
     {
         LOG_ERR("Firmware rollback is not possible");
         reset_info_set_sw("Rollback firmware (impossible, plain restart)");
@@ -649,8 +657,13 @@ main_task_try_rollback(void)
 
 ATTR_NORETURN
 static void
-main_task_restart_after_nrf52_failure(void)
+main_task_restart_after_nrf52_failure(const main_task_init_result_e reason)
 {
+    if (MAIN_TASK_INIT_NRF52_ID_TIMEOUT == reason)
+    {
+        // A failed firmware check already leaves the nRF52 in manual reset mode.
+        nrf52fw_set_manual_reset_mode(true);
+    }
     gw_status_clear_nrf_status();
     leds_notify_nrf52_failure();
 
@@ -663,7 +676,15 @@ main_task_restart_after_nrf52_failure(void)
     }
     else if (ESP_OTA_IMG_PENDING_VERIFY == state)
     {
-        main_task_try_rollback();
+        bool rollback_available = esp_ota_check_rollback_is_possible();
+        // A genuine SWD or flash failure can precede the injected UART timeout. Keep its real backup.
+        if ((NRF52_FAULT_NONE != g_nrf52_configured_fault) && (MAIN_TASK_INIT_NRF52_ID_TIMEOUT == reason)
+            && (NRF52_FAULT_ID_TIMEOUT_NO_BACKUP == nrf52_boot_fault()))
+        {
+            LOG_WARN("BENCH: simulating unavailable rollback");
+            rollback_available = false;
+        }
+        main_task_try_rollback(rollback_available);
     }
 
     // A successful rollback reboots immediately. Delay only a plain restart.
@@ -677,14 +698,14 @@ void
 app_main(void)
 {
     const main_task_init_result_e result = main_task_init();
-    if (MAIN_TASK_INIT_NRF52_FAILED == result)
+    if ((MAIN_TASK_INIT_NRF52_FAILED == result) || (MAIN_TASK_INIT_NRF52_ID_TIMEOUT == result))
     {
-        main_task_restart_after_nrf52_failure();
+        main_task_restart_after_nrf52_failure(result);
     }
     if (MAIN_TASK_INIT_OK != result)
     {
         LOG_ERR("main_task_init failed");
-        main_task_try_rollback();
+        main_task_try_rollback(esp_ota_check_rollback_is_possible());
         LOG_INFO("Restarting system in 5 seconds...");
         vTaskDelay(pdMS_TO_TICKS(RUUVI_GATEWAY_DELAY_BEFORE_REBOOT_AFTER_FW_ROLLBACK_MS));
         esp_restart();

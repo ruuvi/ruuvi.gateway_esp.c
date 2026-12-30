@@ -10,12 +10,12 @@
 #include <unistd.h>
 #include "flashfatfs.h"
 #include "nrf52swd.h"
+#include "nrf52_boot_fault.h"
 #include "esp32/rom/crc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <mbedtls/sha256.h>
 #include "os_malloc.h"
-#include "os_str.h"
 #include "gpio_switch_ctrl.h"
 #include "adv_post_green_led.h"
 #include "nrf52fw_info_txt.h"
@@ -33,6 +33,13 @@ typedef struct nrf52fw_sha256_t
 {
     uint8_t digest[NRF52FW_SHA256_DIGEST_SIZE];
 } nrf52fw_sha256_t;
+
+typedef struct nrf52fw_update_params_t
+{
+    const nrf52fw_update_fw_cb_params_t* p_callbacks;
+    ruuvi_nrf52_fw_ver_t*                p_nrf52_fw_ver;
+    bool                                 force_flash;
+} nrf52fw_update_params_t;
 
 typedef struct nrf52fw_update_tmp_data_t
 {
@@ -626,18 +633,12 @@ nrf52fw_update_fw_step4(
 NRF52FW_STATIC
 bool
 nrf52fw_update_fw_step3(
-    const flash_fat_fs_t* const                p_ffs,
-    nrf52fw_update_tmp_data_t* const           p_tmp_data,
-    const nrf52fw_update_fw_cb_params_t* const p_cb_params,
-    ruuvi_nrf52_fw_ver_t* const                p_nrf52_fw_ver)
+    const flash_fat_fs_t* const          p_ffs,
+    nrf52fw_update_tmp_data_t* const     p_tmp_data,
+    const nrf52fw_update_params_t* const p_params)
 {
-    const nrf52fw_update_fw_cb_params_t cb_params = (NULL != p_cb_params) ? *p_cb_params
-                                                                          : (nrf52fw_update_fw_cb_params_t) {
-                                                                                .cb_progress         = NULL,
-                                                                                .p_param_cb_progress = NULL,
-                                                                                .cb_before_updating  = NULL,
-                                                                                .cb_after_updating   = NULL,
-                                                                            };
+    const nrf52fw_update_fw_cb_params_t* const p_callbacks    = p_params->p_callbacks;
+    ruuvi_nrf52_fw_ver_t* const                p_nrf52_fw_ver = p_params->p_nrf52_fw_ver;
     if (!nrf52fw_info_txt_read(p_ffs, "info.txt", &p_tmp_data->fw_info))
     {
         LOG_ERR("%s failed", "nrf52fw_info_txt_read");
@@ -650,32 +651,43 @@ nrf52fw_update_fw_step3(
     }
     LOG_INFO("nRF52 factory information: Part code: 0x%08x", p_tmp_data->nrf52_hw_rev.part_code);
 
-    if (!nrf52fw_read_current_fw_ver(&p_tmp_data->cur_fw_ver))
+    bool versions_match;
+    // The compiler cannot infer the boot-only flag through p_params. Keep NONE visible here too.
+    if ((NRF52_FAULT_NONE != g_nrf52_configured_fault) && p_params->force_flash)
     {
-        LOG_ERR("%s failed", "nrf52fw_read_current_fw_ver");
-        return false;
+        LOG_WARN("BENCH: forcing nRF52 flash on boot, skipping the installed version and digest");
+        versions_match = false;
     }
-    p_tmp_data->cur_nrf52_ver = nrf52_fw_ver_get_str(&p_tmp_data->cur_fw_ver);
-    LOG_INFO("### Firmware on nRF52: %s", p_tmp_data->cur_nrf52_ver.buf);
-    if (NULL != p_nrf52_fw_ver)
+    else
     {
-        *p_nrf52_fw_ver = p_tmp_data->cur_fw_ver;
-    }
+        if (!nrf52fw_read_current_fw_ver(&p_tmp_data->cur_fw_ver))
+        {
+            LOG_ERR("%s failed", "nrf52fw_read_current_fw_ver");
+            return false;
+        }
+        p_tmp_data->cur_nrf52_ver = nrf52_fw_ver_get_str(&p_tmp_data->cur_fw_ver);
+        LOG_INFO("### Firmware on nRF52: %s", p_tmp_data->cur_nrf52_ver.buf);
+        if (NULL != p_nrf52_fw_ver)
+        {
+            *p_nrf52_fw_ver = p_tmp_data->cur_fw_ver;
+        }
 
-    nrf52fw_fill_sha256_stub_mem_segments(p_tmp_data);
+        nrf52fw_fill_sha256_stub_mem_segments(p_tmp_data);
 
-    if (!nrf52swd_calc_sha256_digest_on_nrf52(
-            &p_tmp_data->sha256_stub_mem_segments[0],
-            p_tmp_data->fw_info.num_segments,
-            &p_tmp_data->sha256_digest_nrf52))
-    {
-        LOG_ERR("Failed to calculate SHA256 digest on nRF52");
-        return false;
+        if (!nrf52swd_calc_sha256_digest_on_nrf52(
+                &p_tmp_data->sha256_stub_mem_segments[0],
+                p_tmp_data->fw_info.num_segments,
+                &p_tmp_data->sha256_digest_nrf52))
+        {
+            LOG_ERR("Failed to calculate SHA256 digest on nRF52");
+            return false;
+        }
+        LOG_DUMP_INFO(
+            p_tmp_data->sha256_digest_nrf52.digest,
+            sizeof(p_tmp_data->sha256_digest_nrf52.digest),
+            "SHA256 digest of nRF52 firmware on nRF52");
+        versions_match = (p_tmp_data->cur_fw_ver.version == p_tmp_data->fw_info.fw_ver.version);
     }
-    LOG_DUMP_INFO(
-        p_tmp_data->sha256_digest_nrf52.digest,
-        sizeof(p_tmp_data->sha256_digest_nrf52.digest),
-        "SHA256 digest of nRF52 firmware on nRF52");
 
     p_tmp_data->fatfs_nrf52_fw_ver = nrf52_fw_ver_get_str(&p_tmp_data->fw_info.fw_ver);
     LOG_INFO("Firmware on FatFS: %s", p_tmp_data->fatfs_nrf52_fw_ver.buf);
@@ -694,7 +706,7 @@ nrf52fw_update_fw_step3(
         sizeof(p_tmp_data->sha256_digest_fatfs.digest),
         "SHA256 digest of nRF52 firmware on FatFS");
 
-    if ((p_tmp_data->cur_fw_ver.version == p_tmp_data->fw_info.fw_ver.version)
+    if (versions_match
         && (0
             == memcmp(
                 p_tmp_data->sha256_digest_nrf52.digest,
@@ -706,20 +718,20 @@ nrf52fw_update_fw_step3(
     }
 
     LOG_INFO("### Need to update firmware on nRF52");
-    if (NULL != cb_params.cb_before_updating)
+    if (NULL != p_callbacks->cb_before_updating)
     {
-        cb_params.cb_before_updating();
+        p_callbacks->cb_before_updating();
     }
 
     const bool res = nrf52fw_update_fw_step4(
         p_ffs,
         p_tmp_data,
-        cb_params.cb_progress,
-        cb_params.p_param_cb_progress,
+        p_callbacks->cb_progress,
+        p_callbacks->p_param_cb_progress,
         p_nrf52_fw_ver);
-    if (NULL != cb_params.cb_after_updating)
+    if (NULL != p_callbacks->cb_after_updating)
     {
-        cb_params.cb_after_updating(res);
+        p_callbacks->cb_after_updating(res);
     }
     if (!res)
     {
@@ -736,10 +748,7 @@ nrf52fw_update_fw_step3(
 
 NRF52FW_STATIC
 bool
-nrf52fw_update_fw_step2(
-    const flash_fat_fs_t* const                p_ffs,
-    const nrf52fw_update_fw_cb_params_t* const p_cb_params,
-    ruuvi_nrf52_fw_ver_t* const                p_nrf52_fw_ver)
+nrf52fw_update_fw_step2(const flash_fat_fs_t* const p_ffs, const nrf52fw_update_params_t* const p_params)
 {
     nrf52fw_update_tmp_data_t* p_tmp_data = os_calloc(1, sizeof(*p_tmp_data));
     if (NULL == p_tmp_data)
@@ -747,17 +756,14 @@ nrf52fw_update_fw_step2(
         LOG_ERR("%s failed", "os_calloc");
         return false;
     }
-    const bool result = nrf52fw_update_fw_step3(p_ffs, p_tmp_data, p_cb_params, p_nrf52_fw_ver);
+    const bool result = nrf52fw_update_fw_step3(p_ffs, p_tmp_data, p_params);
     os_free(p_tmp_data);
     return result;
 }
 
 NRF52FW_STATIC
 bool
-nrf52fw_update_fw_step1(
-    const char* const                          p_fatfs_nrf52_partition_name,
-    const nrf52fw_update_fw_cb_params_t* const p_cb_params,
-    ruuvi_nrf52_fw_ver_t* const                p_nrf52_fw_ver)
+nrf52fw_update_fw_step1(const char* const p_fatfs_nrf52_partition_name, const nrf52fw_update_params_t* const p_params)
 {
     const flash_fat_fs_num_files_t max_num_files = 1;
 
@@ -767,7 +773,7 @@ nrf52fw_update_fw_step1(
         LOG_ERR("%s failed", "flashfatfs_mount");
         return false;
     }
-    const bool result = nrf52fw_update_fw_step2(p_ffs, p_cb_params, p_nrf52_fw_ver);
+    const bool result = nrf52fw_update_fw_step2(p_ffs, p_params);
     flashfatfs_unmount(&p_ffs);
     return result;
 }
@@ -780,13 +786,49 @@ nrf52fw_update_fw_step0(
     ruuvi_nrf52_fw_ver_t* const                p_nrf52_fw_ver,
     const bool                                 flag_run_fw_after_update)
 {
+    // Only startup runs the nRF52 after updating. Leave the OTA installation path alone.
+    const nrf52_boot_fault_e fault = (flag_run_fw_after_update && (NRF52_FAULT_NONE != g_nrf52_configured_fault))
+                                         ? nrf52_boot_fault()
+                                         : NRF52_FAULT_NONE;
+    if (NRF52_FAULT_SWD_INIT == fault)
+    {
+        LOG_ERR("BENCH: simulating nRF52 SWD initialization failure");
+        return false;
+    }
     if (!nrf52fw_init_swd())
     {
         LOG_ERR("%s failed", "nrf52fw_init_swd");
         return false;
     }
 
-    bool result = nrf52fw_update_fw_step1(p_fatfs_nrf52_partition_name, p_cb_params, p_nrf52_fw_ver);
+    static const nrf52fw_update_fw_cb_params_t no_callbacks = { 0 };
+
+    const nrf52fw_update_params_t params = {
+        .p_callbacks    = (NULL != p_cb_params) ? p_cb_params : &no_callbacks,
+        .p_nrf52_fw_ver = p_nrf52_fw_ver,
+        .force_flash    = (NRF52_FAULT_FORCE_FLASH == fault),
+    };
+
+    if ((NRF52_FAULT_NVMC_BUSY == fault) || (NRF52_FAULT_UPDATE_FAILED == fault))
+    {
+        // Exercise the startup hotspot even with matching firmware. Never enter the erase/write path.
+        LOG_WARN("BENCH: simulating an nRF52 update without writing flash");
+        if (NULL != params.p_callbacks->cb_before_updating)
+        {
+            params.p_callbacks->cb_before_updating();
+        }
+        if (NRF52_FAULT_NVMC_BUSY == fault)
+        {
+            nrf52swd_inject_nvmc_busy();
+        }
+        if (NULL != params.p_callbacks->cb_after_updating)
+        {
+            params.p_callbacks->cb_after_updating(false);
+        }
+        nrf52fw_deinit_swd();
+        return false;
+    }
+    bool result = nrf52fw_update_fw_step1(p_fatfs_nrf52_partition_name, &params);
 
     if (result && flag_run_fw_after_update)
     {

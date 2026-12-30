@@ -7,6 +7,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "gtest/gtest.h"
 #include "esp_log_wrapper.hpp"
@@ -35,6 +36,7 @@
 #include "leds.h"
 #include "network_subsystem.h"
 #include "nrf52fw.h"
+#include "nrf52_boot_fault.h"
 #include "partition_table.h"
 #include "reset_info.h"
 #include "reset_task.h"
@@ -53,6 +55,15 @@ app_main(void);
 
 namespace
 {
+constexpr nrf52_boot_fault_e EXPECTED_FAULT = NRF52_TEST_EXPECTED_FAULT;
+static_assert(g_nrf52_configured_fault == EXPECTED_FAULT, "Fault mode does not match the Gateway startup test target");
+static_assert(
+    RUUVI_NRF52_FAULT_POWER_ON_ONLY == NRF52_TEST_EXPECTED_POWER_ON_ONLY,
+    "Boot trigger does not match the Gateway startup test target");
+static_assert(
+    std::string_view { RUUVI_NRF52_FAULT_LABEL } == NRF52_TEST_EXPECTED_LABEL,
+    "Fault label does not match the Gateway startup test target");
+
 constexpr nrf52_device_id_t DEVICE_ID       = { { 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE } };
 constexpr char              DEVICE_ID_STR[] = "10:32:54:76:98:BA:DC:FE";
 constexpr mac_address_bin_t DEVICE_MAC      = { { 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6 } };
@@ -101,6 +112,7 @@ struct Boot
     esp_err_t                rollback_result    = ESP_OK;
     std::vector<std::string> events;
     std::set<void*>          allocations;
+    esp_reset_reason_t       reset_reason = ESP_RST_SW;
 };
 
 SavedSettings g_settings;
@@ -133,12 +145,17 @@ protected:
     void
     TearDown() override
     {
-        reset_volatile_state();
+        if (!IsSkipped())
+        {
+            reset_volatile_state();
+        }
         esp_log_wrapper_deinit();
     }
 
     static void
-    expect_nrf52_failure(const std::vector<std::string>& expected_events = { "read OTA state", "wait 30s", "restart" })
+    expect_nrf52_failure(
+        const std::vector<std::string>& expected_events = { "read OTA state", "wait 30s", "restart" },
+        const char*                     expected_log    = nullptr)
     {
         const SavedSettings before = g_settings;
         ASSERT_THROW(app_main(), Restart);
@@ -158,6 +175,10 @@ protected:
         EXPECT_EQ(before.auto_update, g_settings.auto_update);
         EXPECT_EQ(before.hotspot, g_settings.hotspot);
         const std::string logs = esp_log_wrapper_get_logs();
+        if (nullptr != expected_log)
+        {
+            EXPECT_NE(std::string::npos, logs.find(expected_log));
+        }
         EXPECT_NE(
             std::string::npos,
             logs.find(
@@ -188,12 +209,24 @@ protected:
             "Ruuvi key",     "custom key",     "statistics key", "subscribe",           "time",
             "network",
         };
+        if (g_boot.update_nrf52)
+        {
+            expected.insert(expected.begin(), { "update successful", "clear update status", "stop update AP" });
+        }
         // The default configuration uses an upstream endpoint, which confirms automatic updates later.
         expected.emplace_back(auto_update ? "write auto update flag" : "validate image");
         EXPECT_EQ(expected, g_boot.events);
         const std::string logs = esp_log_wrapper_get_logs();
         EXPECT_EQ(std::string::npos, logs.find("Timed out"));
         EXPECT_NE(std::string::npos, logs.find(std::string("### Init gw_cfg: device_id=") + DEVICE_ID_STR));
+        if (NRF52_FAULT_NONE == EXPECTED_FAULT)
+        {
+            EXPECT_EQ(std::string::npos, logs.find("BENCH"));
+        }
+        else
+        {
+            EXPECT_NE(std::string::npos, logs.find("BENCH ONLY: nRF52 fault " NRF52_TEST_EXPECTED_LABEL));
+        }
     }
 };
 
@@ -233,6 +266,82 @@ TEST_F(TestGatewayStartup, successful_automatic_update_still_waits_for_upstream_
 TEST_F(TestGatewayStartup, timeout_on_unconfigured_gateway)
 {
     expect_nrf52_failure();
+}
+
+class TestGatewayPowerOnFault : public TestGatewayStartup
+{
+protected:
+    void
+    SetUp() override
+    {
+        TestGatewayStartup::SetUp();
+        if (NRF52_FAULT_ID_TIMEOUT_NO_BACKUP != EXPECTED_FAULT)
+        {
+            GTEST_SKIP() << "Requires the ID_TIMEOUT_NO_BACKUP test variant";
+        }
+    }
+};
+
+TEST_F(TestGatewayPowerOnFault, power_on_fault_ignores_uart_replies_then_recovers_on_software_restart)
+{
+    g_settings.mac              = SAVED_MAC;
+    g_boot.reset_reason         = ESP_RST_POWERON;
+    g_boot.reply_before_request = true;
+    g_boot.reply_at_poll        = 0;
+    g_boot.reply_after_timeout  = true;
+    expect_nrf52_failure({ "read OTA state", "wait 30s", "restart" }, "BENCH: ignoring nRF52 device ID");
+
+    reset_volatile_state();
+    g_boot.reply_at_poll = 0;
+    expect_success();
+}
+
+TEST_F(TestGatewayPowerOnFault, no_backup_fault_suppresses_rollback_of_pending_image_with_real_backup)
+{
+    g_boot.reset_reason       = ESP_RST_POWERON;
+    g_boot.reply_at_poll      = 0;
+    g_boot.image_state        = ESP_OTA_IMG_PENDING_VERIFY;
+    g_boot.rollback_available = true;
+    expect_nrf52_failure(
+        { "read OTA state", "check rollback", "wait 30s", "restart" },
+        "BENCH: simulating unavailable rollback");
+}
+
+TEST_F(TestGatewayPowerOnFault, no_backup_fault_does_not_mask_earlier_swd_failure)
+{
+    g_boot.reset_reason  = ESP_RST_POWERON;
+    g_boot.image_state   = ESP_OTA_IMG_PENDING_VERIFY;
+    g_boot.fail_nrf52_fw = true;
+    expect_nrf52_failure({ "read OTA state", "check rollback", "rollback" });
+}
+
+TEST_F(TestGatewayPowerOnFault, no_backup_fault_does_not_mask_earlier_flash_failure)
+{
+    g_settings.mac       = SAVED_MAC;
+    g_boot.reset_reason  = ESP_RST_POWERON;
+    g_boot.image_state   = ESP_OTA_IMG_PENDING_VERIFY;
+    g_boot.update_nrf52  = true;
+    g_boot.fail_nrf52_fw = true;
+    expect_nrf52_failure({ "update failed", "stop update AP", "read OTA state", "check rollback", "rollback" });
+}
+
+TEST_F(TestGatewayStartup, force_flash_is_active_on_both_power_on_and_software_restart)
+{
+    if (NRF52_FAULT_FORCE_FLASH != EXPECTED_FAULT)
+    {
+        GTEST_SKIP() << "Requires the FORCE_FLASH test variant";
+    }
+    g_boot.reset_reason  = ESP_RST_POWERON;
+    g_boot.update_nrf52  = true;
+    g_boot.reply_at_poll = 0;
+    EXPECT_EQ(NRF52_FAULT_FORCE_FLASH, nrf52_boot_fault());
+    expect_success();
+
+    reset_volatile_state();
+    g_boot.update_nrf52  = true;
+    g_boot.reply_at_poll = 0;
+    EXPECT_EQ(NRF52_FAULT_FORCE_FLASH, nrf52_boot_fault());
+    expect_success();
 }
 
 TEST_F(TestGatewayStartup, timeout_with_saved_mac_and_configuration_then_recovery)
@@ -359,6 +468,13 @@ TEST_F(TestGatewayStartup, failure_loading_final_settings_does_not_use_provision
 } // namespace
 
 extern "C" {
+
+esp_reset_reason_t
+esp_reset_reason(void)
+{
+    EXPECT_NE(NRF52_FAULT_NONE, g_nrf52_configured_fault);
+    return g_boot.reset_reason;
+}
 
 void
 adv_post_init(void)
@@ -705,8 +821,9 @@ nrf52fw_update_fw_if_necessary(
     const char*,
     const nrf52fw_update_fw_cb_params_t* const p_callbacks,
     ruuvi_nrf52_fw_ver_t* const                p_version,
-    const bool)
+    const bool                                 flag_run_fw_after_update)
 {
+    EXPECT_TRUE(flag_run_fw_after_update);
     g_boot.manual_reset_mode = true;
     if (g_boot.update_nrf52)
     {

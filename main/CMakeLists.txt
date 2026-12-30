@@ -177,6 +177,8 @@ idf_component_register(
         nrf52_fw_ver.h
         nrf52fw.c
         nrf52fw.h
+        nrf52_boot_fault.c
+        nrf52_boot_fault.h
         nrf52fw_info_txt.c
         nrf52fw_info_txt.h
         nrf52swd.c
@@ -224,6 +226,20 @@ idf_component_register(
         libSWD-esp32
         ruuvi.esp_wrappers.c
         ruuvi.json_stream_gen.c
+)
+
+if(NOT RUUVI_NRF52_FAULT STREQUAL "NONE")
+    # Recheck the non-cached opt-in even when Ninja skips CMake configuration.
+    add_custom_target(check_nrf52_bench
+            COMMAND ${CMAKE_COMMAND} -P "${CMAKE_SOURCE_DIR}/scripts/check_nrf52_bench.cmake"
+            VERBATIM)
+    add_dependencies(${COMPONENT_LIB} check_nrf52_bench)
+endif()
+
+target_compile_definitions(${COMPONENT_LIB} PRIVATE
+        RUUVI_NRF52_FAULT=NRF52_FAULT_${RUUVI_NRF52_FAULT}
+        RUUVI_NRF52_FAULT_LABEL="${RUUVI_NRF52_FAULT}/${RUUVI_NRF52_FAULT_TRIGGER}"
+        RUUVI_NRF52_FAULT_POWER_ON_ONLY=$<STREQUAL:${RUUVI_NRF52_FAULT_TRIGGER},POWER_ON>
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE

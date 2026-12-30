@@ -134,9 +134,43 @@ set(GW_CFG_DEF_SIZE ${CMAKE_MATCH_2})
 
 execute_process (
         COMMAND bash -c "git describe --always --tags --dirty"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         OUTPUT_VARIABLE PROJECT_VER
         OUTPUT_STRIP_TRAILING_WHITESPACE
 )
+
+# Select the bench version before ESP-IDF embeds PROJECT_VER in the application descriptor.
+option(RUUVI_RELEASE_BUILD "Reject hardware test images in release builds" OFF)
+set(RUUVI_NRF52_FAULT "NONE" CACHE STRING "Select an nRF52 startup test on a bench Gateway")
+set(RUUVI_NRF52_FAULT_TRIGGER "ALWAYS" CACHE STRING "Boot type on which to run the nRF52 test")
+set(nrf52_faults NONE ID_TIMEOUT ID_TIMEOUT_NO_BACKUP SWD_INIT NVMC_BUSY UPDATE_FAILED FORCE_FLASH)
+set(nrf52_triggers ALWAYS POWER_ON)
+set_property(CACHE RUUVI_NRF52_FAULT PROPERTY STRINGS ${nrf52_faults})
+set_property(CACHE RUUVI_NRF52_FAULT_TRIGGER PROPERTY STRINGS ${nrf52_triggers})
+if(NOT RUUVI_NRF52_FAULT IN_LIST nrf52_faults)
+    message(FATAL_ERROR "Invalid RUUVI_NRF52_FAULT '${RUUVI_NRF52_FAULT}'. Choose from ${nrf52_faults}")
+endif()
+if(NOT RUUVI_NRF52_FAULT_TRIGGER IN_LIST nrf52_triggers)
+    message(FATAL_ERROR "Invalid RUUVI_NRF52_FAULT_TRIGGER '${RUUVI_NRF52_FAULT_TRIGGER}'. Choose from ${nrf52_triggers}")
+endif()
+if(NOT RUUVI_NRF52_FAULT STREQUAL "NONE")
+    if(RUUVI_RELEASE_BUILD)
+        message(FATAL_ERROR "Release builds require RUUVI_NRF52_FAULT=NONE")
+    endif()
+    include(scripts/check_nrf52_bench.cmake)
+    # The ESP32 version field has 31 usable bytes. Preserve the entire test suffix.
+    string(REPLACE "ID_TIMEOUT_NO_BACKUP" "NO_BACKUP" bench_mode "${RUUVI_NRF52_FAULT}")
+    string(TOLOWER "${bench_mode}" bench_mode)
+    string(REPLACE "_" "-" bench_suffix "-bench-${bench_mode}")
+    if(RUUVI_NRF52_FAULT_TRIGGER STREQUAL "POWER_ON")
+        string(APPEND bench_suffix "-pwr")
+    endif()
+    string(LENGTH "${bench_suffix}" suffix_length)
+    math(EXPR prefix_length "31 - ${suffix_length}")
+    string(SUBSTRING "${PROJECT_VER}" 0 ${prefix_length} PROJECT_VER)
+    string(APPEND PROJECT_VER "${bench_suffix}")
+    message(WARNING "BENCH ONLY - nRF52 test ${RUUVI_NRF52_FAULT} (${RUUVI_NRF52_FAULT_TRIGGER}). Do not release this image.")
+endif()
 message("Project version: ${PROJECT_VER}")
 
 execute_process (
