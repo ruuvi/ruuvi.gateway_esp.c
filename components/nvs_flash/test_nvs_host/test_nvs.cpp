@@ -1173,14 +1173,23 @@ TEST_CASE("nvs_get_blob_partial reads across flash chunks without touching adjac
     }
     REQUIRE(nvs_flash_init_custom(NVS_DEFAULT_PART_NAME, 0, sectors) == ESP_OK);
     nvs_handle_t handle;
-    REQUIRE(nvs_open("test_ns", NVS_READWRITE, &handle) == ESP_OK);
+    const esp_err_t open_err = nvs_open("test_ns", NVS_READWRITE, &handle);
+    if (open_err != ESP_OK) {
+        TEST_ESP_OK(nvs_flash_deinit_partition(NVS_DEFAULT_PART_NAME));
+    }
+    REQUIRE(open_err == ESP_OK);
 
     const size_t size = 2 * NVS_CHUNK_MAX_SIZE + 117;
     uint8_t blob[size];
     for (size_t i = 0; i < size; ++i) {
         blob[i] = static_cast<uint8_t>(i * 17 + i / NVS_ENTRY_SIZE);
     }
-    REQUIRE(nvs_set_blob(handle, "blob", blob, size) == ESP_OK);
+    const esp_err_t write_err = nvs_set_blob(handle, "blob", blob, size);
+    if (write_err != ESP_OK) {
+        nvs_close(handle);
+        TEST_ESP_OK(nvs_flash_deinit_partition(NVS_DEFAULT_PART_NAME));
+    }
+    REQUIRE(write_err == ESP_OK);
 
     // The namespace consumes space on the first page. Span both sides of
     // each boundary, including a single request that crosses two boundaries.
