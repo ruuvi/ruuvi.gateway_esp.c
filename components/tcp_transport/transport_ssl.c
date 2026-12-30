@@ -1185,7 +1185,7 @@ static esp_transport_handle_t esp_transport_base_init(void)
 
     transport->data = esp_transport_esp_tls_create();
     ESP_TRANSPORT_MEM_CHECK(TAG, transport->data,
-                            free(transport->foundation);
+                            esp_transport_destroy_foundation_transport(transport->foundation);
                             free(transport);
                             return NULL)
     return transport;
