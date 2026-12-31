@@ -85,9 +85,10 @@ python3.8 -m venv .venv
 ```
 
 The dependencies provide `requests`, PyCryptodome for P-256 ECDH operations, `coverage.py`, and
-Ruff for required lint checks. Serial acquisition uses the Python 3.8-compatible esptool and
-pyserial dependencies in `requirements.txt`; see the [serial helper documentation](lib/README.md#serial-discovery-and-capture)
-for tool discovery and preflight behavior.
+Ruff for required lint checks. For UART boot capture use the project environment on Linux.
+It installs esptool 4.8.x and pins pySerial 3.5 for the control-line behavior tested here.
+The [serial helper documentation](lib/README.md#serial-discovery-and-capture) covers
+the ESP-IDF script fallback and preflight requirements.
 
 ## Required linting
 
@@ -143,7 +144,9 @@ use documented line-specific suppressions, as explained in [`AGENTS.md`](AGENTS.
 
 ## DUT configuration
 
-DUT-facing live tests read `.env` from the current test directory. It requires these identity fields:
+DUT-facing functional tests read `.env` from the current test directory. The standalone
+[UART validator](#validating-uart-boot-capture) uses physical device confirmation and needs
+no `.env`. For functional tests, supply these identity fields in `.env`.
 
 ```dotenv
 gw_id=00:11:22:33:44:55:66:77
@@ -221,6 +224,95 @@ and [serial helper](lib/README.md#serial-discovery-and-capture). Each task speci
 sources, identity gate, capture deadline, expected versions, and comparison rules. A successful
 reset command alone does not prove application startup, and build provenance does not establish
 an observed runtime version.
+
+## UART boot capture
+
+Run live serial tests as your normal user. Your login needs read and write access to
+the Gateway's CH340 serial port. On Ubuntu, if the port belongs to `dialout` and
+you lack access, ask an administrator to add your login to that group. Sign out
+and back in after the change. Connect exactly one CH340 and close other serial
+monitors before the test.
+
+Boot capture deliberately reboots the verified Gateway. Start any other observers
+first. Use [`SerialTransport.capture()`](lib/README.md#reset-and-capture) to keep
+the same UART connection open from the esptool reset through the first boot
+messages. Opening a separate reader after reset can lose those messages or
+cause a second reset.
+
+Use [`reset()`](lib/README.md#standalone-operations-and-read-limits) for a reboot
+without console capture. Use `observe()` to read the console without requesting
+a reset. See the [serial preflight requirements](lib/README.md#serial-discovery-and-capture)
+for supported tools and the Linux reset deadline.
+
+### Validating UART boot capture
+
+Run [validate_uart_boot_capture.py](validate_uart_boot_capture.py) from `cra/303645/tests/`
+with the [Python 3.8 environment](#environment-setup). This standalone check uses the
+serial port directly. It needs neither the bench service nor network credentials.
+
+1. Connect the dedicated Gateway and verify the USB cable goes to the intended unit. Close
+   other readers such as ESP-IDF Monitor. Check tool availability, the reset timer, discovery
+   of a single CH340 and read/write permissions without opening the port.
+
+   ```bash
+   .venv/bin/python validate_uart_boot_capture.py --check
+   ```
+
+   To exercise missing-device handling, run this command with the CH340 disconnected
+   before connecting the Gateway. Expect exit code 2 and a request to connect exactly one
+   adapter. Reconnect and repeat the check. A successful check cannot detect a busy port
+   or verify the reset wiring.
+
+2. Confirm the Gateway is idle, has no pending update and can be rebooted. Note its normal
+   operation, LAN access if applicable and current settings for the final recovery check.
+   **Keep CONFIGURE released throughout. Holding it during boot can erase settings.**
+   Run the three-capture test in an interactive terminal.
+
+   ```bash
+   .venv/bin/python validate_uart_boot_capture.py --live
+   ```
+
+   Before **each** reset, verify the displayed device and type its full path, for example
+   `/dev/ttyUSB0`. Wait for the previous startup to finish before confirming another.
+   The validator rechecks the selected device before and after each capture. The 20-second
+   reset budget includes up to 18 seconds for the ROM exchange and up to two seconds for
+   the hard reset, including error recovery. The 30-second console window at 115200 baud
+   starts after a successful reset.
+   `--live --case repeat` runs the same three captures.
+
+3. To exercise cancellation and immediate reuse of the same adapter, run the following
+   separate test. It requires two more confirmed reboots.
+
+   ```bash
+   .venv/bin/python validate_uart_boot_capture.py --live --case cancel
+   ```
+
+   The first capture simulates Ctrl+C in the read callback when the installed nRF52
+   firmware line is complete. It checks the partial console saved during cleanup. After
+   confirmation, a fresh exclusive capture must succeed without unplugging the adapter.
+   A real Ctrl+C, EOF or an incorrect device path stops the run.
+
+Each capture must begin with a complete ESP32 ROM date banner (`ets`) and one reset record
+(`rst:0x`). The validator requires complete `cpu_start` application and ESP-IDF version
+lines plus the installed nRF52 firmware line. It checks startup evidence without comparing
+firmware versions to release tags. A bootloader version or a stored FatFS image is insufficient.
+At the end of each live run, verify normal operation, LAN access if used and unchanged settings.
+Type `yes` only after confirming recovery. This check is manual.
+
+Each check or capture creates a separate `logs/uart_boot_<UTC timestamp>.log` file with
+the tool and adapter details, verdict and any available reset and UART evidence. Keep logs
+private. They can contain device identifiers and configuration. Share only the check results.
+Exit code 0 means success, 1 indicates a crash, restart or duplicate startup record, and
+2 indicates a setup, transport, incomplete capture, download mode, cancellation or recovery
+error. After an error or failure, review the private log and confirm normal Gateway operation
+before retrying.
+
+Run both UART test suites offline with the command below. They use simulated ROM operations,
+mocked serial I/O and private pseudo-terminals. They never select a physical serial port.
+
+```bash
+.venv/bin/python -m unittest --verbose test_lib.SerialDutTests test_validate_uart_boot_capture
+```
 
 ## Linux bench service
 
@@ -488,8 +580,8 @@ You can also start both jobs manually.
 2. Installs `requirements.txt`, including runtime dependencies, `coverage.py`, and Ruff.
 3. Runs `test_lib.py` with branch coverage and enforces the 95% threshold.
 4. Runs the required Ruff lint check over the entire test subtree.
-5. Runs the [offline CRA client validator tests](test_validate_bench_service_client.py) explicitly.
-   This separate step keeps the library coverage gate independent of validator coverage.
+5. Runs the [offline CRA client tests](test_validate_bench_service_client.py) and
+   [UART validator tests](test_validate_uart_boot_capture.py) explicitly, outside library coverage.
 6. Discovers and runs every `test_test_*.py` module.
 
 ### Offline bench service tests
@@ -499,8 +591,8 @@ The second job runs the
 with system Python in `integration_tests/`. It uses a separate runner and leaves the CRA coverage
 calculation unchanged. Changes to the bench service or its tests also trigger both jobs.
 
-The workflow watches `cra/303645/tests/**`, including both client validator files.
-Live-DUT scripts and both validators' `--check` and `--live` modes require a dedicated bench
+The workflow watches `cra/303645/tests/**`, including the validator scripts and their tests.
+Live-DUT scripts and the validators' `--check` and `--live` modes require a dedicated bench
 and stay outside CI.
 
 ## Adding or changing a functional test
