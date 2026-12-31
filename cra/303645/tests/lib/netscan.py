@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, List, Protocol, Tuple, Union, cast
 from xml.etree import ElementTree
@@ -28,6 +29,12 @@ class NtpCaptureResult:
     source_port: int
     stdout: str
     stderr: str
+
+
+class NtpCapture(Protocol):
+    def start(self, dut_ip: str, host_ip: str) -> tuple[str, ...]: ...
+    def collect(self, timeout: float) -> NtpCaptureResult: ...
+    def stop(self) -> None: ...
 
 
 class DatagramSocket(Protocol):
@@ -110,6 +117,34 @@ class ScanResult:
     extraports: tuple[ExtraportsGroup, ...] = ()
     closed_filtered: frozenset[int] = frozenset()
     closed_filtered_count: int = 0
+
+
+@dataclass(frozen=True)
+class WifiRecheckPolicy:
+    """Summarize outstanding evidence after each completed Wi-Fi recheck."""
+
+    rounds: int = 2
+    limit: int = 512
+
+    def __post_init__(self) -> None:
+        if (type(self.rounds) is not int or not 1 <= self.rounds <= 2
+                or type(self.limit) is not int or not 1 <= self.limit <= 512):
+            raise ScanError("Invalid Wi-Fi recheck bounds")
+
+    def remaining_counts(
+        self, transport: str | None, pending: frozenset[int], records: tuple[ScanResult, ...],
+    ) -> tuple[int, ...]:
+        """Keep original records intact. Ambiguous observations cannot complete coverage."""
+        if transport != "Wi-Fi" or not pending or len(pending) > self.limit:
+            return ()
+        counts: list[int] = []
+        result: ScanResult
+        for result in records[:self.rounds]:
+            pending = pending - result.closed_ports - result.open_ports
+            counts.append(len(pending))
+            if not pending:
+                break
+        return tuple(counts)
 
 
 @dataclass(frozen=True)
@@ -294,6 +329,24 @@ def parse_nmap_xml(xml_text: str, protocol: str, requested: frozenset[int],
     except (ElementTree.ParseError, KeyError, ValueError) as error:
         error: ElementTree.ParseError | KeyError | ValueError
         raise ScanError(f"invalid nmap XML: {error}") from error
+
+
+def duration_text(seconds: int) -> str:
+    return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+
+def scan_progress_text(label: str, status: ScanProgress | None, elapsed: int) -> str:
+    timing: str = f"elapsed {duration_text(elapsed)}"
+    if status is None:
+        return f"{label} scan in progress | {timing} | waiting for Nmap ETA"
+    # Display only known phase names. Keep raw XML and debug output in the private log.
+    phase: str = {"connect scan": "port scan", "udp scan": "port scan", "service scan": "service detection",
+                  "arp ping scan": "host discovery"}.get(status.task.lower(), "Nmap task")
+    estimate: str = "ETA pending"
+    if status.remaining is not None:
+        finish: datetime = datetime.fromtimestamp(status.timestamp + status.remaining, tz=timezone.utc).astimezone()
+        estimate = f"~{duration_text(status.remaining)} left | ETA {finish:%H:%M:%S} local"
+    return f"{label} {phase} {status.percent:.1f}% | {timing} | {estimate}"
 
 
 def parse_progress_tail(tail: bytes) -> ScanProgress | None:

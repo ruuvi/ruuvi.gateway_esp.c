@@ -73,7 +73,7 @@ class StationVerifierTests(unittest.TestCase):
         host: mock.Mock = mock.Mock()
         config: validator.DutConfig = validator.DutConfig(DEVICE, MAC, "gateway.local", wifi_ssid="Lab")
         target: bench_service.RadioTarget = bench_service.RadioTarget(
-            "wlx1122", "192.0.2.1", bench_service.Route("eth0", "192.0.2.5"),
+            "wlx1122", "192.0.2.1", bench_service.Route("eth0", "192.0.2.5"), ifindex=7,
         )
         paths: list[str] = validator.sys.path.copy()
         with mock.patch.dict("sys.modules", {"configure_radio": radio, "validate_bench_service": host}):
@@ -133,6 +133,7 @@ class ClientValidationTests(unittest.TestCase):
         self.terminal.isatty.return_value = True
         stack.enter_context(mock.patch.object(validator, "time", self.clock))
         stack.enter_context(mock.patch.object(socket, "socket", side_effect=self.make_socket))
+        stack.enter_context(mock.patch.object(socket, "if_nametoindex", return_value=7))
         self.station: mock.Mock = stack.enter_context(mock.patch.object(validator, "station_verifier"))
         self.restored: mock.Mock = self.station.return_value
         self.resolve: mock.Mock = stack.enter_context(mock.patch.object(bench_service, "system_resolver"))

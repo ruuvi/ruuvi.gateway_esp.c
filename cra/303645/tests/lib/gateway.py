@@ -412,7 +412,26 @@ class GatewayClient:
             "GET /auth",
         )
 
-        gateway_public_b64: str | None = challenge_response.headers.get(HttpHeader.RUUVI_ECDH_PUBLIC_KEY)
+        exchange: EcdhEvidence = self.derive_ecdh(request, challenge_response)
+        self.evidence.write("ECDH GATEWAY PUBLIC KEY", challenge_response.headers[HttpHeader.RUUVI_ECDH_PUBLIC_KEY])
+        self.evidence.write("ECDH SHARED SECRET", exchange.shared_secret.hex())
+        self.evidence.write("ECDH AES KEY", exchange.aes_key.hex())
+        return InteractiveAuthChallenge(
+            session=request.session,
+            challenge=login_challenge.challenge,
+            auth_header=login_challenge.auth_header,
+            cookie=login_challenge.cookie,
+            challenge_response=challenge_response,
+            auth_payload=auth_payload,
+            gateway_public_key_raw=exchange.gateway_public_key,
+            aes_key=exchange.aes_key,
+            ecdh=exchange,
+        )
+
+    @staticmethod
+    def derive_ecdh(request: InteractiveChallengeRequest, response: requests.Response) -> EcdhEvidence:
+        """Validate the gateway key and derive encryption material independently of LAN login."""
+        gateway_public_b64: str | None = response.headers.get(HttpHeader.RUUVI_ECDH_PUBLIC_KEY)
         if not gateway_public_b64:
             raise GatewayProtocolError("GET /auth did not supply gateway ECDH public key")
         try:
@@ -436,22 +455,10 @@ class GatewayClient:
         except (ValueError, TypeError) as error:
             error: Exception
             raise GatewayProtocolError("invalid gateway ECDH public key") from error
-        self.evidence.write("ECDH GATEWAY PUBLIC KEY", gateway_public_b64)
-        self.evidence.write("ECDH SHARED SECRET", shared_secret.hex())
-        aes_key: bytes = hashlib.sha256(shared_secret).digest()
-        self.evidence.write("ECDH AES KEY", aes_key.hex())
-        return InteractiveAuthChallenge(
-            session=request.session,
-            challenge=login_challenge.challenge,
-            auth_header=login_challenge.auth_header,
-            cookie=login_challenge.cookie,
-            challenge_response=challenge_response,
-            auth_payload=auth_payload,
-            gateway_public_key_raw=gateway_public_raw,
-            aes_key=aes_key,
-            ecdh=EcdhEvidence(b"\x04" + int(request.private_key.pointQ.x).to_bytes(32, "big")
-                              + int(request.private_key.pointQ.y).to_bytes(32, "big"),
-                              gateway_public_raw, shared_secret, aes_key),
+        return EcdhEvidence(
+            b"\x04" + int(request.private_key.pointQ.x).to_bytes(32, "big")
+            + int(request.private_key.pointQ.y).to_bytes(32, "big"),
+            gateway_public_raw, shared_secret, hashlib.sha256(shared_secret).digest(),
         )
 
     def request_interactive_challenge(self) -> InteractiveAuthChallenge:

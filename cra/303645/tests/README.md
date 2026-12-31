@@ -23,6 +23,8 @@ Use `test_<id>.py` and `test_test_<id>.py` placeholders here for case-specific c
 |---------------------|---------------------------------------------------------------------------------|
 | `test_<id>.py`      | Live functional-test executable for one CRA test case (DUT or public resource)  |
 | `test_test_<id>.py` | Deterministic host-side tests of the matching automation script                 |
+| `uplink_bench.py`   | Shared Gateway handoff between wired Ethernet and the lab Wi-Fi network        |
+| `uplink_radio.py`   | Dedicated station selection, setup visits and bench service cleanup            |
 | `test_lib.py`       | Unit tests for shared code under `lib/`                                         |
 | `lib/`              | Shared configuration, evidence, models, HTTP inventory, and gateway client code |
 | `test_support/`     | Shared offline gateway fakes and helpers for host-side tests                    |
@@ -42,7 +44,7 @@ library as infrastructure while testing a functional runner's sequencing, assert
 evidence integration, and exit-code behavior.
 
 Each implementation-test module imports only its matching functional runner, never another case's
-runner or implementation tests. Shared offline fixtures live in
+runner or implementation tests. Shared offline fixtures build on
 [`test_support/fake_gateway.py`](test_support/fake_gateway.py). `FakeResponse` is used by both library
 and runner tests; its optional `json_error` injects a specific decoding exception.
 `FakeGateway` and `FakeSession` share request recording, independent server-side login validation,
@@ -71,7 +73,11 @@ response overrides and configuration/restoration faults through `_response_overr
 Tests of these shared offline fixture contracts live in `test_test_support.py` and run with the
 implementation-test discovery command. The small sessions used for library response injection and
 client-level orchestration remain local because they do not simulate a gateway transport.
-Keep runtime code in `lib/` free of test fixtures.
+
+[`test_support/uplink_gateway.py`](test_support/uplink_gateway.py) models a single Gateway
+across LAN and setup sessions. It keeps changes applied before a simulated reply loss so
+tests can check recovery against the actual state. The fixture contracts run in
+[`test_test_support.py`](test_test_support.py). Keep runtime code in `lib/` free of test fixtures.
 
 ## Environment setup
 
@@ -339,6 +345,121 @@ capture readiness before it starts a reset or UART observation. It decides when 
 and how to interpret the returned data. Full, LAN-only and DHCP-only installations support this
 operation when the Gateway hostname is configured.
 
+### Shared Ethernet and Wi-Fi tests
+
+A runner can use [`UplinkBench`](uplink_bench.py) to compare the same initialized Gateway
+on Ethernet and Wi-Fi. The runner authenticates the Gateway on the LAN, supplies its own
+measurements and decides the verdict. [`ServiceStation`](uplink_radio.py) uses the installed
+service for the selected station. Use a full installation, NetworkManager with `nmcli`,
+and `ip`. Run it as the normal operator. The service checks that the dedicated adapter
+supports monitor mode when pinning the reference access point. Uplink switching itself
+does not start a monitor or require local capture tools.
+
+Use a dedicated Gateway with remote configuration disabled and the default MQTT data
+format, topic prefix and client ID. The shared preflight checks these fields on Ethernet
+before reserving the adapter or prompting for CONFIGURE. Closing setup can reset omitted
+`mqtt_data_format`, `mqtt_prefix` and `mqtt_client_id` values. With `remote_cfg_use` enabled,
+the firmware waits 60 seconds to close setup, leaving too little time for two full scans.
+
+For Ethernet DHCP, the saved static address, netmask, gateway and both DNS fields must
+be present and match the firmware defaults (currently empty). Restoring DHCP clears
+these fields even if the recovery request supplies them. Preflight rejects an unsafe
+baseline before switching. The shared fixture can restore an active static Ethernet
+profile, while the standalone validator requires DHCP.
+
+1. Connect a dedicated Gateway to Ethernet and keep the cable attached. Close other setup
+   sessions. The host needs an independent wired LAN route and the disconnected USB adapter
+   selected during service installation. Keep that adapter connected throughout the run.
+   A different Linux interface index stops the run even if the adapter name is unchanged.
+2. Set `wifi_ssid` to the exact name of the 2.4 GHz lab network. Select the reference access
+   point when prompted. A saved station profile must already match that network. For an empty
+   profile, set `wifi_password` and confirm that it is acceptable to save the lab credentials
+   on this Gateway. **The new profile remains saved after Ethernet recovery.**
+3. Wait for each CONFIGURE prompt. Briefly press and release the button only if setup is
+   closed, then press Enter. The fixture releases the station before operator prompts and LAN
+   measurements. It checks the Gateway identity and firmware on each visit and checks the
+   public configuration against the Ethernet baseline before making changes.
+4. Check the Ethernet recovery and host radio restoration results separately, even when the
+   measurements fail. If either is unverified, stop before the next run. Check the intended
+   Gateway against the private `baseline.json`, the USB adapter, NetworkManager and LAN routes.
+   Keep the evidence directory and logs private.
+
+Before disconnecting the Gateway for Ethernet recovery, the fixture reads the full
+public configuration and compares it with the authenticated Ethernet baseline.
+If it requested a Wi-Fi switch, it also accepts the expected Wi-Fi configuration
+with `use_eth` set to `false` and the lab SSID. This covers a lost reply without
+repeating the switch. The fixture checks the configuration again after disconnecting
+and before writing Ethernet settings.
+
+If either check fails, the fixture stops further Gateway writes and reports
+`Ethernet recovery: ERROR`. Verify the intended Gateway, compare its settings with
+`baseline.json` and preserve any unexpected changes before restoring Ethernet
+manually. The host radio cleanup check still runs.
+
+After the station is reserved, the fixture allows 85 seconds to confirm hotspot closure.
+This covers the five-second timer, a scan that may still see the hotspot, two full
+scans of up to 25 seconds each and time between scans. Both consecutive scans must see
+the reference AP and find the setup hotspot absent. An interrupted scan resets the count.
+
+If recording evidence fails after association, the fixture skips the planned switch and
+rechecks the Gateway identity and configuration using read-only requests. It attempts
+Ethernet recovery only when both match the authenticated baseline. A mismatch blocks
+setup writes and requires manual verification. Even a successful recovery leaves the
+run in error if evidence is incomplete.
+
+### Validate the uplink bench
+
+Use [validate_uplink_bench.py](validate_uplink_bench.py) to exercise the shared handoff
+before running a CRA assessment. **Both modes use real hardware.** Run from
+`cra/303645/tests/` in an interactive terminal as the ordinary Linux bench operator.
+Follow the [shared Ethernet and Wi-Fi setup](#shared-ethernet-and-wi-fi-tests) above.
+Use an initialized, dedicated Gateway with default LAN authentication and a stable
+Ethernet DHCP lease. Both Gateway addresses must be on the host's directly connected
+wired LAN. Keep the setup hotspot closed at the start. The validator also checks the
+authentication and scan fields against the generated defaults.
+
+By default the validator reads `.env` and the saved adapter from this checkout. To reuse
+the same bench from another worktree, pass `--settings-from "$SETTINGS"` in both commands.
+Set `SETTINGS` to the repository root containing `cra/303645/tests/.env` and
+`integration_tests/.test_results/secrets.json`. Only the two settings files come from
+that checkout. Code, generated defaults and evidence stay in the validator's worktree.
+
+1. Check the bench without changing Gateway settings.
+
+   ```bash
+   .venv/bin/python -B validate_uplink_bench.py --check
+   ```
+
+   The validator checks service access and policy, authenticates the wired Gateway,
+   verifies its identity, compares two configuration reads and checks the active uplink.
+   It temporarily reserves the USB adapter to verify the reference AP and observe the
+   closed setup hotspot twice. It releases the adapter and checks Ethernet again.
+   Wait for `PASS  Uplink preflight complete` before proceeding.
+
+2. Allow an interruption and keep Ethernet connected for the complete switch and recovery.
+
+   ```bash
+   .venv/bin/python -B validate_uplink_bench.py --live
+   ```
+
+   Type `SWITCH` only when ready. **An empty station profile will retain the new lab
+   Wi-Fi credentials after the run.** A matching profile is reused. Follow the CONFIGURE
+   prompts for Wi-Fi and then Ethernet. Allow the setup hotspot to change channels.
+   The validator verifies the Wi-Fi neighbor against the station MAC from the identified
+   Gateway, authenticates again on Wi-Fi and verifies Ethernet after recovery.
+
+Expect `Ethernet recovery: PASS`, `Host radio restoration: PASS` and a final
+`PASS  Uplink validation complete`. Both modes also check the original host station,
+LAN route and a fresh service connection. A successful recovery alone does not mean
+the switch passed. If interrupted or unsuccessful, follow the recovery instructions
+above before retrying. The validator exits with 0 on success and 2 on error or cancellation.
+
+Keep the printed `logs/uplink-*/` directory private. The summary log records progress,
+HTTP methods, status codes and the overall verdict. If validation and cleanup both
+fail, the console and summary report the initiating problem before the individual
+restoration errors. The `radio-*/` subdirectory holds the configuration and identity
+snapshots, including `baseline.json` after preflight.
+
 ### Validate the CRA bench client
 
 Use [validate_bench_service_client.py](validate_bench_service_client.py) to check the shared
@@ -468,13 +589,24 @@ cd cra/303645/tests
 .venv/bin/python -m unittest --verbose test_lib.py
 ```
 
-Run all deterministic tests of the functional-test automation:
+Run the offline validators and all deterministic tests of the functional-test automation:
 
 ```bash
+.venv/bin/python -m unittest --verbose test_validate_bench_service_client test_validate_uart_boot_capture \
+  test_validate_uplink_bench
 .venv/bin/python -m unittest discover \
   --verbose \
   --start-directory . \
   --pattern "test_test_*.py"
+```
+
+To run just the shared uplink workflow and its fixture contracts from `cra/303645/tests/`,
+use the following command. The [workflow tests](test_test_uplink_bench.py) and
+[validator tests](test_validate_uplink_bench.py) simulate service reservations, HTTP, time
+and operator input. They need no service, private configuration, network access or hardware.
+
+```bash
+.venv/bin/python -m unittest --verbose test_test_support test_test_uplink_bench test_validate_uplink_bench
 ```
 
 Run one automation test module using this command template; replace `<id>` with the normalized
@@ -571,8 +703,8 @@ run `.venv/bin/python -m coverage html` and open `htmlcov/index.html`.
 ## Continuous integration
 
 [`../../../.github/workflows/cra-python-tests.yml`](../../../.github/workflows/cra-python-tests.yml)
-runs two independent jobs on matching pull requests and pushes to `master`.
-You can also start both jobs manually.
+runs two independent jobs on matching pull requests, including those targeting
+`task/**` branches, and on matching pushes to `master`. You can also start both jobs manually.
 
 ### CRA tests
 
@@ -580,9 +712,11 @@ You can also start both jobs manually.
 2. Installs `requirements.txt`, including runtime dependencies, `coverage.py`, and Ruff.
 3. Runs `test_lib.py` with branch coverage and enforces the 95% threshold.
 4. Runs the required Ruff lint check over the entire test subtree.
-5. Runs the [offline CRA client tests](test_validate_bench_service_client.py) and
-   [UART validator tests](test_validate_uart_boot_capture.py) explicitly, outside library coverage.
-6. Discovers and runs every `test_test_*.py` module.
+5. Runs the offline [CRA client](test_validate_bench_service_client.py),
+   [UART boot capture](test_validate_uart_boot_capture.py) and
+   [uplink bench](test_validate_uplink_bench.py) validator tests explicitly, outside library coverage.
+6. Discovers and runs every `test_test_*.py` module, including `test_test_support.py` and
+   `test_test_uplink_bench.py`.
 
 ### Offline bench service tests
 
