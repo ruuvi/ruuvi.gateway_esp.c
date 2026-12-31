@@ -27,6 +27,8 @@ requirements = ['requests', 'pyserial']
 FW_VERSION_RE = re.compile(r'^v(\d+)\.(\d+)\.(\d+)(?:-(dev|prod))?$')
 FW_VERSION_WITH_VARIANTS = (1, 17, 0)
 FW_VARIANTS = ('dev', 'prod')
+BENCH_BUILD_DIR = 'cmake-build-nrf52-bench'
+BUILD_TYPES = ('normal', 'force-flash', 'id-timeout', 'id-timeout-no-backup', 'swd-init', 'nvmc-busy', 'update-failed')
 FIRMWARE_FILES = [
     'bootloader.bin',
     'partition-table.bin',
@@ -66,6 +68,8 @@ Possible operations:
 8) [Reset]: python3 ruuvi_gw_flash.py [--port /dev/ttyUSB0] --reset -
 9) [Reset and save UART logs]: python3 ruuvi_gw_flash.py [--port /dev/ttyUSB0] - --reset --log_uart
 10) [Flash both OTA slots and FATFS partitions]: python3 ruuvi_gw_flash.py --flash_both_slots v1.17.2-prod
+11) [Reflash the nRF52 on every boot]: python3 ruuvi_gw_flash.py build --build-type force-flash
+12) [Simulate a missing device ID on power-up]: python3 ruuvi_gw_flash.py build --build-type id-timeout --fault-trigger power-on
 """
 parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
 
@@ -441,6 +445,11 @@ def download_binaries_if_needed(fw_ver):
     return str(version_info['cache_version'])
 
 
+def normalize_build_option(value):
+    # Accept the CMake spelling (e.g. FORCE_FLASH) as well as force-flash.
+    return value.lower().replace('_', '-')
+
+
 def parse_arguments():
     parser.add_argument('--port',
                         type=str,
@@ -449,9 +458,19 @@ def parse_arguments():
 
     parser.add_argument('fw_ver',
                         type=str,
-                        help='Firmware version to write, URL of GitHub action or GitHub action run_id. '
+                        help='Local "build", firmware version, URL of GitHub action or GitHub action run_id. '
                              'For v1.17.0 and newer releases use suffix "-dev" or "-prod". '
                              'Use "-" to skip flashing firmware binaries.')
+
+    parser.add_argument('--build-type', '--build_type',
+                        type=normalize_build_option, choices=BUILD_TYPES,
+                        help='Local firmware selection for "build" (default: normal). '
+                             'All other modes are for bench testing only. '
+                             'force-flash really erases and programs the nRF52 on each selected boot.')
+
+    parser.add_argument('--fault-trigger', '--fault_trigger',
+                        type=normalize_build_option, choices=('always', 'power-on'),
+                        help='Apply the selected bench mode on every boot (default) or only on power-up.')
 
     parser.add_argument('--erase_flash',
                         action='store_true',
@@ -470,8 +489,7 @@ def parse_arguments():
 
     parser.add_argument('--compile_only',
                         action='store_true',
-                        help='Only compile the project '
-                             '(use with "build" as fw_ver.')
+                        help='Compile local firmware without connecting to a Gateway. Use with "build" as fw_ver.')
 
     parser.add_argument('--download_only',
                         action='store_true',
@@ -510,6 +528,15 @@ def parse_arguments():
                         help='Print the only available serial port and exit.')
 
     arguments = parser.parse_args()
+
+    if (arguments.build_type or arguments.fault_trigger) and (arguments.fw_ver != 'build' or arguments.print_port):
+        parser.error('--build-type and --fault-trigger require a local "build" command')
+    arguments.build_type = arguments.build_type or 'normal'
+    if arguments.fault_trigger and arguments.build_type == 'normal':
+        parser.error('--fault-trigger requires a bench --build-type')
+    arguments.fault_trigger = arguments.fault_trigger or 'always'
+    if arguments.compile_only and arguments.erase_flash:
+        parser.error('--compile_only and --erase_flash cannot be used together')
 
     if arguments.log_to_console:
         arguments.log_uart = True
@@ -618,10 +645,10 @@ def log_serial_data(serial_port_name, output_file_name, console_output=False):
         logger.error("Exiting due to 'Ctrl+C'")
 
 
-def run_process_with_logging(cmd_with_args):
+def run_process_with_logging(cmd_with_args, *, env=None):
     logger.info(' '.join(cmd_with_args))
     try:
-        with subprocess.Popen(cmd_with_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1,
+        with subprocess.Popen(cmd_with_args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1,
                               universal_newlines=True) as proc:
             for line in proc.stdout:
                 logger.info(line.strip())
@@ -633,11 +660,65 @@ def run_process_with_logging(cmd_with_args):
         sys.exit(e.returncode)
 
 
-def append_flash_file(esptool_cmd_with_args, address, file_path):
-    if not os.path.isfile(file_path):
-        error(f'Required file does not exist: {file_path}')
-        sys.exit(1)
-    esptool_cmd_with_args += [address, file_path]
+def build_firmware(arguments):
+    if shutil.which('idf.py') is None:
+        error("idf.py not found.")
+        if not ask_user_to_continue():
+            sys.exit(1)
+
+    # Only an explicit bench selection authorizes this build. Never export the opt-in to the flashing tools.
+    env = os.environ.copy()
+    env.pop('RUUVI_NRF52_BENCH', None)
+    build_dir = 'build'
+    fault = 'NONE'
+    trigger = arguments.fault_trigger.upper().replace('-', '_')
+    if arguments.build_type != 'normal':
+        build_dir = BENCH_BUILD_DIR
+        fault = arguments.build_type.upper().replace('-', '_')
+        env['RUUVI_NRF52_BENCH'] = '1'
+        logger.warning(f'BENCH ONLY: nRF52 {fault}/{trigger}. Do not release this firmware.')
+        if fault == 'FORCE_FLASH':
+            logger.warning('The Gateway will erase and reprogram the nRF52 on every selected boot.')
+
+    # Pass both settings every time so idf.py reconfigures a cached build when either changes.
+    # The app target includes signing. Building just .bin_timestamp can leave a stale signed image.
+    target = 'build'
+    if ((arguments.compile_only or arguments.compile_and_flash) and not arguments.flash_gw_cfg_def
+            and os.path.isfile(f'{build_dir}/ota_data_initial.bin')):
+        target = 'app'
+    run_process_with_logging(['idf.py', '-B', build_dir, '-D', f'RUUVI_NRF52_FAULT={fault}',
+                              '-D', f'RUUVI_NRF52_FAULT_TRIGGER={trigger}', target], env=env)
+    return build_dir
+
+
+def flash_file_arguments(arguments, directory):
+    local = arguments.fw_ver == 'build'
+    images = []
+    if not arguments.compile_and_flash:
+        images.extend([
+            ('0x1000', 'binaries_v1.9.2/bootloader.bin' if local else 'bootloader.bin'),
+            ('0x8000', 'partition_table/partition-table.bin' if local else 'partition-table.bin'),
+        ])
+    images.extend([('0xd000', 'ota_data_initial.bin'), ('0x100000', 'ruuvi_gateway_esp.bin')])
+    if not arguments.compile_and_flash:
+        images.extend([('0x500000', 'fatfs_gwui.bin'), ('0x5C0000', 'fatfs_nrf52.bin')])
+    if arguments.flash_both_slots:
+        images.extend([('0x600000', 'ruuvi_gateway_esp.bin'), ('0xA00000', 'fatfs_gwui.bin'),
+                       ('0xAC0000', 'fatfs_nrf52.bin')])
+    if arguments.flash_gw_cfg_def:
+        images.append(('0xB00000', 'gw_cfg_def.bin'))
+
+    files = []
+    for address, name in images:
+        path = f'{directory}/{name}'
+        if not os.path.isfile(path):
+            error(f'Required file does not exist: {path}')
+            sys.exit(1)
+        if os.path.getsize(path) == 0:
+            error(f'Required file is empty: {path}')
+            sys.exit(1)
+        files.extend([address, path])
+    return files
 
 
 def main():
@@ -649,6 +730,10 @@ def main():
         f_format = logging.Formatter('[%(asctime)s.%(msecs)03d %(levelname)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
         f_handler.setFormatter(f_format)
         logger.addHandler(f_handler)
+
+    if arguments.compile_only and not arguments.print_port:
+        build_firmware(arguments)
+        sys.exit(0)
 
     if arguments.print_port:
         global g_flag_disable_user_interaction
@@ -675,8 +760,10 @@ def main():
         print(serial_port)
         sys.exit(0)
 
-    if arguments.fw_ver != "-" and arguments.fw_ver != "build":
+    if arguments.fw_ver not in ('-', 'build'):
         arguments.fw_ver = download_binaries_if_needed(arguments.fw_ver)
+        if arguments.download_only:
+            return
 
     if shutil.which('esptool.py') is not None:
         esptool = 'esptool.py'
@@ -691,77 +778,19 @@ def main():
     esptool_base_cmd_with_args = [esptool, '-p', serial_port, '-b', '460800', '--before', 'default_reset',
                                   '--after', 'hard_reset', '--chip', 'esp32']
 
+    # Finish the build and check every selected image before touching the Gateway's flash.
+    files = []
+    if arguments.fw_ver != '-':
+        directory = (build_firmware(arguments) if arguments.fw_ver == 'build'
+                     else f'{RELEASES_DIR}/{arguments.fw_ver}')
+        files = flash_file_arguments(arguments, directory)
+
     if arguments.erase_flash:
-        esptool_cmd_with_args = esptool_base_cmd_with_args[:]
-        esptool_cmd_with_args.append('erase_flash')
-        run_process_with_logging(esptool_cmd_with_args)
+        run_process_with_logging(esptool_base_cmd_with_args + ['erase_flash'])
 
-    if arguments.compile_only:
-        if not os.path.isdir("build"):
-            logger.error('fw_ver must be "build"')
-            sys.exit(1)
-        else:
-            logger.info('cd build')
-            os.chdir("build")
-            run_process_with_logging(['ninja', 'ruuvi_gateway_esp.elf'])
-            run_process_with_logging(['ninja', '.bin_timestamp'])
-            logger.info('cd ..')
-            os.chdir("..")
-            sys.exit(0)
-    if arguments.compile_and_flash and os.path.isdir("build"):
-        logger.info('cd build')
-        os.chdir("build")
-        run_process_with_logging(['ninja', 'ruuvi_gateway_esp.elf'])
-        run_process_with_logging(['ninja', '.bin_timestamp'])
-        logger.info('cd ..')
-        os.chdir("..")
-    elif arguments.fw_ver == "build":
-        if shutil.which('idf.py') is None:
-            error("idf.py not found.")
-            if not ask_user_to_continue():
-                sys.exit(1)
-        run_process_with_logging(['idf.py', 'build'])
-
-    if not arguments.download_only and arguments.fw_ver != "-":
-        esptool_cmd_with_args = esptool_base_cmd_with_args[:]
-        esptool_cmd_with_args.append('write_flash')
-        esptool_cmd_with_args += ['--flash_mode', 'dio', '--flash_size', 'detect', '--flash_freq', '40m']
-        if arguments.compile_and_flash:
-            esptool_cmd_with_args += [
-                '0xd000', f'{arguments.fw_ver}/ota_data_initial.bin',
-                '0x100000', f'{arguments.fw_ver}/ruuvi_gateway_esp.bin']
-            if arguments.flash_gw_cfg_def:
-                append_flash_file(esptool_cmd_with_args, '0xB00000', f'{arguments.fw_ver}/gw_cfg_def.bin')
-        else:
-            if arguments.fw_ver == 'build':
-                esptool_cmd_with_args += [
-                    '0x1000', f'{arguments.fw_ver}/binaries_v1.9.2/bootloader.bin',
-                    '0x8000', f'{arguments.fw_ver}/partition_table/partition-table.bin',
-                    '0xd000', f'{arguments.fw_ver}/ota_data_initial.bin',
-                    '0x100000', f'{arguments.fw_ver}/ruuvi_gateway_esp.bin',
-                    '0x500000', f'{arguments.fw_ver}/fatfs_gwui.bin',
-                    '0x5C0000', f'{arguments.fw_ver}/fatfs_nrf52.bin']
-                if arguments.flash_both_slots:
-                    append_flash_file(esptool_cmd_with_args, '0x600000', f'{arguments.fw_ver}/ruuvi_gateway_esp.bin')
-                    append_flash_file(esptool_cmd_with_args, '0xA00000', f'{arguments.fw_ver}/fatfs_gwui.bin')
-                    append_flash_file(esptool_cmd_with_args, '0xAC0000', f'{arguments.fw_ver}/fatfs_nrf52.bin')
-                if arguments.flash_gw_cfg_def:
-                    append_flash_file(esptool_cmd_with_args, '0xB00000', f'{arguments.fw_ver}/gw_cfg_def.bin')
-            else:
-                esptool_cmd_with_args += [
-                    '0x1000', f'{RELEASES_DIR}/{arguments.fw_ver}/bootloader.bin',
-                    '0x8000', f'{RELEASES_DIR}/{arguments.fw_ver}/partition-table.bin',
-                    '0xd000', f'{RELEASES_DIR}/{arguments.fw_ver}/ota_data_initial.bin',
-                    '0x100000', f'{RELEASES_DIR}/{arguments.fw_ver}/ruuvi_gateway_esp.bin',
-                    '0x500000', f'{RELEASES_DIR}/{arguments.fw_ver}/fatfs_gwui.bin',
-                    '0x5C0000', f'{RELEASES_DIR}/{arguments.fw_ver}/fatfs_nrf52.bin']
-                if arguments.flash_both_slots:
-                    append_flash_file(esptool_cmd_with_args, '0x600000', f'{RELEASES_DIR}/{arguments.fw_ver}/ruuvi_gateway_esp.bin')
-                    append_flash_file(esptool_cmd_with_args, '0xA00000', f'{RELEASES_DIR}/{arguments.fw_ver}/fatfs_gwui.bin')
-                    append_flash_file(esptool_cmd_with_args, '0xAC0000', f'{RELEASES_DIR}/{arguments.fw_ver}/fatfs_nrf52.bin')
-                if arguments.flash_gw_cfg_def:
-                    append_flash_file(esptool_cmd_with_args, '0xB00000', f'{RELEASES_DIR}/{arguments.fw_ver}/gw_cfg_def.bin')
-        run_process_with_logging(esptool_cmd_with_args)
+    if files:
+        write_options = ['write_flash', '--flash_mode', 'dio', '--flash_size', 'detect', '--flash_freq', '40m']
+        run_process_with_logging(esptool_base_cmd_with_args + write_options + files)
 
     if arguments.reset:
         esptool_cmd_with_args = esptool_base_cmd_with_args[:]

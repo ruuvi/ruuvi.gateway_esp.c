@@ -313,6 +313,211 @@ If the versions are different, ESP32 starts the process of updating the nRF52 fi
 This process can take a long time (approximately 5 minutes) and during this time the red LED will
 flash for 100ms every second.
 
+### If the nRF52 does not respond at startup
+
+The ESP32 checks the nRF52 firmware over SWD, then requests the device ID over UART up to
+three times, waiting one second per attempt. A saved MAC can name the temporary firmware
+update hotspot. The Gateway needs the actual device ID to load its settings, derive credentials
+and start normal network services. The USB serial log shows the ID so you can check it against
+the label on the case.
+
+During an nRF52 firmware update, each wait for the flash controller to become ready has a
+one-second timeout. If the controller stays busy, the update fails. The temporary hotspot
+keeps the final success or failure status available for five seconds so a Web UI client
+polling every three seconds can see it before the hotspot closes.
+
+If the nRF52 firmware check or update fails, or all ID requests time out, the Gateway stops
+normal startup, signals the failure with the red LED and logs it over USB. It preserves the
+saved MAC and configuration and checks the running ESP32 image. Only an actual firmware
+update uses the five-second status window. A failed SWD check or UART timeout goes directly
+to the recovery decision.
+
+- **Firmware pending OTA verification** rolls back immediately if a previous bootable image is available.
+  This can restore service if an update broke nRF52 communication. An older image may still
+  start with a substitute device ID. The failed boot never confirms the pending image.
+- **Confirmed firmware** waits 30 seconds offline with automatic nRF52 resets suspended,
+  then restarts in the same slot and retries.
+- If the OTA state cannot be read reliably, no backup is available, or rollback fails, the
+  Gateway waits the same 30 seconds before restarting. The bootloader marks any image still
+  pending verification as `ABORTED` before selecting a bootable image.
+
+Check power and the SWD and UART connections. Startup resumes on a boot with a valid response.
+Avoid holding CONFIGURE during boot, since that requests a factory reset.
+
+### Testing nRF52 startup failures on hardware
+
+Use a test Gateway with a working nRF52, saved settings and a known-good, confirmed ESP32
+image. Keep USB recovery available. **Never release a bench build.** A confirmed image
+with a persistent startup failure will keep rebooting and may require serial reflashing.
+The [forced flash test](#reflashing-the-nrf52-on-every-boot) performs a real erase and write.
+
+#### Build and flash over USB
+
+Connect a test Gateway and run the following commands from the repository root. Adjust the
+serial port for your machine. This example installs firmware that **erases and rewrites the
+nRF52 on every boot**, even when the installed version matches.
+
+```bash
+source ~/esp-idf-env.sh
+python3 ruuvi_gw_flash.py --port /dev/ttyUSB0 build --build-type force-flash
+```
+
+This command writes the bootloader, partition table, OTA metadata, ESP32 application in
+`ota_0` and the matching Web UI and nRF52 FATFS images. On startup, the ESP32 programs
+the nRF52 from that image. Add `--log_to_console` to follow the update over USB.
+
+The faster `--compile_and_flash` option writes only the ESP32 application and OTA metadata
+by default. Use it only when the Web UI and nRF52 images already on the Gateway match
+the build. **Use OTA for rollback tests** so the previous slot and its OTA metadata
+remain available.
+
+Choose a fault from the table below with `--build-type`. For example, the following
+command simulates a missing device ID on power-up and allows recovery on the next
+software restart.
+
+```bash
+python3 ruuvi_gw_flash.py --port /dev/ttyUSB0 build --build-type id-timeout --fault-trigger power-on
+```
+
+With `--fault-trigger power-on`, power-cycle the Gateway after flashing to trigger the
+test. The default is `always`. The script also accepts CMake spellings for test modes
+and triggers, such as `FORCE_FLASH` and `POWER_ON`.
+
+Use `--compile_only` to build without a connected Gateway.
+
+```bash
+python3 ruuvi_gw_flash.py build --build-type force-flash --compile_only
+```
+
+The script uses `cmake-build-nrf52-bench/` for all test modes and passes the bench opt-in
+only to the requested build. Each new bench build replaces the previous bench images.
+Omitting `--build-type` selects `normal` and uses `build/`. To restore normal firmware, run
+
+```bash
+python3 ruuvi_gw_flash.py --port /dev/ttyUSB0 build --build-type normal
+```
+
+#### Build and install over OTA
+
+Build a test image with the same signing key and nRF52 firmware as the baseline. For example,
+to test a confirmed image that fails on power-up and recovers on the next software restart,
+run these commands from the repository root on an isolated test network.
+
+```bash
+source ~/esp-idf-env.sh
+fault=ID_TIMEOUT
+trigger=POWER_ON
+out="/tmp/ruuvi-1715-$fault-$trigger"
+RUUVI_NRF52_BENCH=1 idf.py -B "$out" -D RUUVI_NRF52_FAULT="$fault" \
+    -D RUUVI_NRF52_FAULT_TRIGGER="$trigger" reconfigure build
+ota_dir=$(mktemp -d)
+cp "$out"/{ruuvi_gateway_esp,fatfs_gwui,fatfs_nrf52}.bin "$ota_dir/"
+python -m http.server 8000 --directory "$ota_dir"
+```
+
+In another terminal, capture the USB log at 115200 baud before installing the image
+(`python scripts/ruuvi_gw_log.py --port /dev/ttyUSB0`). In
+[Software Update → Advanced](docs/gateway_configuration/gateway_configuration.md#firmware-update),
+choose the manual binary URL and enter `http://<build-host-LAN-IP>:8000/`. Use OTA for the
+rollback tests so the previous slot stays bootable. Leave power connected during the update.
+Look for the selected fault and `active` or `inactive` in the `BENCH ONLY` boot message.
+The firmware version ends in a test suffix such as `-bench-id-timeout-pwr`. The `-pwr`
+ending identifies a power-on-only build. The Git version prefix may be shortened to fit
+the 31-byte ESP32 version field.
+
+| `RUUVI_NRF52_FAULT` | Expected behavior on an active boot |
+| --- | --- |
+| `NONE` (default) | Normal firmware. All fault injection is disabled. |
+| `ID_TIMEOUT` | Ignore device IDs even if the UART log shows a valid reply. All three requests time out. |
+| `ID_TIMEOUT_NO_BACKUP` | Simulate unavailable rollback only after the UART timeout on a pending image. Expect `Firmware rollback is not possible` and a 30-second wait. The bootloader can still select the real backup after restart. Earlier SWD and flashing failures retain normal rollback. |
+| `SWD_INIT` | Fail before SWD initialization. Skip the update hotspot and UART requests. |
+| `UPDATE_FAILED` | Open the update hotspot and report a failed nRF52 update even with matching firmware. |
+| `NVMC_BUSY` | Read the real flash controller, ignore READY for one second and log `Timed out waiting for nRF52 NVMC READY after 1000 ms`. Then report the same update failure. |
+| `FORCE_FLASH` | Erase, program and verify the nRF52 from the current slot on every selected boot, even when its firmware matches. |
+
+`UPDATE_FAILED` and `NVMC_BUSY` require working SWD and skip flash erase and programming.
+All modes apply only during startup. The OTA installer still checks the inactive slot normally
+and can update the nRF52 if its firmware differs.
+
+To catch the five-second failure report, set a client to reconnect automatically to the
+Gateway hotspot and start polling before the test boot. With the default hotspot address,
+use the command below and look for `"fw_updating":7` under `extra`. Press Ctrl+C to stop.
+The hotspot closes before the recovery decision. If the client reconnects too late, check
+the USB timestamps from `Failed to update nRF52 firmware` to the rollback or restart message.
+
+```bash
+while sleep 1; do curl --silent --max-time 1 http://10.10.0.1/status.json && echo; done
+```
+
+For the simulated failure modes, select the boot to test with `RUUVI_NRF52_FAULT_TRIGGER`.
+
+- **`POWER_ON`** only injects on `ESP_RST_POWERON`. Let the OTA
+  software restart succeed and wait for the log marking the new slot valid. Power-cycle the
+  Gateway. Verify `VALID`, no normal network services and a 30-second wait after the failure.
+  The software restart should show `inactive` and restore service in the same slot with saved settings.
+- **`ALWAYS`** (default) also injects on the first OTA boot.
+  Verify `PENDING_VERIFY`, then `Attempting firmware rollback` without the 30-second wait
+  when a backup is available. The failed boot must never mark the new slot valid. Check that
+  the previous slot resumes normal operation. Use `ID_TIMEOUT_NO_BACKUP` to test the fallback.
+
+#### Reflashing the nRF52 on every boot
+
+**This test really erases and rewrites the nRF52.** Use stable power, allow each flash to
+finish and limit the number of restarts to avoid unnecessary flash wear.
+
+```bash
+source ~/esp-idf-env.sh
+out=/tmp/ruuvi-1715-force-flash
+RUUVI_NRF52_BENCH=1 idf.py -B "$out" -D RUUVI_NRF52_FAULT=FORCE_FLASH \
+    -D RUUVI_NRF52_FAULT_TRIGGER=ALWAYS reconfigure build
+```
+
+Serve the same three binaries from this build using the OTA procedure above. Verify
+`-bench-force-flash` in the ESP32 version. Watch the USB log for `forcing nRF52 flash on boot`,
+`Erasing flash memory`, segment writes and `nRF52 firmware has been successfully updated`.
+Expect the update hotspot, the five-second result window and normal startup after the device ID
+arrives. Restart again to verify the same firmware is written a second time.
+
+On a selected boot, `FORCE_FLASH` skips the installed version and digest checks. Flash
+readback, post-write version handling and OTA rollback rules still apply. Select `POWER_ON`
+to reflash only on cold boots.
+
+During OTA installation the updater always compares the installed version and digest,
+even on a Gateway running `FORCE_FLASH`. A matching image is skipped and a different image
+is programmed normally. Both startup and OTA installation reject a firmware manifest with
+no segments or any zero-length segment before erasing the nRF52.
+
+#### Returning to normal firmware
+
+CMake caches the mode and trigger per build directory. When running `idf.py` or Ninja directly,
+each bench build requires the command-local `RUUVI_NRF52_BENCH=1` opt-in. Leave it unset
+in your shell. The release script and both firmware CI workflows set `RUUVI_RELEASE_BUILD=ON`, which
+rejects all bench modes even with the opt-in.
+
+Install a normal image from a fresh build directory or clear the cached selection and rebuild.
+
+```bash
+idf.py -B "$out" -D RUUVI_NRF52_FAULT=NONE -D RUUVI_NRF52_FAULT_TRIGGER=ALWAYS reconfigure build
+```
+
+Check that the firmware version has no `-bench-` suffix and the boot log has no `BENCH ONLY`
+message. A matching nRF52 image should now be skipped.
+
+The mode and trigger are read-only build settings. Every build compiles the same C
+code so the compiler checks all fault paths. With `NONE`, the compiler and linker
+can discard the unused paths and bench messages. Changing the mode requires a rebuild.
+
+The original host suites use `NONE`. The `_faults` variants exercise simulated failures.
+`test_nrf52fw_force_flash` and `test_nrf52fw_force_flash_power_on` link the real
+fault selector and firmware updater with the `ALWAYS` and `POWER_ON` triggers,
+respectively. They simulate cold boots and software restarts and check that OTA
+installation still compares the installed firmware. Run all variants after building
+the host tests.
+
+```bash
+ctest --test-dir tests/cmake-build-unit-tests -R '^test_(nrf52fw|nrf52swd|ruuvi_gateway_main)' --output-on-failure
+```
+
 ### Creating a custom default gateway configuration
 
 1. Create copy of "gw_cfg_default" folder, modify gw_cfg_default.json as you require.

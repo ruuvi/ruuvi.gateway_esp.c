@@ -1,11 +1,13 @@
 /**
- * @file test_bin2hex.cpp
+ * @file test_nrf52fw.cpp
  * @author TheSomeMan
  * @date 2020-08-27
  * @copyright Ruuvi Innovations Ltd, license BSD-3-Clause.
  */
 
 #include "nrf52fw.h"
+#include <mbedtls/sha256.h>
+#include "nrf52_boot_fault.h"
 #include "nrf52fw_info_txt.h"
 #include <string>
 #include <list>
@@ -14,6 +16,7 @@
 #include "gtest/gtest.h"
 #include "esp_log_wrapper.hpp"
 #include "esp_err.h"
+#include "esp_system.h"
 #include "esp_vfs_fat.h"
 #include "esp32/rom/crc.h"
 #include "freertos/FreeRTOS.h"
@@ -23,6 +26,15 @@
 
 using namespace std;
 
+constexpr nrf52_boot_fault_e EXPECTED_FAULT       = NRF52_TEST_EXPECTED_FAULT;
+constexpr bool               EXPECT_FORCE_FLASH   = NRF52_FAULT_FORCE_FLASH == EXPECTED_FAULT;
+constexpr bool               EXPECT_POWER_ON_ONLY = NRF52_TEST_EXPECTED_POWER_ON_ONLY;
+
+static_assert(g_nrf52_configured_fault == EXPECTED_FAULT, "Fault mode does not match the nRF52 updater test target");
+static_assert(
+    RUUVI_NRF52_FAULT_POWER_ON_ONLY == EXPECT_POWER_ON_ONLY,
+    "Boot trigger does not match the nRF52 updater test target");
+
 /*** Google-test class implementation
  * *********************************************************************************/
 
@@ -31,8 +43,8 @@ struct FlashFatFs_Tag
     int stub;
 };
 
-class TestNRF52Fw;
-static TestNRF52Fw* g_pTestClass;
+class NRF52FwFixture;
+static NRF52FwFixture* g_pTestClass;
 
 class NRF52Fw_VFS_FAT_MountInfo
 {
@@ -145,9 +157,8 @@ remove_dir_with_files(const char* path)
     }
 }
 
-class TestNRF52Fw : public ::testing::Test
+class NRF52FwFixture : public ::testing::Test
 {
-private:
 protected:
     FILE*                 m_fd;
     const flash_fat_fs_t* m_p_ffs;
@@ -201,8 +212,6 @@ protected:
     TearDown() override
     {
         this->m_progress.clear();
-        this->cb_before_updating_cnt = 0;
-        this->cb_after_updating_cnt  = 0;
         this->m_memSegmentsRead.clear();
         this->m_memSegmentsWrite.clear();
         nrf52fw_simulate_file_read_error(false);
@@ -232,10 +241,14 @@ protected:
     }
 
 public:
-    TestNRF52Fw();
-
-    ~TestNRF52Fw() override;
-
+    nrf52_boot_fault_e        m_boot_fault   = NRF52_FAULT_NONE;
+    esp_reset_reason_t        m_reset_reason = ESP_RST_POWERON;
+    uint32_t                  m_reset_reason_reads {};
+    uint32_t                  m_cnt_swd_init {};
+    uint32_t                  m_cnt_swd_deinit {};
+    uint32_t                  m_cnt_inject_busy {};
+    uint32_t                  m_version_reads_before_erase {};
+    uint32_t                  m_installed_digest_reads {};
     uint32_t                  m_malloc_cnt;
     uint32_t                  m_malloc_fail_on_cnt;
     bool                      m_result_nrf52swd_init;
@@ -251,8 +264,8 @@ public:
     vector<MemSegment>        m_memSegmentsRead;
     MemAllocTrace             m_mem_alloc_trace;
     list<ProgressInfo>        m_progress;
-    uint32_t                  cb_before_updating_cnt;
-    uint32_t                  cb_after_updating_cnt;
+    uint32_t                  cb_before_updating_cnt {};
+    uint32_t                  cb_after_updating_cnt {};
     bool                      cb_after_updating_last_flag_success;
     uint32_t                  m_uicr_fw_ver;
     bool                      m_uicr_fw_ver_simulate_write_error;
@@ -308,6 +321,10 @@ public:
         assert(0 == (addr % sizeof(uint32_t)));
         if (NRF52FW_UICR_FW_VER == addr)
         {
+            if (0U == m_cnt_nrf52swd_erase_all)
+            {
+                ++m_version_reads_before_erase;
+            }
             if (1 != num_words)
             {
                 return false;
@@ -357,13 +374,19 @@ public:
     }
 };
 
-TestNRF52Fw::TestNRF52Fw()
-    : Test()
-    , m_progress()
+class TestNRF52Fw : public NRF52FwFixture
 {
-}
-
-TestNRF52Fw::~TestNRF52Fw() = default;
+protected:
+    void
+    SetUp() override
+    {
+        NRF52FwFixture::SetUp();
+        if (EXPECT_FORCE_FLASH)
+        {
+            GTEST_SKIP() << "Requires the normal updater or the per-test fault stub";
+        }
+    }
+};
 
 extern "C" {
 
@@ -429,15 +452,40 @@ os_calloc(const size_t nmemb, const size_t size)
     return ptr;
 }
 
+nrf52_boot_fault_e
+__wrap_nrf52_boot_fault(void)
+{
+    EXPECT_EQ(NRF52_FAULT_NVMC_BUSY, g_nrf52_configured_fault);
+    return g_pTestClass->m_boot_fault;
+}
+
+esp_reset_reason_t
+esp_reset_reason(void)
+{
+    EXPECT_EQ(NRF52_FAULT_FORCE_FLASH, g_nrf52_configured_fault);
+    ++g_pTestClass->m_reset_reason_reads;
+    return g_pTestClass->m_reset_reason;
+}
+
+void
+nrf52swd_inject_nvmc_busy(void)
+{
+    EXPECT_EQ(1U, g_pTestClass->cb_before_updating_cnt);
+    EXPECT_EQ(0U, g_pTestClass->cb_after_updating_cnt);
+    ++g_pTestClass->m_cnt_inject_busy;
+}
+
 bool
 nrf52swd_init(void)
 {
+    ++g_pTestClass->m_cnt_swd_init;
     return g_pTestClass->m_result_nrf52swd_init;
 }
 
 void
 nrf52swd_deinit(void)
 {
+    ++g_pTestClass->m_cnt_swd_deinit;
 }
 
 bool
@@ -496,6 +544,7 @@ nrf52swd_calc_sha256_digest_on_nrf52(
     const uint32_t            num_segments,
     nrf52swd_sha256_t* const  p_sha256)
 {
+    ++g_pTestClass->m_installed_digest_reads;
     memcpy(p_sha256, &g_pTestClass->m_nrf52_sha256_digest, sizeof(*p_sha256));
     return g_pTestClass->m_calc_nrf52_sha256_digest_status;
 }
@@ -2929,8 +2978,10 @@ TEST_F(TestNRF52Fw, nrf52fw_update_firmware_if_necessary__update_not_needed_dont
         },
     };
 
+    // Installation must still check the inactive partition with a startup fault configured.
+    m_boot_fault = EXPECTED_FAULT;
     ASSERT_TRUE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION, nullptr, nullptr, false));
-
+    EXPECT_EQ(0U, m_cnt_inject_busy);
     ASSERT_EQ(0, this->m_memSegmentsWrite.size());
     ASSERT_EQ(0, this->m_cnt_nrf52swd_erase_all);
 
@@ -3456,6 +3507,290 @@ cb_after_updating(const bool flag_success)
 {
     g_pTestClass->cb_after_updating_cnt += 1;
     g_pTestClass->cb_after_updating_last_flag_success = flag_success;
+}
+
+static constexpr nrf52fw_update_fw_cb_params_t UPDATE_CALLBACKS = {
+    nullptr,
+    nullptr,
+    &cb_before_updating,
+    &cb_after_updating,
+};
+
+TEST_F(NRF52FwFixture, zero_length_segment_with_matching_crc_is_rejected_before_erase)
+{
+    m_fd = open_file("empty.bin", "wb");
+    ASSERT_NE(nullptr, m_fd);
+    fclose(m_fd);
+    m_fd = open_file("info.txt", "w");
+    ASSERT_NE(nullptr, m_fd);
+    fputs("# v1.2.3\n0x00000000 0 empty.bin 0x00000000\n", m_fd);
+    fclose(m_fd);
+    m_fd = nullptr;
+
+    m_uicr_fw_ver = 0x01020000U;
+    if (NRF52_FAULT_NVMC_BUSY == EXPECTED_FAULT)
+    {
+        m_boot_fault = NRF52_FAULT_FORCE_FLASH;
+    }
+    EXPECT_FALSE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION, &UPDATE_CALLBACKS, nullptr, true));
+    EXPECT_NE(string::npos, esp_log_wrapper_get_logs().find("Failed to parse 'info.txt' at line 2"));
+    EXPECT_EQ(0U, cb_before_updating_cnt);
+    EXPECT_EQ(0U, cb_after_updating_cnt);
+    EXPECT_EQ(0U, m_cnt_nrf52swd_erase_all);
+    EXPECT_TRUE(m_memSegmentsWrite.empty());
+    EXPECT_EQ(0x01020000U, m_uicr_fw_ver);
+    EXPECT_TRUE(m_mem_alloc_trace.is_empty());
+}
+
+class TestNRF52FwFaults : public TestNRF52Fw
+{
+protected:
+    void
+    expect_failed_boot_update(nrf52_boot_fault_e fault);
+
+    void
+    SetUp() override
+    {
+        TestNRF52Fw::SetUp();
+        if (NRF52_FAULT_NONE == EXPECTED_FAULT)
+        {
+            GTEST_SKIP() << "Requires the nRF52 firmware fault test variant";
+        }
+    }
+};
+
+TEST_F(TestNRF52FwFaults, injected_swd_failure_stops_before_update_callbacks)
+{
+    m_boot_fault = NRF52_FAULT_SWD_INIT;
+    EXPECT_FALSE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION, &UPDATE_CALLBACKS, nullptr, true));
+    EXPECT_TRUE(nrf52fw_get_manual_reset_mode());
+    EXPECT_EQ(0U, m_cnt_swd_init);
+    EXPECT_EQ(0U, cb_before_updating_cnt);
+    EXPECT_EQ(0U, cb_after_updating_cnt);
+    EXPECT_EQ(0U, m_cnt_nrf52swd_erase_all);
+    EXPECT_TRUE(m_memSegmentsWrite.empty());
+}
+
+void
+TestNRF52FwFaults::expect_failed_boot_update(const nrf52_boot_fault_e fault)
+{
+    m_boot_fault = fault;
+    EXPECT_FALSE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION, &UPDATE_CALLBACKS, nullptr, true));
+    EXPECT_TRUE(nrf52fw_get_manual_reset_mode());
+    EXPECT_EQ(1U, m_cnt_swd_init);
+    EXPECT_EQ(1U, cb_before_updating_cnt);
+    EXPECT_EQ(1U, cb_after_updating_cnt);
+    EXPECT_FALSE(cb_after_updating_last_flag_success);
+    EXPECT_EQ(1U, m_cnt_swd_deinit);
+    EXPECT_EQ(0U, m_cnt_nrf52swd_erase_all);
+    EXPECT_TRUE(m_memSegmentsWrite.empty());
+}
+
+TEST_F(TestNRF52FwFaults, injected_update_failure_reports_error_without_erasing_or_programming)
+{
+    expect_failed_boot_update(NRF52_FAULT_UPDATE_FAILED);
+    EXPECT_EQ(0U, m_cnt_inject_busy);
+}
+
+TEST_F(TestNRF52FwFaults, injected_busy_polls_during_update_without_erasing_or_programming)
+{
+    expect_failed_boot_update(NRF52_FAULT_NVMC_BUSY);
+    EXPECT_EQ(1U, m_cnt_inject_busy);
+}
+
+class TestNRF52FwForceFlash : public NRF52FwFixture
+{
+protected:
+    void
+    SetUp() override
+    {
+        NRF52FwFixture::SetUp();
+        if (NRF52_FAULT_NONE == EXPECTED_FAULT)
+        {
+            GTEST_SKIP() << "Requires a fault-enabled updater";
+        }
+        if (NRF52_FAULT_NVMC_BUSY == EXPECTED_FAULT)
+        {
+            // Keep the original fault suite's mocked coverage alongside the real FORCE_FLASH builds.
+            m_boot_fault = NRF52_FAULT_FORCE_FLASH;
+        }
+    }
+
+    void
+    prepare_boot_image(bool valid_crc);
+};
+
+void
+TestNRF52FwForceFlash::prepare_boot_image(const bool valid_crc)
+{
+    constexpr uint32_t word = 0x12345678U;
+    const uint32_t     crc  = crc32_le(0, reinterpret_cast<const uint8_t*>(&word), sizeof(word));
+    m_fd                    = open_file("segment.bin", "wb");
+    ASSERT_NE(nullptr, m_fd);
+    ASSERT_EQ(1U, fwrite(&word, sizeof(word), 1, m_fd));
+    fclose(m_fd);
+    m_fd = open_file("info.txt", "w");
+    ASSERT_NE(nullptr, m_fd);
+    const uint32_t expected_crc = valid_crc ? crc : crc ^ 1U;
+    fprintf(m_fd, "# v1.2.3\n0x00000000 4 segment.bin 0x%08x\n", expected_crc);
+    fclose(m_fd);
+    m_fd          = nullptr;
+    m_uicr_fw_ver = 0x01020300U;
+    m_memSegmentsRead.emplace_back(0U, 1U, &word);
+    ASSERT_EQ(
+        0,
+        mbedtls_sha256(reinterpret_cast<const uint8_t*>(&word), sizeof(word), m_nrf52_sha256_digest.digest, 0));
+}
+
+TEST_F(TestNRF52FwForceFlash, force_flash_programs_matching_firmware_on_every_boot_without_reading_installed_version)
+{
+    ASSERT_NO_FATAL_FAILURE(prepare_boot_image(true));
+    m_reset_reason = ESP_RST_POWERON;
+    // A forced boot must work even when inspecting the installed firmware would fail.
+    m_calc_nrf52_sha256_digest_status = false;
+    for (uint32_t boot = 1; boot <= 2; ++boot)
+    {
+        m_memSegmentsWrite.clear();
+        m_cnt_nrf52swd_erase_all     = 0;
+        ruuvi_nrf52_fw_ver_t version = {};
+        ASSERT_TRUE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION, &UPDATE_CALLBACKS, &version, true));
+        EXPECT_EQ(0U, m_version_reads_before_erase);
+        EXPECT_EQ(0U, m_installed_digest_reads);
+        EXPECT_EQ(1U, m_cnt_nrf52swd_erase_all);
+        ASSERT_EQ(1U, m_memSegmentsWrite.size());
+        EXPECT_EQ(m_memSegmentsRead.front().data, m_memSegmentsWrite.front().data);
+        EXPECT_EQ(0x01020300U, version.version);
+        EXPECT_EQ(boot, cb_before_updating_cnt);
+        EXPECT_EQ(boot, cb_after_updating_cnt);
+        EXPECT_TRUE(cb_after_updating_last_flag_success);
+        EXPECT_FALSE(nrf52fw_get_manual_reset_mode());
+    }
+    EXPECT_EQ(EXPECT_POWER_ON_ONLY ? 2U : 0U, m_reset_reason_reads);
+}
+
+TEST_F(TestNRF52FwForceFlash, software_restart_only_reflashes_matching_firmware_with_always_trigger)
+{
+    ASSERT_NO_FATAL_FAILURE(prepare_boot_image(true));
+    m_reset_reason               = ESP_RST_SW;
+    ruuvi_nrf52_fw_ver_t version = {};
+    ASSERT_TRUE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION, &UPDATE_CALLBACKS, &version, true));
+    EXPECT_EQ(0x01020300U, version.version);
+    EXPECT_FALSE(nrf52fw_get_manual_reset_mode());
+    EXPECT_TRUE(m_mem_alloc_trace.is_empty());
+
+    if (EXPECT_POWER_ON_ONLY)
+    {
+        EXPECT_EQ(1U, m_reset_reason_reads);
+        EXPECT_EQ(1U, m_version_reads_before_erase);
+        EXPECT_EQ(1U, m_installed_digest_reads);
+        EXPECT_EQ(0U, m_cnt_nrf52swd_erase_all);
+        EXPECT_TRUE(m_memSegmentsWrite.empty());
+        EXPECT_EQ(0U, cb_before_updating_cnt);
+        EXPECT_EQ(0U, cb_after_updating_cnt);
+        return;
+    }
+    EXPECT_EQ(0U, m_reset_reason_reads);
+    EXPECT_EQ(0U, m_version_reads_before_erase);
+    EXPECT_EQ(0U, m_installed_digest_reads);
+    EXPECT_EQ(1U, m_cnt_nrf52swd_erase_all);
+    ASSERT_EQ(1U, m_memSegmentsWrite.size());
+    EXPECT_EQ(m_memSegmentsRead.front().data, m_memSegmentsWrite.front().data);
+    EXPECT_EQ(1U, cb_before_updating_cnt);
+    EXPECT_EQ(1U, cb_after_updating_cnt);
+    EXPECT_TRUE(cb_after_updating_last_flag_success);
+}
+
+TEST_F(TestNRF52FwForceFlash, force_flash_does_not_reprogram_matching_firmware_during_ota_installation)
+{
+    ASSERT_NO_FATAL_FAILURE(prepare_boot_image(true));
+    // The OTA installer passes false to leave the nRF52 in reset until the next boot.
+    ASSERT_TRUE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION "_2", &UPDATE_CALLBACKS, nullptr, false));
+    EXPECT_EQ(GW_NRF_PARTITION "_2", m_mount_info.partition_label);
+    EXPECT_EQ(0U, m_reset_reason_reads);
+    EXPECT_EQ(1U, m_version_reads_before_erase);
+    EXPECT_EQ(1U, m_installed_digest_reads);
+    EXPECT_EQ(0U, cb_before_updating_cnt);
+    EXPECT_EQ(0U, cb_after_updating_cnt);
+    EXPECT_EQ(0U, m_cnt_nrf52swd_erase_all);
+    EXPECT_TRUE(m_memSegmentsWrite.empty());
+    EXPECT_TRUE(nrf52fw_get_manual_reset_mode());
+    EXPECT_TRUE(m_mem_alloc_trace.is_empty());
+}
+
+TEST_F(TestNRF52FwForceFlash, force_flash_still_updates_mismatched_firmware_during_ota_installation)
+{
+    ASSERT_NO_FATAL_FAILURE(prepare_boot_image(true));
+    m_nrf52_sha256_digest.digest[0] ^= 1U;
+    ASSERT_TRUE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION "_2", &UPDATE_CALLBACKS, nullptr, false));
+    EXPECT_EQ(0U, m_reset_reason_reads);
+    EXPECT_EQ(1U, m_version_reads_before_erase);
+    EXPECT_EQ(1U, m_installed_digest_reads);
+    EXPECT_EQ(1U, m_cnt_nrf52swd_erase_all);
+    ASSERT_EQ(1U, m_memSegmentsWrite.size());
+    EXPECT_EQ(m_memSegmentsRead.front().data, m_memSegmentsWrite.front().data);
+    EXPECT_EQ(1U, cb_before_updating_cnt);
+    EXPECT_EQ(1U, cb_after_updating_cnt);
+    EXPECT_TRUE(cb_after_updating_last_flag_success);
+    EXPECT_TRUE(nrf52fw_get_manual_reset_mode());
+    EXPECT_TRUE(m_mem_alloc_trace.is_empty());
+}
+
+TEST_F(TestNRF52FwForceFlash, ota_rejects_zero_length_segment_after_valid_segment_before_erasing)
+{
+    ASSERT_NO_FATAL_FAILURE(prepare_boot_image(true));
+    m_fd = open_file("empty.bin", "wb");
+    ASSERT_NE(nullptr, m_fd);
+    fclose(m_fd);
+    m_fd = open_file("info.txt", "a");
+    ASSERT_NE(nullptr, m_fd);
+    fputs("0x00001000 0 empty.bin 0x00000000\n", m_fd);
+    fclose(m_fd);
+    m_fd = nullptr;
+
+    EXPECT_FALSE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION "_2", &UPDATE_CALLBACKS, nullptr, false));
+    EXPECT_NE(string::npos, esp_log_wrapper_get_logs().find("Failed to parse 'info.txt' at line 3"));
+    EXPECT_EQ(0U, m_reset_reason_reads);
+    EXPECT_EQ(0U, m_installed_digest_reads);
+    EXPECT_EQ(0U, cb_before_updating_cnt);
+    EXPECT_EQ(0U, cb_after_updating_cnt);
+    EXPECT_EQ(0U, m_cnt_nrf52swd_erase_all);
+    EXPECT_TRUE(m_memSegmentsWrite.empty());
+    EXPECT_TRUE(m_mem_alloc_trace.is_empty());
+}
+
+TEST_F(TestNRF52FwForceFlash, force_flash_rejects_bad_segment_before_erasing)
+{
+    ASSERT_NO_FATAL_FAILURE(prepare_boot_image(false));
+    EXPECT_FALSE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION, &UPDATE_CALLBACKS, nullptr, true));
+    EXPECT_EQ(0U, m_version_reads_before_erase);
+    EXPECT_EQ(0U, cb_before_updating_cnt);
+    EXPECT_EQ(0U, m_cnt_nrf52swd_erase_all);
+    EXPECT_TRUE(m_memSegmentsWrite.empty());
+}
+
+TEST_F(TestNRF52FwForceFlash, force_flash_rejects_version_only_manifest_before_erasing)
+{
+    m_fd = open_file("info.txt", "w");
+    ASSERT_NE(nullptr, m_fd);
+    fputs("# v1.2.3\n", m_fd);
+    fclose(m_fd);
+    m_fd = nullptr;
+    EXPECT_FALSE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION, &UPDATE_CALLBACKS, nullptr, true));
+    EXPECT_NE(string::npos, esp_log_wrapper_get_logs().find("No firmware segments in 'info.txt'"));
+    EXPECT_EQ(0U, m_cnt_nrf52swd_erase_all);
+    EXPECT_EQ(0U, cb_before_updating_cnt);
+    EXPECT_TRUE(m_memSegmentsWrite.empty());
+}
+
+TEST_F(TestNRF52FwForceFlash, force_flash_preserves_flash_readback_verification)
+{
+    ASSERT_NO_FATAL_FAILURE(prepare_boot_image(true));
+    m_memSegmentsRead.front().data.front() ^= 1U;
+    EXPECT_FALSE(nrf52fw_update_fw_if_necessary(GW_NRF_PARTITION, &UPDATE_CALLBACKS, nullptr, true));
+    EXPECT_EQ(1U, m_cnt_nrf52swd_erase_all);
+    EXPECT_EQ(1U, cb_after_updating_cnt);
+    EXPECT_FALSE(cb_after_updating_last_flag_success);
+    EXPECT_TRUE(nrf52fw_get_manual_reset_mode());
 }
 
 TEST_F(TestNRF52Fw, nrf52fw_update_firmware_if_necessary__update_required__with_callbacks) // NOLINT

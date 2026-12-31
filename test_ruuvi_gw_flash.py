@@ -4,14 +4,19 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
-from unittest.mock import call, patch
+from contextlib import redirect_stderr, redirect_stdout
+from typing import ClassVar
+from unittest.mock import patch
 
 import ruuvi_gw_flash
 
 
 class FlashBothSlotsTests(unittest.TestCase):
-    FIRST_SLOT_FILES = {
+    NORMAL_BUILD: ClassVar[list] = [
+        'idf.py', '-B', 'build', '-D', 'RUUVI_NRF52_FAULT=NONE', '-D', 'RUUVI_NRF52_FAULT_TRIGGER=ALWAYS', 'build',
+    ]
+    BENCH_DIR = 'cmake-build-nrf52-bench'
+    FIRST_SLOT_FILES: ClassVar[dict] = {
         '0x1000': 'bootloader.bin',
         '0x8000': 'partition-table.bin',
         '0xd000': 'ota_data_initial.bin',
@@ -19,12 +24,12 @@ class FlashBothSlotsTests(unittest.TestCase):
         '0x500000': 'fatfs_gwui.bin',
         '0x5C0000': 'fatfs_nrf52.bin',
     }
-    SECOND_SLOT_FILES = {
+    SECOND_SLOT_FILES: ClassVar[dict] = {
         '0x600000': 'ruuvi_gateway_esp.bin',
         '0xA00000': 'fatfs_gwui.bin',
         '0xAC0000': 'fatfs_nrf52.bin',
     }
-    APP_ONLY_FILES = {
+    APP_ONLY_FILES: ClassVar[dict] = {
         '0xd000': 'ota_data_initial.bin',
         '0x100000': 'ruuvi_gateway_esp.bin',
     }
@@ -40,6 +45,7 @@ class FlashBothSlotsTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop('RUUVI_GW_SERIAL_PORT', None)
+        os.environ.pop('RUUVI_NRF52_BENCH', None)
 
         self.run_process = self.patch('run_process_with_logging')
         self.download = self.patch('download_binaries_if_needed', side_effect=lambda version: version)
@@ -62,7 +68,7 @@ class FlashBothSlotsTests(unittest.TestCase):
     def create_images(self, directory, names=None):
         if names is None:
             names = list(ruuvi_gw_flash.RELEASE_ZIP_FILES)
-            if directory == 'build':
+            if directory in ('build', self.BENCH_DIR):
                 names += ['binaries_v1.9.2/bootloader.bin', 'partition_table/partition-table.bin']
         for name in names:
             path = os.path.join(directory, name)
@@ -79,7 +85,8 @@ class FlashBothSlotsTests(unittest.TestCase):
             ruuvi_gw_flash.main()
         return [item.args[0] for item in self.run_process.call_args_list]
 
-    def parse_arguments(self, *args):
+    @staticmethod
+    def parse_arguments(*args):
         with patch.object(sys, 'argv', ['ruuvi_gw_flash.py', *args]), \
                 patch.object(ruuvi_gw_flash, 'parser', argparse.ArgumentParser()):
             return ruuvi_gw_flash.parse_arguments()
@@ -102,7 +109,7 @@ class FlashBothSlotsTests(unittest.TestCase):
 
     def expected_files(self, directory, both_slots=False, config=False, app_only=False):
         files = dict(self.APP_ONLY_FILES if app_only else self.FIRST_SLOT_FILES)
-        if directory == 'build' and not app_only:
+        if directory in ('build', self.BENCH_DIR) and not app_only:
             files['0x1000'] = 'binaries_v1.9.2/bootloader.bin'
             files['0x8000'] = 'partition_table/partition-table.bin'
         if both_slots:
@@ -169,24 +176,100 @@ class FlashBothSlotsTests(unittest.TestCase):
 
                     commands = self.run_flash(*args)
 
-                    self.assertEqual(commands[:-1], [['idf.py', 'build']])
+                    self.assertEqual(commands[:-1], [self.NORMAL_BUILD])
                     self.assertEqual(self.flash_files(commands),
                                      self.expected_files('build', both_slots, config))
         self.download.assert_not_called()
 
-    def test_fresh_full_build_creates_images_before_flashing(self):
-        def build_images(command):
-            if command == ['idf.py', 'build']:
-                self.create_images('build')
+    def create_normal_build_output(self, command, **kwargs):
+        if command == self.NORMAL_BUILD:
+            self.assertNotIn('RUUVI_NRF52_BENCH', kwargs['env'])
+            self.create_images('build')
 
-        self.run_process.side_effect = build_images
+    def test_fresh_full_build_creates_images_before_flashing(self):
+        self.run_process.side_effect = self.create_normal_build_output
 
         commands = self.run_flash('build', '--flash_both_slots', '--flash_gw_cfg_def')
 
-        self.assertEqual(commands[:-1], [['idf.py', 'build']])
+        self.assertEqual(commands[:-1], [self.NORMAL_BUILD])
         self.assertEqual(self.flash_files(commands), self.expected_files('build', True, True))
 
+    def test_bench_modes_use_isolated_images_and_command_local_opt_in(self):
+        self.create_images('build')
+        self.create_images(self.BENCH_DIR)
+        for mode, fault in [('force-flash', 'FORCE_FLASH'), ('id-timeout', 'ID_TIMEOUT'),
+                            ('id-timeout-no-backup', 'ID_TIMEOUT_NO_BACKUP'), ('swd-init', 'SWD_INIT'),
+                            ('nvmc-busy', 'NVMC_BUSY'), ('update-failed', 'UPDATE_FAILED')]:
+            with self.subTest(mode=mode):
+                commands = self.run_flash('build', '--build-type', mode, '--flash_both_slots', '--flash_gw_cfg_def')
+                self.assertEqual(commands[:-1], [
+                    ['idf.py', '-B', self.BENCH_DIR, '-D', f'RUUVI_NRF52_FAULT={fault}',
+                     '-D', 'RUUVI_NRF52_FAULT_TRIGGER=ALWAYS', 'build'],
+                ])
+                build, write = self.run_process.call_args_list
+                self.assertEqual(build.kwargs['env']['RUUVI_NRF52_BENCH'], '1')
+                self.assertNotIn('env', write.kwargs)
+                self.assertNotIn('RUUVI_NRF52_BENCH', os.environ)
+                self.assertEqual(self.flash_files(commands), self.expected_files(self.BENCH_DIR, True, True))
+        self.download.assert_not_called()
+
+    def test_switching_bench_modes_and_returning_to_normal(self):
+        self.create_images('build')
+        self.create_images(self.BENCH_DIR)
+        os.environ['RUUVI_NRF52_BENCH'] = '1'
+        commands = self.run_flash('build', '--build_type', 'ID_TIMEOUT', '--fault_trigger', 'POWER_ON',
+                                  '--compile_and_flash')
+        self.assertEqual(commands[0], ['idf.py', '-B', self.BENCH_DIR, '-D', 'RUUVI_NRF52_FAULT=ID_TIMEOUT',
+                                      '-D', 'RUUVI_NRF52_FAULT_TRIGGER=POWER_ON', 'app'])
+        self.assertEqual(self.flash_files(commands), self.expected_files(self.BENCH_DIR, app_only=True))
+
+        commands = self.run_flash('build', '--build-type', 'FORCE_FLASH', '--compile_and_flash')
+        self.assertEqual(commands[0], ['idf.py', '-B', self.BENCH_DIR, '-D', 'RUUVI_NRF52_FAULT=FORCE_FLASH',
+                                      '-D', 'RUUVI_NRF52_FAULT_TRIGGER=ALWAYS', 'app'])
+        self.assertEqual(self.flash_files(commands), self.expected_files(self.BENCH_DIR, app_only=True))
+
+        for options in [[], ['--build-type', 'normal']]:
+            commands = self.run_flash('build', *options)
+            self.assertEqual(commands[:-1], [self.NORMAL_BUILD])
+            self.assertNotIn('RUUVI_NRF52_BENCH', self.run_process.call_args_list[0].kwargs['env'])
+            self.assertEqual(os.environ['RUUVI_NRF52_BENCH'], '1')
+            self.assertEqual(self.flash_files(commands), self.expected_files('build'))
+
+    def test_fresh_force_flash_compile_only_needs_no_serial_port(self):
+        self.create_images('build')
+        with self.assertRaises(SystemExit) as result:
+            self.run_flash('build', '--build-type', 'force-flash', '--fault-trigger', 'power-on',
+                           '--compile_only', port=None)
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(self.run_process.call_count, 1)
+        self.assertEqual(self.run_process.call_args.args[0],
+                         ['idf.py', '-B', self.BENCH_DIR, '-D', 'RUUVI_NRF52_FAULT=FORCE_FLASH',
+                          '-D', 'RUUVI_NRF52_FAULT_TRIGGER=POWER_ON', 'build'])
+        self.assertEqual(self.run_process.call_args.kwargs['env']['RUUVI_NRF52_BENCH'], '1')
+        self.available_ports.assert_not_called()
+        self.download.assert_not_called()
+
+    def test_rejects_invalid_build_options_before_work(self):
+        for args in [
+                ['v1.17.2-prod', '--build-type', 'normal'],
+                ['8187982688', '--build-type', 'force-flash'],
+                ['-', '--erase_flash', '--build-type', 'id-timeout'],
+                ['build', '--build-type', 'unknown'],
+                ['build', '--build-type', 'swd-init', '--fault-trigger', 'never'],
+                ['build', '--fault-trigger', 'power-on'],
+                ['build', '--build-type', 'normal', '--fault-trigger', 'always'],
+                ['build', '--print_port', '--build-type', 'force-flash'],
+                ['build', '--compile_only', '--erase_flash']]:
+            with self.subTest(args=args):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
+                    self.run_flash(*args)
+                self.assertEqual(result.exception.code, 2)
+                self.available_ports.assert_not_called()
+                self.download.assert_not_called()
+                self.run_process.assert_not_called()
+
     def test_compile_and_flash_writes_only_app_and_ota_data(self):
+        self.run_process.side_effect = self.create_normal_build_output
         for existing_build in [False, True]:
             with self.subTest(existing_build=existing_build):
                 if existing_build:
@@ -195,9 +278,8 @@ class FlashBothSlotsTests(unittest.TestCase):
                 commands = self.run_flash('--compile_and_flash', 'build')
 
                 self.assertEqual(self.flash_files(commands), self.expected_files('build', app_only=True))
-                expected_build = ([['ninja', 'ruuvi_gateway_esp.elf'], ['ninja', '.bin_timestamp']]
-                                  if existing_build else [['idf.py', 'build']])
-                self.assertEqual(commands[:-1], expected_build)
+                expected_build = self.NORMAL_BUILD[:-1] + ['app'] if existing_build else self.NORMAL_BUILD
+                self.assertEqual(commands[:-1], [expected_build])
         self.download.assert_not_called()
 
     def test_compile_and_flash_can_include_default_config(self):
@@ -208,15 +290,11 @@ class FlashBothSlotsTests(unittest.TestCase):
         self.assertEqual(self.flash_files(commands), self.expected_files('build', config=True, app_only=True))
 
     def test_fresh_compile_and_flash_can_include_default_config(self):
-        def build_images(command):
-            if command == ['idf.py', 'build']:
-                self.create_images('build')
-
-        self.run_process.side_effect = build_images
+        self.run_process.side_effect = self.create_normal_build_output
 
         commands = self.run_flash('--compile_and_flash', '--flash_gw_cfg_def', 'build')
 
-        self.assertEqual(commands[:-1], [['idf.py', 'build']])
+        self.assertEqual(commands[:-1], [self.NORMAL_BUILD])
         self.assertEqual(self.flash_files(commands), self.expected_files('build', config=True, app_only=True))
 
     def test_default_config_image_is_optional_without_flag(self):
@@ -274,15 +352,37 @@ class FlashBothSlotsTests(unittest.TestCase):
 
                     commands = self.run_flash(*args)
 
-                    self.assertEqual(commands[0][-1], 'erase_flash')
+                    self.assertEqual(commands[:-2], [self.NORMAL_BUILD] if source == 'build' else [])
+                    self.assertEqual(commands[-2][-1], 'erase_flash')
                     self.assertIn('write_flash', commands[-1])
                     self.assertEqual(self.flash_files(commands), self.expected_files(directory, both_slots))
+
+    def test_missing_or_empty_image_prevents_erase_and_write(self):
+        # A complete normal build must never fill in for a broken bench build.
+        self.create_images('build')
+        for source, directory, options in [('build', self.BENCH_DIR, ['--build-type', 'force-flash']),
+                                           ('v1.17.2-prod', '.releases/v1.17.2-prod', [])]:
+            for filename in ['ruuvi_gateway_esp.bin', 'fatfs_nrf52.bin', 'gw_cfg_def.bin']:
+                for empty in [False, True]:
+                    with self.subTest(source=source, filename=filename, empty=empty):
+                        self.create_images(directory)
+                        path = f'{directory}/{filename}'
+                        if empty:
+                            os.truncate(path, 0)
+                        else:
+                            os.remove(path)
+                        with self.assertRaises(SystemExit) as result:
+                            self.run_flash(source, '--erase_flash', '--flash_gw_cfg_def', *options)
+                        self.assertEqual(result.exception.code, 1)
+                        self.assertIn(path, self.error.call_args.args[0])
+                        self.assertFalse(any('erase_flash' in item.args[0] or 'write_flash' in item.args[0]
+                                             for item in self.run_process.call_args_list))
 
     def test_reset_and_uart_logging_follow_flashing(self):
         self.create_images('.releases/v1.17.2-prod')
         events = []
         self.run_process.side_effect = lambda command: events.append(command)
-        self.log_serial.side_effect = lambda *args, **kwargs: events.append('log_uart')
+        self.log_serial.side_effect = lambda *_args, **_kwargs: events.append('log_uart')
 
         commands = self.run_flash('v1.17.2-prod', '--flash_both_slots', '--reset',
                                   '--log_to_console', '--log_dir', 'logs')
@@ -409,44 +509,37 @@ class FlashBothSlotsTests(unittest.TestCase):
         self.assertEqual(commands, [])
 
     def test_compile_only_does_not_flash(self):
-        os.mkdir('build')
+        self.create_images('build')
         with self.assertRaises(SystemExit) as result:
             self.run_flash('build', '--compile_only')
         self.assertEqual(result.exception.code, 0)
-        self.assertEqual(self.run_process.call_args_list, [
-            call(['ninja', 'ruuvi_gateway_esp.elf']), call(['ninja', '.bin_timestamp']),
-        ])
+        self.assertEqual(self.run_process.call_count, 1)
+        self.assertEqual(self.run_process.call_args.args[0], self.NORMAL_BUILD[:-1] + ['app'])
         self.download.assert_not_called()
 
-    def test_compile_only_without_build_directory_fails(self):
+    def test_compile_only_can_start_without_a_build_directory_or_device(self):
         with self.assertRaises(SystemExit) as result:
-            self.run_flash('build', '--compile_only')
-        self.assertEqual(result.exception.code, 1)
-        self.run_process.assert_not_called()
+            self.run_flash('build', '--compile_only', port=None)
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(self.run_process.call_count, 1)
+        self.assertEqual(self.run_process.call_args.args[0], self.NORMAL_BUILD)
+        self.available_ports.assert_not_called()
+        self.which.assert_called_once_with('idf.py')
 
     def test_build_failures_prevent_flashing(self):
-        for failed_command, options in [
-                (['idf.py', 'build'], ['--flash_both_slots']),
-                (['ninja', 'ruuvi_gateway_esp.elf'], ['--compile_and_flash']),
-                (['ninja', '.bin_timestamp'], ['--compile_and_flash'])]:
-            with self.subTest(failed_command=failed_command):
-                self.create_images('build')
-
-                def fail_build(command):
-                    if command == failed_command:
-                        raise SystemExit(7)
-
-                self.run_process.side_effect = fail_build
-                try:
-                    with self.assertRaises(SystemExit) as result:
-                        self.run_flash('build', *options)
-                    self.assertEqual(result.exception.code, 7)
-                    self.assertEqual(self.run_process.call_args.args[0], failed_command)
-                    self.assertFalse(any('write_flash' in item.args[0]
-                                         for item in self.run_process.call_args_list))
-                finally:
-                    # A failed incremental build leaves main() inside the build directory.
-                    os.chdir(self.work_dir)
+        self.create_images('build')
+        self.create_images(self.BENCH_DIR)
+        self.run_process.side_effect = SystemExit(7)
+        for options in [['--flash_both_slots', '--erase_flash'], ['--compile_and_flash'],
+                        ['--build-type', 'force-flash', '--erase_flash'],
+                        ['--build-type', 'swd-init', '--compile_and_flash']]:
+            with self.subTest(options=options):
+                with self.assertRaises(SystemExit) as result:
+                    self.run_flash('build', *options)
+                self.assertEqual(result.exception.code, 7)
+                self.assertEqual(self.run_process.call_count, 1)
+                self.assertEqual(self.run_process.call_args.args[0][0], 'idf.py')
+                self.assertNotIn('RUUVI_NRF52_BENCH', os.environ)
 
     def test_download_failure_prevents_flashing(self):
         self.download.side_effect = SystemExit(1)
@@ -499,12 +592,12 @@ class FlashBothSlotsTests(unittest.TestCase):
             with self.subTest(tool=tool):
                 self.ask.reset_mock()
                 missing_tools = ['esptool.py', 'esptool'] if tool == 'esptool' else ['idf.py']
-                self.which.side_effect = lambda name: None if name in missing_tools else f'/usr/bin/{name}'
+                self.which.side_effect = lambda name, missing=missing_tools: None if name in missing else f'/usr/bin/{name}'
 
                 commands = self.run_flash('build', '--flash_both_slots')
 
                 self.ask.assert_called_once_with()
-                self.assertEqual(commands[:-1], [['idf.py', 'build']])
+                self.assertEqual(commands[:-1], [self.NORMAL_BUILD])
                 self.assertEqual(self.flash_files(commands), self.expected_files('build', True))
 
     def test_explicit_port_takes_precedence_over_environment(self):

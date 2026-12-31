@@ -47,6 +47,10 @@ typedef struct gw_cfg_default_init_param_t
     mac_address_bin_t        esp32_mac_addr_eth;
 } gw_cfg_default_init_param_t;
 
+/** Prepare the firmware update UI without a device ID or device-specific credentials. */
+bool
+gw_cfg_default_init_basic(const gw_cfg_default_init_param_t* const p_init_param);
+
 bool
 gw_cfg_default_init(
     const gw_cfg_default_init_param_t* const p_init_param,

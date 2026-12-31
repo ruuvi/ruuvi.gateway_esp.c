@@ -123,10 +123,10 @@ jobs:
           idf.py --version          
           mkdir build
           cd build
-          cmake .. -G Ninja
+          cmake .. -G Ninja -DRUUVI_RELEASE_BUILD=ON
           ninja
           touch ../CMakeLists.txt
-          cmake .. -G Ninja
+          cmake .. -G Ninja -DRUUVI_RELEASE_BUILD=ON
           ninja
           cd ..
           signature_check_result="$(scripts/check_fw_signature.sh build/ruuvi_gateway_esp.bin)"

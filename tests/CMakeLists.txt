@@ -96,6 +96,7 @@ add_subdirectory(test_mqtt_json)
 add_subdirectory(test_nrf52fw)
 add_subdirectory(test_nrf52swd)
 add_subdirectory(test_ruuvi_auth)
+add_subdirectory(test_ruuvi_gateway_main)
 add_subdirectory(test_ruuvi_nvs)
 add_subdirectory(test_http_stream_reader_nvs)
 add_subdirectory(test_time_str)
@@ -305,6 +306,58 @@ add_test(NAME test_nrf52swd
 add_test(NAME test_ruuvi_auth
         COMMAND ruuvi_gateway_esp-test-ruuvi_auth
             --gtest_output=xml:$<TARGET_FILE_DIR:ruuvi_gateway_esp-test-ruuvi_auth>/gtestresults.xml
+)
+
+add_test(NAME test_ruuvi_gateway_main
+        COMMAND ruuvi_gateway_esp-test-ruuvi_gateway_main
+            --gtest_output=xml:$<TARGET_FILE_DIR:ruuvi_gateway_esp-test-ruuvi_gateway_main>/gtestresults.xml
+)
+
+# Pin each test's expectations independently of the firmware flags in the module CMakeLists.
+# The C++ fixtures check them at compile time, before a wrong mode can skip the relevant tests.
+function(expect_nrf52_test_config target fault trigger)
+    target_compile_definitions(ruuvi_gateway_esp-test-${target} PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:NRF52_TEST_EXPECTED_FAULT=NRF52_FAULT_${fault}>
+            $<$<COMPILE_LANGUAGE:CXX>:NRF52_TEST_EXPECTED_POWER_ON_ONLY=$<STREQUAL:${trigger},POWER_ON>>
+            $<$<COMPILE_LANGUAGE:CXX>:NRF52_TEST_EXPECTED_LABEL="${fault}/${trigger}">
+    )
+endfunction()
+
+expect_nrf52_test_config(nrf52fw NONE ALWAYS)
+expect_nrf52_test_config(nrf52fw-faults NVMC_BUSY ALWAYS)
+expect_nrf52_test_config(nrf52fw-force_flash FORCE_FLASH ALWAYS)
+expect_nrf52_test_config(nrf52fw-force_flash_power_on FORCE_FLASH POWER_ON)
+expect_nrf52_test_config(nrf52swd NONE ALWAYS)
+expect_nrf52_test_config(nrf52swd-faults NVMC_BUSY ALWAYS)
+expect_nrf52_test_config(ruuvi_gateway_main NONE ALWAYS)
+expect_nrf52_test_config(ruuvi_gateway_main-faults ID_TIMEOUT_NO_BACKUP POWER_ON)
+expect_nrf52_test_config(ruuvi_gateway_main-force_flash FORCE_FLASH ALWAYS)
+
+# Separate executables keep fault injection disabled in the original suites. Use a separate working
+# directory as well, since the firmware updater tests create a local mock FAT filesystem.
+foreach(module IN ITEMS nrf52fw nrf52swd ruuvi_gateway_main)
+    set(fault_target ruuvi_gateway_esp-test-${module}-faults)
+    add_test(NAME test_${module}_faults
+            COMMAND ${fault_target} --gtest_output=xml:gtestresults-faults.xml
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/test_${module}
+    )
+endforeach()
+
+foreach(variant IN ITEMS force_flash force_flash_power_on)
+    # Each updater suite creates and removes its own fs_nrf52 directory.
+    set(work_dir "${CMAKE_CURRENT_BINARY_DIR}/test_nrf52fw/${variant}")
+    file(MAKE_DIRECTORY "${work_dir}")
+    add_test(NAME test_nrf52fw_${variant}
+            COMMAND ruuvi_gateway_esp-test-nrf52fw-${variant}
+                --gtest_filter=TestNRF52FwForceFlash.*:NRF52FwFixture.*
+                --gtest_output=xml:gtestresults.xml
+            WORKING_DIRECTORY "${work_dir}"
+    )
+endforeach()
+
+add_test(NAME test_ruuvi_gateway_main_force_flash
+        COMMAND ruuvi_gateway_esp-test-ruuvi_gateway_main-force_flash
+            --gtest_output=xml:$<TARGET_FILE_DIR:ruuvi_gateway_esp-test-ruuvi_gateway_main-force_flash>/gtestresults-force-flash.xml
 )
 
 add_test(NAME test_ruuvi_nvs

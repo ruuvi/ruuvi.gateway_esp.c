@@ -19,6 +19,7 @@
 #include "os_task.h"
 #include "os_malloc.h"
 #include "leds.h"
+#include "gpio.h"
 #include "ruuvi_nvs.h"
 #include "ruuvi_boards.h"
 #include "time_task.h"
@@ -33,11 +34,11 @@
 #include "fw_update.h"
 #include "hmac_sha256.h"
 #include "ruuvi_device_id.h"
+#include "nrf52_boot_fault.h"
 #include "gw_cfg.h"
 #include "gw_cfg_default.h"
 #include "gw_cfg_default_json.h"
 #include "gw_cfg_log.h"
-#include "gw_mac.h"
 #include "gw_status.h"
 #include "reset_info.h"
 #include "network_subsystem.h"
@@ -58,7 +59,8 @@ static const char TAG[] = "ruuvi_gateway";
 #define MAC_ADDRESS_IDX_OF_LAST_BYTE        (MAC_ADDRESS_NUM_BYTES - 1U)
 #define MAC_ADDRESS_IDX_OF_PENULTIMATE_BYTE (MAC_ADDRESS_NUM_BYTES - 2U)
 
-#define RUUVI_GATEWAY_DELAY_AFTER_NRF52_UPDATING_SECONDS (5)
+#define RUUVI_GATEWAY_DELAY_AFTER_NRF52_UPDATING_SECONDS  (5)
+#define RUUVI_GATEWAY_RESTART_DELAY_NRF52_FAILURE_SECONDS (30U)
 
 #define RUUVI_GATEWAY_DELAY_BEFORE_REBOOT_AFTER_FW_ROLLBACK_MS (5000)
 
@@ -182,14 +184,16 @@ ruuvi_generate_init_params(
     {
         return NULL;
     }
-    const nrf52_device_id_t nrf52_device_id = (NULL != p_nrf52_device_info) ? p_nrf52_device_info->nrf52_device_id
-                                                                            : (nrf52_device_id_t) { 0 };
-    const mac_address_bin_t nrf52_mac_addr  = (NULL != p_nrf52_device_info) ? p_nrf52_device_info->nrf52_mac_addr
-                                                                            : settings_read_mac_addr();
+    // A saved MAC can name the firmware update hotspot, but cannot identify the device.
+    const mac_address_bin_t nrf52_mac_addr = (NULL != p_nrf52_device_info) ? p_nrf52_device_info->nrf52_mac_addr
+                                                                           : settings_read_mac_addr();
+    if (NULL != p_nrf52_device_info)
+    {
+        p_init_params->device_id = p_nrf52_device_info->nrf52_device_id;
+    }
 
     p_init_params->wifi_ap_ssid        = generate_wifi_ap_ssid(nrf52_mac_addr);
     p_init_params->hostname            = generate_hostname(nrf52_mac_addr);
-    p_init_params->device_id           = nrf52_device_id;
     p_init_params->esp32_fw_ver        = fw_update_get_cur_version();
     p_init_params->nrf52_fw_ver        = nrf52_fw_ver_get_str(p_nrf52_fw_ver);
     p_init_params->nrf52_mac_addr      = nrf52_mac_addr;
@@ -211,16 +215,21 @@ ruuvi_init_gw_cfg(
         return false;
     }
 
-    if (!gw_cfg_default_init(p_gw_cfg_default_init_param, &gw_cfg_default_json_read))
+    const bool provisional = (NULL == p_nrf52_device_info);
+    const bool initialized = provisional ? gw_cfg_default_init_basic(p_gw_cfg_default_init_param)
+                                         : gw_cfg_default_init(p_gw_cfg_default_init_param, &gw_cfg_default_json_read);
+    os_free(p_gw_cfg_default_init_param);
+    if (!initialized)
     {
-        os_free(p_gw_cfg_default_init_param);
         return false;
     }
-    os_free(p_gw_cfg_default_init_param);
-    if (NULL != p_nrf52_fw_ver)
+    if (provisional)
     {
-        gw_cfg_default_log();
+        // Only the firmware update UI and UART task use this configuration.
+        gw_cfg_init(NULL);
+        return true;
     }
+    gw_cfg_default_log();
 
     const gw_cfg_device_info_t* const p_dev_info = gw_cfg_default_device_info();
 
@@ -231,34 +240,29 @@ ruuvi_init_gw_cfg(
         p_dev_info->nrf52_fw_ver.buf,
         p_dev_info->wifi_ap.ssid_buf);
 
-    gw_cfg_init((NULL != p_nrf52_fw_ver) ? &ruuvi_cb_on_change_cfg : NULL);
+    gw_cfg_init(&ruuvi_cb_on_change_cfg);
 
-    const bool               flag_allow_cfg_updating = (NULL != p_nrf52_fw_ver) ? true : false;
-    settings_in_nvs_status_e settings_status         = SETTINGS_IN_NVS_STATUS_NOT_EXIST;
-
-    const gw_cfg_t* p_gw_cfg_tmp = settings_get_from_flash(flag_allow_cfg_updating, &settings_status);
+    settings_in_nvs_status_e settings_status = SETTINGS_IN_NVS_STATUS_NOT_EXIST;
+    const gw_cfg_t*          p_gw_cfg_tmp    = settings_get_from_flash(true, &settings_status);
     if (NULL == p_gw_cfg_tmp)
     {
         LOG_ERR("Can't get settings from flash");
         return false;
     }
-    if (NULL != p_nrf52_fw_ver)
+    gw_cfg_log(p_gw_cfg_tmp, "Gateway SETTINGS (from flash)", false);
+    switch (settings_status)
     {
-        gw_cfg_log(p_gw_cfg_tmp, "Gateway SETTINGS (from flash)", false);
-        switch (settings_status)
-        {
-            case SETTINGS_IN_NVS_STATUS_OK:
-                LOG_INFO("##### Config exists in NVS");
-                break;
-            case SETTINGS_IN_NVS_STATUS_NOT_EXIST:
-                LOG_INFO("##### Config not exists in NVS");
-                break;
-            case SETTINGS_IN_NVS_STATUS_EMPTY:
-                LOG_INFO("##### Config is empty in NVS");
-                break;
-        }
-        (void)gw_cfg_update((SETTINGS_IN_NVS_STATUS_OK == settings_status) ? p_gw_cfg_tmp : NULL);
+        case SETTINGS_IN_NVS_STATUS_OK:
+            LOG_INFO("##### Config exists in NVS");
+            break;
+        case SETTINGS_IN_NVS_STATUS_NOT_EXIST:
+            LOG_INFO("##### Config not exists in NVS");
+            break;
+        case SETTINGS_IN_NVS_STATUS_EMPTY:
+            LOG_INFO("##### Config is empty in NVS");
+            break;
     }
+    (void)gw_cfg_update((SETTINGS_IN_NVS_STATUS_OK == settings_status) ? p_gw_cfg_tmp : NULL);
     os_free(p_gw_cfg_tmp);
     return true;
 }
@@ -323,17 +327,21 @@ cb_after_nrf52_fw_updating(const bool flag_success)
     {
         fw_update_set_extra_info_for_status_json_update_successful();
         LOG_INFO("nRF52 firmware has been successfully updated");
-        sleep_with_task_watchdog_feeding(RUUVI_GATEWAY_DELAY_AFTER_NRF52_UPDATING_SECONDS);
-        fw_update_set_extra_info_for_status_json_update_reset();
     }
     else
     {
         LOG_INFO("Failed to update nRF52 firmware");
         fw_update_set_extra_info_for_status_json_update_failed_nrf52("Failed to update nRF52 firmware");
-        sleep_with_task_watchdog_feeding(RUUVI_GATEWAY_DELAY_AFTER_NRF52_UPDATING_SECONDS);
+    }
+
+    // Keep the final result available on the hotspot for five seconds so a Web UI client
+    // polling /status.json every three seconds can see it, even if we are about to roll back.
+    sleep_with_task_watchdog_feeding(RUUVI_GATEWAY_DELAY_AFTER_NRF52_UPDATING_SECONDS);
+    if (flag_success)
+    {
+        fw_update_set_extra_info_for_status_json_update_reset();
     }
     wifi_manager_stop_ap();
-    http_server_cb_allow_cfg_updating();
     main_task_send_sig_deactivate_cfg_mode();
 }
 
@@ -499,14 +507,30 @@ main_task_initial_initialization(void)
     return true;
 }
 
-static bool
+typedef enum main_task_init_result_e
+{
+    MAIN_TASK_INIT_OK,
+    MAIN_TASK_INIT_NRF52_FAILED,
+    MAIN_TASK_INIT_NRF52_ID_TIMEOUT,
+    MAIN_TASK_INIT_FAILED,
+} main_task_init_result_e;
+
+static main_task_init_result_e
 main_task_init(void)
 {
     esp_log_level_set(TAG, ESP_LOG_INFO);
 
+    if (NRF52_FAULT_NONE != g_nrf52_configured_fault)
+    {
+        LOG_WARN(
+            "BENCH ONLY: nRF52 fault %s (%s)",
+            RUUVI_NRF52_FAULT_LABEL,
+            (NRF52_FAULT_NONE == nrf52_boot_fault()) ? "inactive" : "active");
+    }
+
     if (!main_task_initial_initialization())
     {
-        return false; // app_main() will roll back the firmware.
+        return MAIN_TASK_INIT_FAILED;
     }
 
     const bool is_configure_button_pressed = (0 == gpio_get_level(RB_BUTTON_RESET_PIN)) ? true : false;
@@ -516,7 +540,7 @@ main_task_init(void)
     if (!reset_task_init())
     {
         LOG_ERR("Can't create thread");
-        return false; // app_main() will roll back the firmware.
+        return MAIN_TASK_INIT_FAILED;
     }
 
     ruuvi_nvs_init();
@@ -531,14 +555,6 @@ main_task_init(void)
         assert(0); // handle_reset_button_is_pressed_during_boot reboots the gateway when CONFIGURE button is released
     }
 
-    if (!settings_check_in_flash())
-    {
-        LOG_ERR("There is no configuration in flash, try to erase flash and use default configuration");
-        ruuvi_nvs_deinit();
-        ruuvi_nvs_erase();
-        ruuvi_nvs_init();
-    }
-
     tls_shared_buf_init();
     esp_tls_set_mode_mandatory_pre_allocated_in_out_buf();
     esp_transport_ssl_init_saved_tickets_storage();
@@ -546,7 +562,7 @@ main_task_init(void)
     if (!ruuvi_init_gw_cfg(NULL, NULL))
     {
         LOG_ERR("%s failed", "ruuvi_init_gw_cfg");
-        return false; // app_main() will roll back the firmware.
+        return MAIN_TASK_INIT_FAILED;
     }
 
     main_task_init_timers();
@@ -567,20 +583,36 @@ main_task_init(void)
             true))
     {
         LOG_ERR("%s failed", "nrf52fw_update_fw_if_necessary");
-        gw_status_clear_nrf_status();
-        leds_notify_nrf52_failure();
-        return false; // app_main() will roll back the firmware.
+        return MAIN_TASK_INIT_NRF52_FAILED;
+    }
+
+    ruuvi_device_id_init();
+    adv_post_init(); // Registers the nRF52 UART callbacks.
+    nrf52_device_info_t nrf52_device_info = { 0 };
+    if (!ruuvi_device_id_request_and_wait(&nrf52_device_info))
+    {
+        return MAIN_TASK_INIT_NRF52_ID_TIMEOUT;
     }
     gw_status_set_nrf_status();
     leds_notify_nrf52_ready();
 
+    if (!settings_check_in_flash())
+    {
+        LOG_ERR("There is no configuration in flash, try to erase flash and use default configuration");
+        ruuvi_nvs_deinit();
+        ruuvi_nvs_erase();
+        ruuvi_nvs_init();
+    }
+    settings_update_mac_addr(nrf52_device_info.nrf52_mac_addr);
+
     adv_mqtt_init();
-    adv_post_init();
-
-    const nrf52_device_info_t nrf52_device_info = ruuvi_device_id_request_and_wait();
-
     ruuvi_deinit_gw_cfg();
-    ruuvi_init_gw_cfg(&nrf52_fw_ver, &nrf52_device_info);
+    if (!ruuvi_init_gw_cfg(&nrf52_fw_ver, &nrf52_device_info))
+    {
+        LOG_ERR("%s failed", "ruuvi_init_gw_cfg");
+        return MAIN_TASK_INIT_FAILED;
+    }
+    http_server_cb_allow_cfg_updating();
     LOG_INFO("### Config is empty: %s", gw_cfg_is_empty() ? "true" : "false");
 
     hmac_sha256_set_key_for_http_ruuvi(gw_cfg_get_nrf52_device_id()->str_buf);  // set default encryption key
@@ -598,35 +630,82 @@ main_task_init(void)
     {
         LOG_ERR("%s failed", "network_subsystem_init");
         gw_cfg_unlock_ro(&p_gw_cfg);
-        return false; // app_main() will roll back the firmware.
+        return MAIN_TASK_INIT_FAILED;
     }
     gw_cfg_unlock_ro(&p_gw_cfg);
 
-    return true;
+    return MAIN_TASK_INIT_OK;
+}
+
+static void
+main_task_try_rollback(const bool rollback_available)
+{
+    if (!rollback_available)
+    {
+        LOG_ERR("Firmware rollback is not possible");
+        reset_info_set_sw("Rollback firmware (impossible, plain restart)");
+        return;
+    }
+    LOG_ERR("Attempting firmware rollback");
+    reset_info_set_sw("Rollback firmware");
+    const esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
+    if (ESP_OK != err)
+    {
+        LOG_ERR_ESP(err, "%s failed", "esp_ota_mark_app_invalid_rollback_and_reboot");
+    }
+}
+
+ATTR_NORETURN
+static void
+main_task_restart_after_nrf52_failure(const main_task_init_result_e reason)
+{
+    if (MAIN_TASK_INIT_NRF52_ID_TIMEOUT == reason)
+    {
+        // A failed firmware check already leaves the nRF52 in manual reset mode.
+        nrf52fw_set_manual_reset_mode(true);
+    }
+    gw_status_clear_nrf_status();
+    leds_notify_nrf52_failure();
+
+    // The patched reader can return a state even on a CRC error. Only trust it on success.
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    const esp_err_t      err   = esp_ota_get_state_partition_patched(esp_ota_get_running_partition(), &state);
+    if (ESP_OK != err)
+    {
+        LOG_ERR_ESP(err, "Can't determine the running firmware state");
+    }
+    else if (ESP_OTA_IMG_PENDING_VERIFY == state)
+    {
+        bool rollback_available = esp_ota_check_rollback_is_possible();
+        // A genuine SWD or flash failure can precede the injected UART timeout. Keep its real backup.
+        if ((NRF52_FAULT_NONE != g_nrf52_configured_fault) && (MAIN_TASK_INIT_NRF52_ID_TIMEOUT == reason)
+            && (NRF52_FAULT_ID_TIMEOUT_NO_BACKUP == nrf52_boot_fault()))
+        {
+            LOG_WARN("BENCH: simulating unavailable rollback");
+            rollback_available = false;
+        }
+        main_task_try_rollback(rollback_available);
+    }
+
+    // A successful rollback reboots immediately. Delay only a plain restart.
+    LOG_ERR("nRF52 startup failed. Restarting in %u seconds", RUUVI_GATEWAY_RESTART_DELAY_NRF52_FAILURE_SECONDS);
+    vTaskDelay(pdMS_TO_TICKS(RUUVI_GATEWAY_RESTART_DELAY_NRF52_FAILURE_SECONDS * TIME_UNITS_MS_PER_SECOND));
+    gateway_restart_immediate_no_cleanup("nRF52 startup failed");
 }
 
 ATTR_NORETURN
 void
 app_main(void)
 {
-    if (!main_task_init())
+    const main_task_init_result_e result = main_task_init();
+    if ((MAIN_TASK_INIT_NRF52_FAILED == result) || (MAIN_TASK_INIT_NRF52_ID_TIMEOUT == result))
+    {
+        main_task_restart_after_nrf52_failure(result);
+    }
+    if (MAIN_TASK_INIT_OK != result)
     {
         LOG_ERR("main_task_init failed");
-        if (esp_ota_check_rollback_is_possible())
-        {
-            LOG_ERR("Firmware rollback is possible, so try to do it");
-            reset_info_set_sw("Rollback firmware");
-        }
-        else
-        {
-            LOG_ERR("Firmware rollback is not possible");
-            reset_info_set_sw("Rollback firmware (impossible, plain restart)");
-        }
-        const esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
-        if (0 != err)
-        {
-            LOG_ERR_ESP(err, "%s failed", "esp_ota_mark_app_invalid_rollback_and_reboot");
-        }
+        main_task_try_rollback(esp_ota_check_rollback_is_possible());
         LOG_INFO("Restarting system in 5 seconds...");
         vTaskDelay(pdMS_TO_TICKS(RUUVI_GATEWAY_DELAY_BEFORE_REBOOT_AFTER_FW_ROLLBACK_MS));
         esp_restart();

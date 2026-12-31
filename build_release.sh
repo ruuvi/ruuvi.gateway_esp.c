@@ -20,11 +20,11 @@ fi
 idf.py fullclean
 test ${?} -eq 0 || exit 1
 
-idf.py build
+idf.py -D RUUVI_RELEASE_BUILD=ON build
 test ${?} -eq 0 || exit 1
 
 touch CMakeLists.txt
 test ${?} -eq 0 || exit 1
 
-idf.py build
+idf.py -D RUUVI_RELEASE_BUILD=ON build
 test ${?} -eq 0 || exit 1

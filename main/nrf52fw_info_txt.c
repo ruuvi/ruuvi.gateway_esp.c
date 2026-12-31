@@ -6,7 +6,6 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
-#include <unistd.h>
 #include "flashfatfs.h"
 #include "os_str.h"
 
@@ -177,7 +176,8 @@ nrf52fw_parse_segment_info_line(const char* p_version_line, nrf52fw_segment_t* p
     p_token_start              = end;
     end                        = NULL;
     const uint32_t segment_len = os_str_to_uint32_cptr(p_token_start, &end, 0);
-    if ((' ' != *end) && ('\t' != *end))
+    // An empty file with CRC 0 would otherwise pass verification and allow an erase.
+    if ((0U == segment_len) || ((' ' != *end) && ('\t' != *end)))
     {
         return false;
     }
@@ -273,6 +273,11 @@ nrf52fw_info_txt_read(const flash_fat_fs_t* p_ffs, const char* const p_path_info
     if (0 != err_line_num)
     {
         LOG_ERR("Failed to parse '%s' at line %d", p_path_info_txt, err_line_num);
+        return false;
+    }
+    if (0U == p_info->num_segments)
+    {
+        LOG_ERR("No firmware segments in '%s'", p_path_info_txt);
         return false;
     }
     return true;

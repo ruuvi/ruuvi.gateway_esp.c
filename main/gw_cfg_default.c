@@ -168,9 +168,7 @@ gw_cfg_default_nrf52_device_id_to_str(const nrf52_device_id_t* const p_dev_id)
 }
 
 bool
-gw_cfg_default_init(
-    const gw_cfg_default_init_param_t* const p_init_param,
-    gw_cfg_default_json_read_callback_t      p_cb_gw_cfg_default_json_read)
+gw_cfg_default_init_basic(const gw_cfg_default_init_param_t* const p_init_param)
 {
     memset(&g_gw_cfg_default, 0, sizeof(g_gw_cfg_default));
 
@@ -198,10 +196,24 @@ gw_cfg_default_init(
     p_def_dev_info->hostname                   = p_init_param->hostname;
     p_def_dev_info->esp32_fw_ver               = p_init_param->esp32_fw_ver;
     p_def_dev_info->nrf52_fw_ver               = p_init_param->nrf52_fw_ver;
-    p_def_dev_info->nrf52_device_id            = gw_cfg_default_nrf52_device_id_to_str(&p_init_param->device_id);
     p_def_dev_info->nrf52_mac_addr             = mac_address_to_str(&p_init_param->nrf52_mac_addr);
     p_def_dev_info->esp32_mac_addr_wifi        = mac_address_to_str(&p_init_param->esp32_mac_addr_wifi);
     p_def_dev_info->esp32_mac_addr_eth         = mac_address_to_str(&p_init_param->esp32_mac_addr_eth);
+    return true;
+}
+
+bool
+gw_cfg_default_init(
+    const gw_cfg_default_init_param_t* const p_init_param,
+    gw_cfg_default_json_read_callback_t      p_cb_gw_cfg_default_json_read)
+{
+    if (!gw_cfg_default_init_basic(p_init_param))
+    {
+        return false;
+    }
+
+    gw_cfg_device_info_t* const p_def_dev_info = &g_gw_cfg_default.device_info;
+    p_def_dev_info->nrf52_device_id            = gw_cfg_default_nrf52_device_id_to_str(&p_init_param->device_id);
 
     if ((NULL != p_cb_gw_cfg_default_json_read) && p_cb_gw_cfg_default_json_read(&g_gw_cfg_default))
     {

@@ -25,6 +25,7 @@
 #include "adv_post_timers.h"
 #include "adv_post_cfg_cache.h"
 #include "adv_post_nrf52.h"
+#include "nrf52fw.h"
 #if defined(RUUVI_TESTS) && RUUVI_TESTS
 #define LOG_LOCAL_DISABLED 1
 #define LOG_LOCAL_LEVEL    LOG_LEVEL_NONE
@@ -465,7 +466,10 @@ static void
 adv_post_handle_sig_nrf52_ack_timeout(ATTR_UNUSED adv_post_state_t* const p_adv_post_state)
 {
     LOG_DBG("Got ADV_POST_SIG_NRF52_ACK_TIMEOUT");
-    adv_post_nrf52_on_sync_ack_timeout();
+    if (!nrf52fw_get_manual_reset_mode())
+    {
+        adv_post_nrf52_on_sync_ack_timeout();
+    }
 }
 
 static void
@@ -486,7 +490,11 @@ static void
 adv_post_handle_sig_nrf52_cfg_req_timeout(ATTR_UNUSED adv_post_state_t* const p_adv_post_state)
 {
     LOG_INFO("Got ADV_POST_SIG_NRF52_CFG_REQ_TIMEOUT");
-    adv_post_nrf52_on_sig_nrf52_cfg_req_timeout();
+    // Finish any reset pulse already in progress, but do not start another during the restart delay.
+    if (!nrf52fw_get_manual_reset_mode())
+    {
+        adv_post_nrf52_on_sig_nrf52_cfg_req_timeout();
+    }
 }
 
 static void
