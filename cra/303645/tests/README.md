@@ -13,7 +13,7 @@ Keep this README limited to generic information shared across the test project: 
 environment setup, configuration, common execution templates, evidence conventions, validation,
 and CI. Do not add sections, script links, concrete commands, or findings for individual test cases.
 All task-specific information must be maintained in the corresponding `task_<id>.md` file in
-[`cra/303645/tasks/`](../tasks), including script references, targets, preconditions, procedures,
+`cra/303645/tasks/` when adding a case, including script references, targets, preconditions, procedures,
 expected results, recovery details, evidence filenames, and implementation or live-run findings.
 Use `test_<id>.py` and `test_test_<id>.py` placeholders here for case-specific command templates.
 
@@ -32,7 +32,7 @@ Use `test_<id>.py` and `test_test_<id>.py` placeholders here for case-specific c
 
 The repeated `test_test_` prefix is deliberate. The first `test_` marks a Python test module; the
 remaining name identifies the live automation script under test: `test_test_<id>.py` verifies
-`test_<id>.py`. The matching specification is `task_<id>.md` in the [task directory](../tasks).
+`test_<id>.py`. The matching specification is `task_<id>.md` in `cra/303645/tasks/`.
 Task specifications contain the target, preconditions, procedure, verdict rules, concrete run
 commands, evidence filenames, and any live-run findings. Normalize case and unit identifiers to
 lowercase, replacing dots and hyphens with underscores. This README covers shared workflows.
@@ -222,6 +222,151 @@ sources, identity gate, capture deadline, expected versions, and comparison rule
 reset command alone does not prove application startup, and build provenance does not establish
 an observed runtime version.
 
+## Linux bench service
+
+Some live tests need a dedicated USB Wi-Fi adapter or privileged packet capture on the
+Gateway's LAN. The [shared Python client](lib/README.md#linux-bench-service) requests these
+operations from the installed Ruuvi bench service. Run the test as your normal user.
+You can import the client and run the offline tests without installing the service,
+providing private settings or connecting hardware.
+
+Before a live run, check the task's requirements. Ask the administrator to
+[install or update the service](../../../integration_tests/bench_service.md#install-or-update)
+with the required access. A full installation with a Gateway hostname supports radio, LAN and
+DHCP operations. The LAN-only and DHCP-only modes need no spare adapter. After a group change,
+sign out and back in, then [check socket access](../../../integration_tests/bench_service.md#socket-activation-and-access)
+as the test operator.
+
+Keep the CRA configuration in `.env`. For radio sessions the client reads the selected
+`wifi_adapter` from `integration_tests/.test_results/secrets.json` in the same checkout.
+Keep both files private and use the same Gateway for the service and the test.
+
+Runners that need boot-time DHCP evidence use the [shared DHCP capture helper](lib/README.md#dhcp-capture).
+The service checks the installed Gateway and selects its LAN interface. The runner waits for
+capture readiness before it starts a reset or UART observation. It decides when to stop capture
+and how to interpret the returned data. Full, LAN-only and DHCP-only installations support this
+operation when the Gateway hostname is configured.
+
+### Validate the CRA bench client
+
+Use [validate_bench_service_client.py](validate_bench_service_client.py) to check the shared
+CRA client on a Linux bench. It runs as the ordinary operator in the Python 3.8 environment.
+For service installation checks, monitor cleanup, systemd shutdown or optional UART capture,
+use the separate [service validator](../../../integration_tests/bench_service.md#validate-a-full-installation-on-the-bench).
+
+Run these commands from `cra/303645/tests/`. Start with the offline tests of the client and the
+validator. They use simulated sockets, routes, HTTP responses and clocks.
+
+```bash
+.venv/bin/python -m unittest --verbose test_lib.BenchServiceTests
+.venv/bin/python -m unittest --verbose test_validate_bench_service_client
+```
+
+To check the installed socket, use the following command. It verifies the root peer, protocol
+handshake, acknowledged close and synthetic DHCP check on a fresh connection. It requires a
+running service with DHCP enabled. It needs no private files, makes no Gateway requests and
+leaves the adapter alone. Both validator modes use synthetic data for the DHCP tool check.
+Neither mode captures boot traffic or resets the Gateway. The live hotspot case separately
+checks the station's DHCP lease.
+
+```bash
+.venv/bin/python validate_bench_service_client.py --check
+```
+
+Before using `--live`, prepare the bench.
+
+- Install the full service for the intended Gateway and the dedicated USB Wi-Fi adapter.
+  Keep the adapter disconnected and managed by NetworkManager. Close other bench clients.
+- Leave the Gateway on its usual uplink with its setup hotspot off. Use a separate,
+  directly connected IPv4 LAN. Keep `10.10.0.0/24` free. Expect a temporary interruption
+  while the Gateway runs its hotspot.
+- In this checkout, set `gw_id`, `gw_mac`, `gw_hostname`, `wifi_ssid` and `wifi_password` in
+  [the local .env file](#dut-configuration). Use a printable SSID of 1–31 UTF-8 bytes with
+  exactly one visible 2.4 GHz reference access point. The configuration loader requires the
+  Wi-Fi fields as a pair. The validator never sends the password or writes Gateway settings.
+- Confirm the top-level `wifi_adapter` in `integration_tests/.test_results/secrets.json`
+  matches the installed adapter. Both private files are local to the worktree.
+
+A successful `--check` does not verify the live configuration. Git ignores `.env`, so a new
+worktree needs its own `cra/303645/tests/.env` even when the integration validator passes.
+A missing or invalid file stops the client before it contacts the Gateway or reserves the radio.
+Check the path printed by the validator and use the [DUT configuration](#dut-configuration)
+for the same Gateway.
+
+Run all three live cases from an interactive terminal. Only the hotspot case needs a
+CONFIGURE press.
+
+```bash
+.venv/bin/python validate_bench_service_client.py --live
+```
+
+The validator checks the installed full policy against the nRF52 MAC and records the LAN
+route, the installed Gateway's on-link neighbor and the unauthenticated `GET /auth` status.
+A baseline of 200, 401 or 403 measures reachability. The separate hotspot identity check
+compares both device identifiers.
+
+1. During **[pre-take](#pre-take-checks)**, leave CONFIGURE alone. The client exercises
+   three separate reservations without taking control of the station.
+2. During **cancellation**, leave CONFIGURE alone. The client reserves the station, confirms
+   the hotspot is absent and simulates a `KeyboardInterrupt` between operations. It verifies
+   closure and LAN recovery.
+3. For the **hotspot** case, the client releases the station before the prompt. Short-press
+   CONFIGURE once for about a second, release it and press Enter. The client reserves the same station again,
+   joins the hotspot and checks the DHCP lease. It binds HTTP to the leased address and USB
+   interface, checks `DEVICE_ADDR` and `DEVICE_ID` in `/info.json`, and verifies the decoded setup
+   wizard page and lease. It releases the station, waits 65 seconds for natural expiry and
+   requires two completed scans with the hotspot absent. Finally it rechecks the original LAN
+   path, neighbor and HTTP status. Interrupted scans do not establish absence.
+
+To repeat just one case, add `--case pre-take`, `--case cancel` or `--case hotspot` to `--live`.
+The hotspot case still checks initial absence. Ctrl+C cancels the run.
+
+#### Pre-take checks
+
+Run the three pre-take visits together as the ordinary bench operator. This command needs
+the same full service, LAN, adapter and local settings as the complete live run. It runs
+without an interactive terminal, button presses or UART access.
+
+```bash
+.venv/bin/python validate_bench_service_client.py --live --case pre-take
+```
+
+The client contacts the installed service and reserves the physical USB station. The
+faults are local to the validator. It blocks `take` before transmission and performs no
+scan or association during these visits.
+
+| Visit | Expected result |
+| --- | --- |
+| Simulated bind failure | The service confirms `reserve`. The client fails its local bind probe and requires an acknowledged `close`. |
+| Simulated lost reply | After verifying the reservation reply names the selected adapter, the client simulates a timeout. It reports unverified restoration and discards the connection without sending `close`. |
+| Fresh reservation | A new connection must reserve the same adapter. The simulated bind failure must again end with an acknowledged `close`. |
+
+The validator records a station baseline before the first visit. After every visit, including
+a failed one, it reuses the [service validator's restoration checks](../../../integration_tests/bench_service.md#evaluate-the-result)
+for adapter identity, link state, NetworkManager, routes and monitor cleanup. It also checks
+the pinned Gateway LAN route. After all three visits it verifies the on-link neighbor and
+`/auth` status before continuing. A standalone run ends with `PASS  Validation complete`.
+
+Only the deliberately lost reply is an expected error. A real timeout, a missing close
+acknowledgement, a changed route or a failed station check stops the remaining cases.
+Check NetworkManager, host routes and Gateway forwarding before retrying. If a hotspot
+was opened, allow it to expire first.
+
+#### HTTP checks and results
+
+The validator streams the LAN `/auth` and hotspot `/info.json` and `/` responses. Each body must
+fit within 1 MiB on the wire and 1 MiB after decoding. Only identity encoding and a single
+complete gzip member are supported. An oversized, truncated or malformed body stops the
+check even if the wizard title appears at the start of the page.
+
+Both modes print a private `logs/validate_bench_service_client_<UTC timestamp>.log` path.
+For each complete HTTP response the validator logs only the status, encoding, wire size
+and decoded size. Keep the log private because it includes request headers and LAN details.
+
+Exit code 0 means the selected checks passed, 1 indicates a failed wizard assertion and
+2 indicates a setup, communication, cancellation or recovery error. A successful run
+verifies only the selected bench operations.
+
 ## Running tests
 
 Run only the shared-library unit tests:
@@ -264,7 +409,7 @@ Run them from `cra/303645/tests`; do not run live scripts through `unittest` dis
 
 ### Task instructions and portable copies
 
-Before running a live test, read its `task_<id>.md` specification in the [task directory](../tasks).
+Before running a live test, read its `task_<id>.md` specification in `cra/303645/tasks/`.
 It owns the required hardware, optional environment fields, service setup, network transitions,
 CLI options, prompts, timeouts and recovery procedure. Check the runner's startup instructions
 before changing connections or operating the DUT. Test-specific instructions do not belong here.
@@ -343,7 +488,9 @@ You can also start both jobs manually.
 2. Installs `requirements.txt`, including runtime dependencies, `coverage.py`, and Ruff.
 3. Runs `test_lib.py` with branch coverage and enforces the 95% threshold.
 4. Runs the required Ruff lint check over the entire test subtree.
-5. Discovers and runs every `test_test_*.py` module.
+5. Runs the [offline CRA client validator tests](test_validate_bench_service_client.py) explicitly.
+   This separate step keeps the library coverage gate independent of validator coverage.
+6. Discovers and runs every `test_test_*.py` module.
 
 ### Offline bench service tests
 
@@ -352,11 +499,13 @@ The second job runs the
 with system Python in `integration_tests/`. It uses a separate runner and leaves the CRA coverage
 calculation unchanged. Changes to the bench service or its tests also trigger both jobs.
 
-Live-DUT scripts and installed-service checks require the dedicated bench and stay outside CI.
+The workflow watches `cra/303645/tests/**`, including both client validator files.
+Live-DUT scripts and both validators' `--check` and `--live` modes require a dedicated bench
+and stay outside CI.
 
 ## Adding or changing a functional test
 
-1. Add or update `task_<id>.md` in the [task directory](../tasks) with the case-specific procedure,
+1. Add or update `task_<id>.md` in `cra/303645/tasks/` with the case-specific procedure,
    preconditions, commands, evidence, and verdict rules; implement that behavior in `test_<id>.py`.
    Keep shared setup and workflow guidance in this README.
 2. Add or update `test_test_<id>.py` with deterministic fakes that verify the runner's sequence,

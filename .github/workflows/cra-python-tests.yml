@@ -55,6 +55,9 @@ jobs:
       - name: Run Ruff check
         run: .venv/bin/ruff check --output-format=github .
 
+      - name: Run offline CRA bench client validation tests
+        run: .venv/bin/python -m unittest --verbose test_validate_bench_service_client
+
       - name: Run automated test implementation tests
         run: .venv/bin/python -m unittest discover --verbose --start-directory . --pattern "test_test_*.py"
 

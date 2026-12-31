@@ -14,12 +14,14 @@ The package is split by responsibility:
 
 | Module           | Responsibility                                                                                                   |
 |------------------|------------------------------------------------------------------------------------------------------------------|
+| `bench_service.py` | Linux bench socket, LAN evidence, radio reservations and interface-bound hotspot HTTP                          |
 | `config.py`      | Strict `.env` and generated default-configuration loading and validation                                         |
 | `errors.py`      | Shared setup, connection, protocol, and authentication-mode exceptions                                           |
 | `evidence.py`    | Exclusive timestamped evidence logs, structured records, HTTP transcripts, exceptions, and final verdicts        |
 | `gateway.py`     | Gateway HTTP client, authentication modes, Basic and Digest authorization, and interactive ECDH authentication   |
 | `http_api.py`    | Gateway endpoint names, canonical HTTP methods, statuses, headers, schemes, and the firmware API route inventory |
 | `models.py`      | DUT configuration, test results, and console progress reporting                                                  |
+| `netscan.py`      | LAN acquisition, progress parsing and NTP capture results                                                       |
 | `webresource.py` | Unauthenticated public HTTPS fetching, bounded redirects, transport errors, and immutable observations           |
 | `serial_dut.py`  | CH340 discovery, serial-tool preflight, and bounded reset/console capture with injectable hardware and clocks    |
 | `flash_dut.py`   | Injectable esptool flash reads/writes and strict ESP32 partition-table and OTA metadata decoding                 |
@@ -29,9 +31,9 @@ evidence, translates `requests` transport failures into library exceptions, and 
 gateway authentication flows. Functional-test scripts build their test-specific assertions and
 state transitions on top of this client.
 
-This README describes reusable API contracts and helper behavior. Concrete procedures, capture
-deadlines, expected observations, verdict rules, and live-run findings belong in the matching
-`cra/303645/tasks/task_<id>.md` specification in the [task directory](../../tasks).
+This README describes reusable API contracts and helper behavior. For each future test runner,
+document concrete procedures, capture deadlines, expected observations, verdict rules and
+live-run findings in its matching `cra/303645/tasks/task_<id>.md` specification.
 
 ## Public API
 
@@ -91,7 +93,9 @@ Bluetooth interface must be identified separately as well. See the
   A top-level `DutConfig` passed to `write()` has its Wi-Fi password redacted in metadata.
   HTTP transcripts and runner-specific manifests retain their existing complete-evidence contract;
   they can contain provisioned Wi-Fi credentials.
-- `write_http_request()` and `write_http_response()` record complete HTTP exchanges.
+- `write_http_request()` and `write_http_response()` record complete HTTP exchanges by default.
+  The bench client validator overrides response logging locally to record only HTTP status,
+  encoding and byte counts. Its 1 MiB limits apply separately to the wire and decoded bodies.
 - `exception()` records an exception and traceback.
 - `finish()` uses one injected end timestamp for all terminal record prefixes and values, records
   duration and overall verdict, flushes, and closes the log.
@@ -214,6 +218,129 @@ from `WebResourceError` / `InvalidSetup`. Their optional `observation` retains t
 response and known redirects when later transport/protocol/loop/overflow failures prevent completion.
 This lets runners preserve earlier failed checks while reporting an overall ERROR. Transient HTTP
 status classification and all accessibility assertions remain the runner's responsibility.
+
+### Linux bench service
+
+[`bench_service.py`](bench_service.py) connects to the
+[installed Linux service](../../../../integration_tests/bench_service.md) as the test operator.
+Importing the module opens no socket. The service handles privileged host operations for the
+Gateway and adapter selected at installation. The runner keeps Gateway credentials, HTTP
+sessions, UART access, evidence interpretation and verdicts local.
+
+The [`BenchServiceTests` suite](../test_lib.py) uses simulated sockets, routes and HTTP
+sessions. To run just these client tests from `cra/303645/tests/`, use the following command.
+
+```bash
+.venv/bin/python -m unittest --verbose test_lib.BenchServiceTests
+```
+
+The [CRA client validator](../README.md#validate-the-cra-bench-client) exercises this module
+against the installed service. Use `--check` for the socket and synthetic DHCP only. Use
+`--live` for the three [pre-take visits](../README.md#pre-take-checks), cancellation,
+hotspot visit and LAN recovery. Use `--live --case pre-take` to exercise only the
+reservation failures and reacquisition, without taking over the adapter. Its
+[offline tests](../test_validate_bench_service_client.py) exercise the same client through
+fake transport boundaries and run separately from the library coverage suite.
+
+#### Connections and evidence
+
+Use a fresh `bench_connection()` context for each radio reservation, LAN acquisition or DHCP
+capture. It checks that the peer on `/run/ruuvi-bench.sock` runs as root before sending
+settings, negotiates protocol v3 and yields a `BenchClient`. Missing or incompatible services
+produce [installation guidance](../../../../integration_tests/bench_service.md#install-or-update).
+For permission errors, check the operator’s
+[group and socket access](../../../../integration_tests/bench_service.md#socket-activation-and-access).
+
+- `request(operation, **fields)` sends one control message and validates the reply.
+  `receive(operation)` reads a follow-up message. `read_block(size, limit)` validates the
+  declared size and reads exactly that many bytes across sequenced packets. Each record
+  must fit within both the 65,536-byte limit and the remaining byte count. DHCP capture
+  uses `single_record=True` to require one nonempty record of exactly `size` bytes.
+- `read_block()` raises `InvalidSetup` and ends the session if the size or a record is
+  invalid, a read times out or another I/O error occurs. The client rejects
+  further requests and reads, including `confirm("close")`, because unread evidence can
+  look like an acknowledgement. Exit the context and use a fresh connection for any retry.
+  During a radio visit, `open_radio()` still checks the LAN route and raises
+  `RadioCleanupError` for unverified restoration even if the caller caught the read error.
+- `bench_connection(dhcp=True)` selects the DHCP timeout and installation guidance.
+  `dhcp_check` tests the service tool with synthetic input and ends that connection.
+  Use [`ServiceDhcpCapture.open()`](#dhcp-capture) for an actual capture.
+- `BenchLan(gateway, lan_only=True)` uses the Gateway's nRF52 MAC to negotiate LAN v6 on
+  a LAN-only or full installation. After verifying the Gateway identity, use `target(ipv4)`
+  to obtain its on-link MAC. With `lan_only=False`, the client negotiates full assessment v7
+  and the runner supplies the verified link MAC. `tools()` checks the service tools.
+- `BenchLan.udp()` translates a supported profile into a service request. The executable,
+  arbitrary options and output path stay local. The client reads bounded evidence and reports
+  progress through the callback. `netscan.parse_progress_tail()` returns a `ScanProgress`
+  for the latest complete record or `None` if it cannot be parsed. An incomplete final tag
+  is ignored. Progress alone cannot establish coverage.
+- `ServiceNtpCapture(lan, link_mac, parse_port)` confirms readiness in `start(dut_ip, host_ip)`.
+  Wait for that confirmation before changing Gateway settings. `collect(25)` uses the supplied
+  parser and returns a `netscan.NtpCaptureResult` with the source port, stdout and stderr.
+  Call `stop()` in a `finally` block even if startup fails.
+
+#### DHCP capture
+
+Use `ServiceDhcpCapture.open(hostname=config.gw_hostname, gw_mac=config.gw_mac)` as a context
+manager after verifying the Gateway. It works with a full, LAN-only or DHCP-only installation
+that has a Gateway hostname. Each capture owns a fresh protocol v3 connection.
+
+1. The client checks the root peer and resolves one Gateway LAN IPv4 address. It sends only
+   that address and the configured nRF52 identity MAC with `dhcp_start`. The service checks
+   the installed policy and selects the on-link interface and Ethernet MAC.
+2. The context yields `capture` only after the service confirms readiness and the client
+   validates the interface name and a nonzero unicast Ethernet MAC distinct from the nRF52
+   identity. The runner can record `capture.address`, `capture.interface` and
+   `capture.ethernet_mac` before performing its own reset or UART observation.
+3. Call `capture.stop()` once inside the context. It sends `dhcp_stop` and returns raw bytes
+   only if one complete record matches the declared size of 1 to 65,536 bytes. A split,
+   truncated or oversized record raises `InvalidSetup`. Parsing and verdicts belong to the
+   runner.
+
+Leaving the context without stopping closes the socket and aborts the capture, including
+on cancellation or a runner exception. A failed stop cannot be retried. The handle cannot
+be used to collect data after exit. The service limits an active capture to 60 seconds.
+
+#### Radio sessions and recovery
+
+Use `radio_target(settings, config)` to read the top-level `wifi_adapter`, resolve one Gateway
+LAN IPv4 address and record its independent route before any reservation. This returns a
+`RadioTarget` with `address`, `adapter` and `route`. Pass `previous=target` to recheck the adapter
+and route without repeating DNS while the Gateway is off the LAN.
+
+After verifying the Gateway on the LAN, use `open_radio(settings, config, lan_source)` as a
+context manager. Supply the host LAN source address and pass `target=target` to enforce the
+baseline from the initial check or an earlier `radio.target`. The client checks the adapter
+and interface binding before takeover. It compares the LAN interface, source address, next
+hop and routing table before each pinned reservation and again at cleanup.
+Release the reservation before waiting for operator input. The service closes idle radio
+sessions after 15 minutes and limits each worker to 65 minutes.
+
+- `BenchRadio.scan(seconds)` returns the setup BSSID or `None` after a completed scan.
+  `ScanInterrupted` allows another scan in the same reservation and cannot establish absence.
+  Supplying `reference=(bssid, frequency_mhz)` to `open_radio` selects v7 for channel-specific
+  recovery checks. A single-channel miss cannot establish hotspot closure.
+- Call `join()` after a match. The hotspot must be directly reachable through the reserved
+  station using the leased address. Call `bind(session)` on a fresh session. The adapter
+  checks the lease and binds HTTP to that address and interface. Only requests to
+  `http://10.10.0.1/` and its paths are allowed. Proxies, direct HTTPS requests and
+  redirects to HTTPS are rejected before contacting the destination. Keep LAN sessions
+  separate. Call `leave()` before another scan.
+- Ctrl+C between operations allows a normal close. If Ctrl+C interrupts a send or receive,
+  the client stops using that connection. A pending reply cannot confirm cleanup.
+  `open_radio()` still checks the LAN route and raises `RadioCleanupError` with the
+  original `KeyboardInterrupt` as its cause. Verify host networking before retrying.
+- `open_radio()` checks the original LAN route on exit from the first `reserve` attempt.
+  If the reply is lost, malformed or interrupted, the worker may already hold the lock.
+  The client discards that connection without sending `close` or reading a pending reply
+  and raises `RadioCleanupError`. After a successful reservation it requires an acknowledged
+  close even if the adapter name or bind probe fails before `take`.
+- An explicit v3 reservation rejection preserves the service diagnostic. The v3 worker
+  reports cleanup failure separately. A terminal v7 error must explicitly confirm restoration.
+  A changed or unverifiable route also raises `RadioCleanupError`. Its `route_verified` flag
+  records whether the original LAN route matched at cleanup. A true value says nothing
+  about service restoration. Only retry an `AssociationFailed` after exiting the context
+  with verified cleanup. Restore any Gateway settings separately in the runner.
 
 ### LAN scan acquisition
 
