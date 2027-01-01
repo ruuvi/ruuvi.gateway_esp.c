@@ -92,6 +92,7 @@ add_subdirectory(test_leds_blinking)
 add_subdirectory(test_leds_ctrl)
 add_subdirectory(test_leds_ctrl2)
 add_subdirectory(test_metrics)
+add_subdirectory(test_mqtt_client)
 add_subdirectory(test_mqtt_json)
 add_subdirectory(test_nrf52fw)
 add_subdirectory(test_nrf52swd)
@@ -286,6 +287,12 @@ add_test(NAME test_metrics
         COMMAND ruuvi_gateway_esp-test-metrics
             --gtest_output=xml:$<TARGET_FILE_DIR:ruuvi_gateway_esp-test-metrics>/gtestresults.xml
 )
+
+add_test(NAME test_mqtt_client
+        COMMAND ruuvi_gateway_esp-test-mqtt_client
+            --gtest_output=xml:$<TARGET_FILE_DIR:ruuvi_gateway_esp-test-mqtt_client>/gtestresults.xml
+)
+set_tests_properties(test_mqtt_client PROPERTIES TIMEOUT 15)
 
 add_test(NAME test_mqtt_json
         COMMAND ruuvi_gateway_esp-test-mqtt_json
