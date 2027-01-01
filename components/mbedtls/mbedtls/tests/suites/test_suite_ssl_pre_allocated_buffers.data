@@ -12,3 +12,24 @@ ssl_no_pre_allocated_buffers_still_works:
 
 Test SSL pre-allocated buffers: custom size
 ssl_pre_allocated_buffers_custom_size:
+
+SSL reset and free preserve caller-owned output with dynamic input
+ssl_buffer_ownership_on_reset:0:1:0:0
+
+SSL reset and free preserve caller-owned input with dynamic output
+ssl_buffer_ownership_on_reset:1:0:0:0
+
+SSL reset and free wipe both default buffers to their own boundaries
+ssl_buffer_ownership_on_reset:1:1:0:0
+
+SSL relay buffers remain independent with asymmetric custom lengths
+depends_on:MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH
+ssl_buffer_ownership_on_reset:1:1:8192:4096
+
+SSL short input with default output uses the per-direction fallback
+depends_on:MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH
+ssl_buffer_ownership_on_reset:1:1:1024:0
+
+SSL default input with short output uses the per-direction fallback
+depends_on:MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH
+ssl_buffer_ownership_on_reset:1:1:0:1024
