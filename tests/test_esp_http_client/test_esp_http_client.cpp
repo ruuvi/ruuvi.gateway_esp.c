@@ -7,6 +7,7 @@
 
 #include "esp_http_client.h"
 #include "gtest/gtest.h"
+#include <algorithm>
 #include <string>
 #include <cstdlib>
 #include <cstdarg>
@@ -16,29 +17,13 @@
 #include "esp_log_wrapper.hpp"
 #include "esp_transport_internal.h"
 #include "tcp_transport_stub.h"
-#include "TQueue.hpp"
-#include "http_event.hpp"
+#include "http_client_fixture.hpp"
 #include "esp_http_client_stream.h"
 
 using namespace std;
 
 #define ESP_HTTP_CLIENT_DEFAULT_HTTP_USER_AGENT "Ruuvi Gateway HTTP Client/1.0"
 #define ESP_HTTP_CLIENT_DEFAULT_HTTP_PROTOCOL   "HTTP/1.1"
-
-class TcpWriteRecord
-{
-public:
-    std::vector<char> m_data;
-    bool              m_is_buf_null;
-    int               m_len;
-    int               m_timeout_ms;
-
-public:
-    TcpWriteRecord(const char* buffer, int len, int timeout_ms);
-
-    string
-    getDataStr() const;
-};
 
 TcpWriteRecord::TcpWriteRecord(const char* buffer, int len, int timeout_ms)
 {
@@ -57,17 +42,6 @@ TcpWriteRecord::getDataStr() const
     return string(m_data.begin(), m_data.end());
 }
 
-class TcpReadRecord
-{
-public:
-    std::vector<char> m_data;
-    esp_err_t         m_res;
-    size_t            m_offset;
-
-public:
-    TcpReadRecord(const string& resp);
-};
-
 TcpReadRecord::TcpReadRecord(const string& resp)
 {
     this->m_data.assign(resp.begin(), resp.end());
@@ -78,74 +52,25 @@ TcpReadRecord::TcpReadRecord(const string& resp)
 /*** Google-test class implementation
  * *********************************************************************************/
 
-class TestEspHttpClient;
 static TestEspHttpClient* g_pTestClass;
 
-class TestEspHttpClient : public ::testing::Test
+void
+TestEspHttpClient::SetUp()
 {
-private:
-protected:
-    void
-    SetUp() override
-    {
-        this->m_alloc_free_call_count = 0;
-        this->m_malloc_fail_on_cnt    = 0;
-        this->m_malloc_cnt            = 0;
-        esp_log_wrapper_init();
-        esp_log_wrapper_clear();
-        this->m_alloc_free_call_count       = 0;
-        this->m_flag_alloc_counting_enabled = true;
-        g_pTestClass                        = this;
-    }
+    esp_log_wrapper_init();
+    esp_log_wrapper_clear();
+    m_flag_alloc_counting_enabled = true;
+    g_pTestClass                  = this;
+}
 
-    void
-    TearDown() override
-    {
-        this->m_flag_alloc_counting_enabled = false;
-        this->m_alloc_free_call_count       = 0;
-        g_pTestClass                        = nullptr;
-        esp_log_wrapper_deinit();
-    }
-
-public:
-    TestEspHttpClient();
-
-    ~TestEspHttpClient() override;
-
-    bool                                   m_flag_alloc_counting_enabled;
-    int                                    m_alloc_free_call_count;
-    uint32_t                               m_malloc_cnt;
-    uint32_t                               m_malloc_fail_on_cnt;
-    std::queue<int>                        m_tcp_connect_ret_code;
-    std::queue<int>                        m_tcp_connect_async_ret_code;
-    std::queue<int>                        m_tcp_write_ret_code;
-    std::queue<TcpWriteRecord>             m_tcp_write_queue;
-    std::queue<TcpReadRecord>              m_tcp_read_queue;
-    std::queue<std::shared_ptr<HttpEvent>> m_http_event_queue;
-    string                                 m_custom_stream_reader_path;
-    string                                 m_custom_stream_reader_query;
-    string                                 m_custom_stream_reader_header_val;
-    string                                 m_custom_stream_reader_headers;
-
-    string
-    addHttpReqHeader(
-        const esp_http_client_config_t& config,
-        const string&                   extra_header1 = "",
-        const string&                   content       = "",
-        const string&                   extra_header2 = "");
-
-    void
-    addHttpRespHeader(
-        const HttpStatus_Code httpStatusCode,
-        const size_t          resp_content_data_len = 0,
-        const string&         extra_header          = "");
-
-    string
-    addHttpRespHeaderAndData(
-        const HttpStatus_Code httpStatusCode,
-        const string&         resp_content_data,
-        const string&         extra_header = "");
-};
+void
+TestEspHttpClient::TearDown()
+{
+    m_flag_alloc_counting_enabled = false;
+    g_pTestClass                  = nullptr;
+    esp_log_wrapper_deinit();
+    EXPECT_EQ(0, m_alloc_free_call_count);
+}
 
 TestEspHttpClient::TestEspHttpClient()
     : m_flag_alloc_counting_enabled(false)
@@ -162,7 +87,6 @@ TestEspHttpClient::TestEspHttpClient()
     , m_custom_stream_reader_query {}
     , m_custom_stream_reader_header_val {}
     , m_custom_stream_reader_headers {}
-    , Test()
 {
     std::srand(0);
 }
@@ -267,7 +191,42 @@ TestEspHttpClient::addHttpRespHeaderAndData(
     return resp_content_data;
 }
 
+static bool
+fail_allocation(size_t size)
+{
+    if (g_pTestClass == nullptr || g_pTestClass->m_malloc_fail_on_cnt == 0)
+    {
+        return false;
+    }
+    // Optionally start counting at a particular buffer, independent of the
+    // number of earlier allocations made by the parser or the transport.
+    if (g_pTestClass->m_start_failing_at_size != 0)
+    {
+        if (size != g_pTestClass->m_start_failing_at_size)
+        {
+            return false;
+        }
+        g_pTestClass->m_start_failing_at_size = 0;
+    }
+    return ++g_pTestClass->m_malloc_cnt == g_pTestClass->m_malloc_fail_on_cnt;
+}
+
 extern "C" {
+
+bool
+__real_http_stream_reader_wrap_read_string(void*, char*, ssize_t, size_t*, bool*);
+
+// Inject a failed read at the boundary between request generation and
+// the stream library. All other reads use the real string reader.
+bool
+__wrap_http_stream_reader_wrap_read_string(void* ctx, char* buf, ssize_t len, size_t* offset, bool* full)
+{
+    if (g_pTestClass && ++g_pTestClass->m_token_reads == g_pTestClass->m_fail_token_read)
+    {
+        return false;
+    }
+    return __real_http_stream_reader_wrap_read_string(ctx, buf, len, offset, full);
+}
 
 void*
 __wrap_malloc(size_t size)
@@ -281,14 +240,10 @@ __wrap_malloc(size_t size)
     {
         return nullptr;
     }
-    if (g_pTestClass && g_pTestClass->m_malloc_fail_on_cnt > 0)
+    if (fail_allocation(size))
     {
-        g_pTestClass->m_malloc_cnt += 1;
-        if (g_pTestClass->m_malloc_cnt == g_pTestClass->m_malloc_fail_on_cnt)
-        {
-            __real_free(ptr);
-            return nullptr;
-        }
+        __real_free(ptr);
+        return nullptr;
     }
     if (g_pTestClass && g_pTestClass->m_flag_alloc_counting_enabled)
     {
@@ -310,14 +265,10 @@ __wrap_calloc(size_t nmemb, size_t size)
     {
         return nullptr;
     }
-    if (g_pTestClass && g_pTestClass->m_malloc_fail_on_cnt > 0)
+    if (fail_allocation(nmemb * size))
     {
-        g_pTestClass->m_malloc_cnt += 1;
-        if (g_pTestClass->m_malloc_cnt == g_pTestClass->m_malloc_fail_on_cnt)
-        {
-            __real_free(ptr);
-            return nullptr;
-        }
+        __real_free(ptr);
+        return nullptr;
     }
     if (g_pTestClass && g_pTestClass->m_flag_alloc_counting_enabled)
     {
@@ -415,8 +366,8 @@ __wrap_vasprintf(char** strp, const char* fmt, va_list ap)
 {
     va_list ap2;
     va_copy(ap2, ap);
-    const int len = vsnprintf(nullptr, 0, fmt, ap);
-    va_end(ap);
+    const int len = vsnprintf(nullptr, 0, fmt, ap2);
+    va_end(ap2);
     if (len < 0)
     {
         *strp = nullptr;
@@ -425,9 +376,9 @@ __wrap_vasprintf(char** strp, const char* fmt, va_list ap)
     *strp = static_cast<char*>(__wrap_malloc(len + 1));
     if (nullptr == *strp)
     {
-        va_end(ap2);
         return -1;
     }
+    va_copy(ap2, ap);
     vsnprintf(*strp, len + 1, fmt, ap2);
     va_end(ap2);
     return len;
@@ -440,8 +391,9 @@ esp_random(void)
 }
 
 esp_transport_sync_connect_result_e
-tcp_connect(esp_transport_handle_t t, const char* host, int port, int timeout_ms)
+tcp_connect(esp_transport_handle_t t, const char*, int, int)
 {
+    g_pTestClass->m_transport = t;
     if (g_pTestClass->m_tcp_connect_ret_code.empty())
     {
         return ESP_TRANSPORT_SYNC_CONNECT_RESULT_ERROR;
@@ -452,8 +404,11 @@ tcp_connect(esp_transport_handle_t t, const char* host, int port, int timeout_ms
 }
 
 esp_transport_async_connect_result_e
-tcp_connect_async(esp_transport_handle_t t, const char* host, int port, int timeout_ms)
+tcp_connect_async(esp_transport_handle_t t, const char*, int, int)
 {
+    g_pTestClass->m_transport          = t;
+    *esp_transport_get_error_handle(t) = g_pTestClass->m_connect_error;
+    esp_transport_capture_errno(t, g_pTestClass->m_socket_errno);
     if (g_pTestClass->m_tcp_connect_async_ret_code.empty())
     {
         return ESP_TRANSPORT_ASYNC_CONNECT_RESULT_ERROR;
@@ -464,39 +419,52 @@ tcp_connect_async(esp_transport_handle_t t, const char* host, int port, int time
 }
 
 int
-tcp_read(esp_transport_handle_t t, char* buffer, int len, int timeout_ms)
+tcp_read(esp_transport_handle_t, char* buffer, int len, int)
 {
+    errno = 0;
+    if (len <= 0)
+    {
+        EXPECT_EQ(0, len);
+        return 0;
+    }
     if (g_pTestClass->m_tcp_read_queue.empty())
     {
         return ESP_FAIL;
     }
-    TcpReadRecord tcp_read_record = g_pTestClass->m_tcp_read_queue.front();
-    if (tcp_read_record.m_res != ESP_OK)
+    auto& tcp_read_record = g_pTestClass->m_tcp_read_queue.front();
+    errno                 = tcp_read_record.m_errno;
+    if (tcp_read_record.m_res != ESP_OK || tcp_read_record.m_data.empty())
     {
+        const int result = tcp_read_record.m_res;
         g_pTestClass->m_tcp_read_queue.pop();
-        return tcp_read_record.m_res;
+        return result;
     }
     const size_t rem_len  = tcp_read_record.m_data.size() - tcp_read_record.m_offset;
-    const size_t read_len = len < rem_len ? len : rem_len;
+    const size_t read_len = std::min(static_cast<size_t>(len), rem_len);
     memcpy(buffer, tcp_read_record.m_data.data() + tcp_read_record.m_offset, read_len);
     tcp_read_record.m_offset += read_len;
     if (tcp_read_record.m_offset == tcp_read_record.m_data.size())
     {
         g_pTestClass->m_tcp_read_queue.pop();
     }
-    return read_len;
+    return static_cast<int>(read_len);
 }
 
 int
-tcp_write(esp_transport_handle_t t, const char* buffer, int len, int timeout_ms)
+tcp_write(esp_transport_handle_t, const char* buffer, int len, int timeout_ms)
 {
-    if (0 == g_pTestClass->m_tcp_write_ret_code.size())
+    errno = 0;
+    if (g_pTestClass->m_tcp_write_ret_code.empty())
     {
         g_pTestClass->m_tcp_write_queue.push(TcpWriteRecord(buffer, len, timeout_ms));
         return len;
     }
     const int ret = g_pTestClass->m_tcp_write_ret_code.front();
     g_pTestClass->m_tcp_write_ret_code.pop();
+    if (ret < 0)
+    {
+        errno = g_pTestClass->m_write_errno;
+    }
     if (ret > len)
     {
         assert(ret <= len);
@@ -506,6 +474,13 @@ tcp_write(esp_transport_handle_t t, const char* buffer, int len, int timeout_ms)
         g_pTestClass->m_tcp_write_queue.push(TcpWriteRecord(buffer, ret, timeout_ms));
     }
     return ret;
+}
+
+bool
+esp_transport_ssl_set_buffer(esp_transport_handle_t, const esp_transport_ssl_buf_cfg_t* cfg)
+{
+    g_pTestClass->m_tls_buffers = *cfg;
+    return g_pTestClass->m_accept_buffers;
 }
 
 static esp_err_t
@@ -1566,7 +1541,6 @@ TEST_F(TestEspHttpClient, test_http_get_with_digest_auth) // NOLINT
     config.username                 = "user";
     config.password                 = "password";
     config.auth_type                = HTTP_AUTH_TYPE_DIGEST;
-    char*                    value  = nullptr;
     esp_http_client_handle_t client = esp_http_client_init(&config);
     ASSERT_NE(nullptr, client);
 

@@ -6,23 +6,32 @@
  */
 
 #include "tcp_transport_stub.h"
+#include "wrap_esp_err_to_name_r.h"
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <errno.h>
-#include <unistd.h>
 #include <esp_attr.h>
-#include "esp_tls.h"
-// #include "mbedtls/ssl_misc.h"
 #define LOG_LOCAL_LEVEL 3
 #include "esp_log.h"
 
-// #include "esp_heap_caps.h"
 #include "esp_transport.h"
 #include "esp_transport_ssl.h"
 #include "esp_transport_internal.h"
-#include "snprintf_with_esp_err_desc.h"
 
 static const char* TAG = "transport_base";
+
+// GNU strerror_r can return a static string without writing the caller's
+// buffer. The firmware's error formatter expects the result in that buffer.
+const char*
+wrap_esp_err_to_name_r(esp_err_t code, char* buf, size_t len)
+{
+    if (code > 0 && code < ESP_ERR_NO_MEM)
+    {
+        (void)snprintf(buf, len, "%s", strerror(code));
+        return buf;
+    }
+    return esp_err_to_name_r(code, buf, len);
+}
 
 #define INVALID_SOCKET (-1)
 
@@ -108,25 +117,42 @@ esp_transport_base_init(void)
     ESP_TRANSPORT_MEM_CHECK(TAG, transport->foundation, free(transport); return NULL);
 
     transport->data = esp_transport_esp_tls_create();
-    ESP_TRANSPORT_MEM_CHECK(TAG, transport->data, free(transport->foundation); free(transport); return NULL)
+    if (!transport->data)
+    {
+        free(transport->foundation->error_handle);
+        free(transport->foundation);
+        free(transport);
+        return NULL;
+    }
     return transport;
+}
+
+const esp_tls_cfg_t*
+tcp_transport_stub_get_config(esp_transport_handle_t t)
+{
+    return &ssl_get_context_data(t)->cfg;
 }
 
 static int
 base_close(esp_transport_handle_t t)
 {
+    (void)t;
     return -1;
 }
 
 static int
 base_poll_read(esp_transport_handle_t t, int timeout_ms)
 {
+    (void)t;
+    (void)timeout_ms;
     return -1;
 }
 
 static int
 base_poll_write(esp_transport_handle_t t, int timeout_ms)
 {
+    (void)t;
+    (void)timeout_ms;
     return -1;
 }
 
@@ -200,6 +226,8 @@ esp_transport_ssl_init(void)
 void
 esp_transport_tcp_set_keep_alive(esp_transport_handle_t t, esp_transport_keep_alive_t* keep_alive_cfg)
 {
+    GET_SSL_FROM_TRANSPORT_OR_RETURN(ssl, t);
+    ssl->cfg.keep_alive_cfg = (tls_keep_alive_cfg_t*)keep_alive_cfg;
 }
 
 void
@@ -250,31 +278,32 @@ esp_transport_ssl_set_keep_alive(esp_transport_handle_t t, esp_transport_keep_al
 void
 esp_transport_ssl_crt_bundle_attach(esp_transport_handle_t t, esp_err_t((*crt_bundle_attach)(void* conf)))
 {
+    GET_SSL_FROM_TRANSPORT_OR_RETURN(ssl, t);
+    ssl->cfg.crt_bundle_attach = crt_bundle_attach;
 }
 
 esp_err_t
 esp_crt_bundle_attach(void* conf)
 {
+    (void)conf;
     return ESP_OK;
-}
-
-bool
-esp_transport_ssl_set_buffer(esp_transport_handle_t t, const esp_transport_ssl_buf_cfg_t* const p_buf_cfg)
-{
-    return true;
 }
 
 esp_err_t
 esp_tls_get_and_clear_last_error(esp_tls_error_handle_t h, int* esp_tls_code, int* esp_tls_flags)
 {
-    *esp_tls_code  = 0;
-    *esp_tls_flags = 0;
-    return ESP_OK;
+    const esp_err_t err = h->last_error;
+    *esp_tls_code       = h->esp_tls_error_code;
+    *esp_tls_flags      = h->esp_tls_flags;
+    *h                  = (esp_tls_last_error_t) { 0 };
+    return err;
 }
 
 esp_err_t
 esp_tls_get_and_clear_error_type(esp_tls_error_handle_t h, esp_tls_error_type_t type, int* code)
 {
+    (void)h;
+    (void)type;
     *code = 0;
     return ESP_OK;
 }

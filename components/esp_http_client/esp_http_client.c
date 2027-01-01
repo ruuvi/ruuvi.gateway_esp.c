@@ -684,6 +684,8 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *co
                );
     if (!_success) {
         ESP_LOGE(TAG, "Error initialize transport");
+        // Ownership transfers to the list only after a successful add.
+        esp_transport_destroy(tcp);
         goto error;
     }
     if (config->keep_alive_enable == true) {
@@ -703,6 +705,7 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *co
 
     if (!_success) {
         ESP_LOGE(TAG, "Error initialize SSL Transport");
+        esp_transport_destroy(ssl);
         goto error;
     }
 
@@ -938,6 +941,7 @@ esp_err_t esp_http_client_set_url(esp_http_client_handle_t client, const char *u
                 url + purl.field_data[UF_HOST].off,
                 purl.field_data[UF_HOST].len,
                 ESP_HTTP_CLIENT_MAX_HOSTNAME_LEN);
+            free(old_host);
             return ESP_ERR_INVALID_ARG;
         }
         http_utils_assign_string(&client->connection_info.host, url + purl.field_data[UF_HOST].off, purl.field_data[UF_HOST].len);
